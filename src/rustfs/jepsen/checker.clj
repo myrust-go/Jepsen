@@ -3,12 +3,15 @@
   atomicity, and listing convergence checkers for RustFS Jepsen runs.
 
   Reuses official Jepsen verification engines:
-    - Knossos (`jepsen.checker/linearizable`) for single-object S3 register + CAS
+    - Knossos for per-object S3 register + CAS linearizability
     - Elle (`elle.list-append/check`) for transactional anomaly detection
       (G0, G1a, G1b, G1c, G-single, G2-item)"
   (:require [elle.list-append :as elle-list]
             [jepsen.checker :as checker]
-            [knossos.model :as model])
+            [jepsen.history :as h]
+            [knossos.linear :as linear]
+            [knossos.model :as model]
+            [knossos.search :as search])
   (:import [knossos.model Model]))
 
 ;; ---------------------------------------------------------------------------
@@ -46,11 +49,65 @@
   []
   (S3Register. nil))
 
+(defn- analyze-register
+  [history]
+  (let [analysis (linear/start-analysis (s3-register-model) history)]
+    (try
+      (-> (search/run analysis {:time-limit 5000})
+          (assoc :analyzer :linear)
+          (update :final-paths #(vec (take 10 %)))
+          (update :configs #(vec (take 10 %))))
+      (finally
+        (search/abort! analysis :analysis-finished)
+        (search/results analysis 1000 nil)))))
+
 (defn linearizable-register-checker
-  "Knossos linearizability checker over the S3 register + CAS + delete model."
+  "Checks each S3 key independently with bounded Knossos search time per key."
   []
-  (checker/linearizable {:model (s3-register-model)
-                         :algorithm :linear}))
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [client-history (h/filter #(not= :nemesis (:process %)) history)
+            keys (into #{} (map #(get % :register-key "jepsen-register")) client-history)
+            results (into (sorted-map)
+                          (map (fn [key]
+                                 [key (analyze-register
+                                       (h/filter #(= key (get % :register-key "jepsen-register"))
+                                                 client-history))]))
+                          keys)]
+        {:valid? (if (seq results) (checker/merge-valid (map :valid? (vals results))) :unknown)
+         :keys results}))))
+
+(defn operation-stats-checker
+  "Report missing successful operations as inconclusive coverage."
+  []
+  (let [stats (checker/stats)]
+    (reify checker/Checker
+      (check [_ test history opts]
+        (let [result (checker/check stats test history opts)]
+          (cond-> result
+            (false? (:valid? result)) (assoc :valid? :unknown :cause :missing-successful-operations)))))))
+
+(defn register-conditional-coverage-checker
+  "Require successful If-None-Match and If-Match writes and an S3 conflict."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [probes (into {} (for [op history
+                                  :when (and (:register-probe op) (not= :invoke (:type op)))]
+                              [(:register-probe op) op]))
+            created? (= :ok (get-in probes [:create :type]))
+            replaced? (= :ok (get-in probes [:replace :type]))
+            conflict (:conflict probes)
+            rejected? (and (= :fail (:type conflict))
+                           (sequential? (:error conflict))
+                           (= :precondition (first (:error conflict))))]
+        {:valid? (cond
+                   (and created? (= :ok (:type conflict))) false
+                   (and created? rejected? replaced?) true
+                   :else :unknown)
+         :create-succeeded? created?
+         :conflict-rejected? (boolean rejected?)
+         :replacement-succeeded? replaced?}))))
 
 (defn nemesis-exceptions-checker
   "Mark a campaign inconclusive when Jepsen records a fault or heal exception."

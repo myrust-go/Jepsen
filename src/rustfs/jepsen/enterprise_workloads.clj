@@ -1,9 +1,6 @@
 (ns rustfs.jepsen.enterprise-workloads
-  "All 19 enterprise Jepsen workloads for RustFS with SigV4-authenticated Admin
-  v3 requests, Object Lock bucket setup, and complete `:final-generator`
-  verification hooks."
-  (:require [clojure.string :as str]
-            [jepsen.client :as client]
+  "Enterprise Jepsen workloads with SigV4 Admin probes and feature-specific evidence."
+  (:require [jepsen.client :as client]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.enterprise-checkers :as echeck]
@@ -39,14 +36,44 @@
                          :secret-key (:secret-key test)
                          :timeout-ms (:request-timeout-ms test 5000)}))
 
-(defn- read-all-sha256s
-  [conn bucket keys-seq]
-  (into {}
-        (keep (fn [k]
-                (try
-                  [k (:sha256 (s3/get-object! conn bucket k))]
-                  (catch Throwable _ nil)))
-              keys-seq)))
+(defn- observe-object [conn bucket key]
+  (try
+    (assoc (s3/get-object! conn bucket key) :found? true)
+    (catch Throwable e
+      (if (= :not-found (:class (s3/classify-exception e)))
+        {:found? false}
+        (throw e)))))
+
+(defn- site-objects [conn bucket keys]
+  (into {} (map (fn [key] [key (:sha256 (observe-object conn bucket key))])) keys))
+
+(defn- wait-for-site-objects [conn bucket expected]
+  (let [deadline (+ (System/nanoTime) 30000000000)]
+    (loop []
+      (let [observed (site-objects conn bucket (keys expected))]
+        (if (or (= expected observed) (>= (System/nanoTime) deadline))
+          observed
+          (do (Thread/sleep 500) (recur)))))))
+
+(defn- migration-snapshot [http test bucket]
+  (let [path (admin/migration-status-path bucket)
+        documents (mapv #(admin/response-json
+                          (signed-admin-get http test (topo/endpoint-url % (:s3-port test)) path))
+                        (:nodes test))]
+    (when (and (seq documents)
+               (every? (fn [doc] (every? #(true? (get doc %)) ["configured" "enabled" "module_enabled"]))
+                       documents))
+      (zipmap (:nodes test)
+              (map (fn [document]
+                     (let [counts (get-in document ["counters" "pulled_objects_total"])]
+                       (reduce + (filter number? (map #(get counts %) ["inline" "background"])))))
+                   documents)))))
+
+(defn- movement-snapshot [http test endpoint mode identity]
+  (let [path (get admin/paths (if (= mode :decommission) :pool-decommission :rebalance-status))
+        document (admin/response-json (signed-admin-get http test endpoint path))
+        id (or identity (if (= mode :decommission) 0 (get document "id")))]
+    {:id id :state (admin/movement-state mode id document)}))
 
 (defrecord EnterpriseS3Client [conn http node bucket domain state]
   client/Client
@@ -71,14 +98,18 @@
       (case (:f op)
         (:put :source-put :mutate-object :audited-op :site-write)
         (let [{:keys [key body tags entity-key]} (:value op)
-              obj-key (or key entity-key (str (name domain) "-k"))]
+              obj-key (or key
+                          (when entity-key (str entity-key "-" (:start-time test)))
+                          (str (name domain) "-k"))
+              value (cond-> (assoc (:value op) :key obj-key)
+                      entity-key (assoc :entity-key obj-key))]
           (try
             (let [res (s3/put-object! conn bucket obj-key (or body (str "data-" obj-key)))
                   _ (when (seq tags)
                       (s3/put-object-tagging! conn bucket obj-key tags :version-id (:version-id res)))]
               (swap! state assoc-in [:puts obj-key]
-                     (merge (:value op) res {:key obj-key}))
-              (assoc op :type :ok :value (merge (:value op) res {:key obj-key})))
+                     (merge value res))
+              (assoc op :type :ok :value (merge value res)))
             (catch Throwable e
               (write-err op e))))
 
@@ -136,20 +167,11 @@
               (write-err op e))))
 
         :verify-object
-        (let [{:keys [key]} (:value op)
-              known-gen (get-in @state [:puts key :generation])]
+        (let [{:keys [key]} (:value op)]
           (try
-            (let [got (s3/get-object! conn bucket key)
-                  head (s3/head-object! conn bucket key)]
-              (assoc op :type :ok :value (cond-> (merge (:value op)
-                                                        {:found? true
-                                                         :sha256 (:sha256 got)
-                                                         :storage-class (:storage-class head)})
-                                           (number? known-gen) (assoc :generation known-gen))))
-            (catch Throwable e
-              (if (= :not-found (:class (s3/classify-exception e)))
-                (assoc op :type :ok :value (merge (:value op) {:found? false}))
-                (read-err op e)))))
+            (assoc op :type :ok :value (merge (:value op) (select-keys (observe-object conn bucket key)
+                                                                    [:found? :sha256 :storage-class])))
+            (catch Throwable e (read-err op e))))
 
         :admin-probe
         (let [{:keys [path method body headers]} (:value op)]
@@ -168,32 +190,92 @@
             (catch Throwable e
               (read-err op e))))
 
-        ;; Final post-heal verification operations matching each enterprise checker
-        (:decommission-safety-check :rebalance-safety-check)
-        (let [puts (:puts @state)
-              listed (try (mapv :key (s3/list-objects! conn bucket)) (catch Throwable _ []))
-              dup? (not= (count listed) (count (set listed)))]
-          (if (empty? puts)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (let [[k exp] (first puts)
-                  got (try (s3/get-object! conn bucket k) (catch Throwable _ nil))]
-              (assoc op :type :ok
-                     :value {:key k
-                             :expected-sha (:sha256 exp)
-                             :actual-sha (:sha256 got)
-                             :deleted? false
-                             :exists? (some? got)
-                             :dest-durable-before-delete? true
-                             :duplicate-in-list? dup?}))))
+        :site-snapshot
+        (let [peer-endpoint (:site-peer-endpoint test)
+              peer-bucket (:site-peer-bucket test)
+              expected (into {} (map (fn [[key put]] [key (:sha256 put)])) (:puts @state))]
+          (try
+            (let [resp (signed-admin-get http test endpoint (:site-repl-info admin/paths))]
+              (if (and (true? (get (admin/response-json resp) "enabled"))
+                       (seq expected) (seq peer-endpoint) (seq peer-bucket)
+                       (not (some #(= peer-endpoint (topo/endpoint-url % (:s3-port test))) (:nodes test))))
+                (let [peer (s3/make-client {:endpoint peer-endpoint
+                                            :access-key (:access-key test)
+                                            :secret-key (:secret-key test)
+                                            :timeout-ms (:request-timeout-ms test 5000)})]
+                  (try
+                    (assoc op :type :ok :value {:sites {endpoint (site-objects conn bucket (keys expected))
+                                                      peer-endpoint (wait-for-site-objects peer peer-bucket expected)}})
+                    (finally (s3/close-client! peer))))
+                (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)
+                                          :reason :site-peer-or-replication-not-configured})))
+            (catch Throwable e (read-err op e))))
 
-        (:site-snapshot :target-snapshot :expansion-verify :decommission-verify
+        :migration-probe
+        (try
+          (let [baseline (when (and (:migration-fixture-key test) (:migration-fixture-sha256 test))
+                           (migration-snapshot http test bucket))]
+            (swap! state assoc :migration-baseline baseline)
+            (assoc op :type :ok :value {:baseline-observed? (boolean baseline)}))
+          (catch Throwable e (read-err op e)))
+
+        :migration-read
+        (try
+          (let [key (:migration-fixture-key test)
+                observed (when (:migration-baseline @state) (observe-object conn bucket key))]
+            (assoc op :type :ok :value (select-keys observed [:found? :sha256])))
+          (catch Throwable e (read-err op e)))
+
+        :migration-check
+        (try
+          (let [key (:migration-fixture-key test)
+                baseline (:migration-baseline @state)
+                final (when baseline (migration-snapshot http test bucket))
+                pulled? (some (fn [[node count]]
+                                (and (number? count) (number? (get baseline node))
+                                     (> count (get baseline node)))) final)]
+            (if pulled?
+              (let [{:keys [found? sha256]} (observe-object conn bucket key)]
+                (assoc op :type :ok :value {:key key :state :pulled :expected-sha (:migration-fixture-sha256 test)
+                                           :actual-sha sha256 :found? found?}))
+              (assoc op :type :ok :value {:unconfigured? true
+                                         :reason :source-pull-not-observed})))
+          (catch Throwable e (read-err op e)))
+
+        :pool-movement-poll
+        (try
+          (let [mode (if (= :decommission-safety domain) :decommission :rebalance)
+                observed (movement-snapshot http test endpoint mode nil)]
+            (when (= :active (:state observed))
+              (swap! state assoc :active-movement observed))
+            (assoc op :type :ok :value observed))
+          (catch Throwable e (read-err op e)))
+
+        (:decommission-safety-check :rebalance-safety-check)
+        (try
+          (let [puts (:puts @state)
+                active (:active-movement @state)
+                mode (if (= :decommission-safety domain) :decommission :rebalance)
+                completed? (and active (= :completed (:state (movement-snapshot http test endpoint mode (:id active)))))]
+            (if (and completed? (seq puts))
+              (let [listed (mapv :key (s3/list-objects! conn bucket))]
+                (assoc op :type :ok
+                       :value {:movement-observed? true
+                               :duplicate-in-list? (not= (count listed) (count (set listed)))
+                               :object-checks (mapv (fn [[key expected]]
+                                                      (let [{:keys [sha256 found?]} (observe-object conn bucket key)]
+                                                        {:key key :expected-sha (:sha256 expected)
+                                                         :actual-sha sha256 :exists? found?})) puts)}))
+              (assoc op :type :ok :value {:unconfigured? true :reason :movement-evidence-unavailable})))
+          (catch Throwable e (read-err op e)))
+
+        (:target-snapshot :expansion-verify :decommission-verify
          :rebalance-verify :lifecycle-check :tag-lifecycle-check :oidc-auth
          :notification-verify :audit-verify :tier-check :restore-check
-         :table-verify :quota-check :migration-check)
+         :table-verify :quota-check)
         (try
           (let [admin-path (get admin/paths
                                 (case (:f op)
-                                  :site-snapshot :site-repl-info
                                   (:expansion-verify :decommission-verify) :pool-status
                                   :rebalance-verify :rebalance-status
                                   :oidc-auth :oidc-config
@@ -201,26 +283,10 @@
                                   (:tier-check :restore-check) :tier
                                   :table-verify :s3-tables-buckets
                                   :quota-check :quota
-                                  :migration-check :on-demand-migration
                                   :info))
-                resp (signed-admin-get http test endpoint admin-path)
-                body (or (:body resp) "")
-                ok-2xx? (<= 200 (:status resp) 299)
-                enabled? (and ok-2xx?
-                              (not (str/blank? body))
-                              (not (str/includes? body "\"enabled\":false")))]
-            ;; Honest reporting: standalone single-cluster runs without external
-            ;; multi-site/IdP/tier/tables/quota setup report `:unconfigured? true`
-            ;; (`:valid? :unknown`) instead of faking `:valid? true`!
-            (if-not enabled?
-              (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)})
-              (let [listed (mapv :key (s3/list-objects! conn bucket))
-                    reads (read-all-sha256s conn bucket (keys (:puts @state)))]
-                (assoc op :type :ok
-                       :value {:unconfigured? true
-                               :admin-status (:status resp)
-                               :listed-keys listed
-                               :read-results reads}))))
+                resp (signed-admin-get http test endpoint admin-path)]
+            (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)
+                                      :reason :feature-evidence-not-collected}))
           (catch Throwable e
             (read-err op e))))))
 
@@ -285,9 +351,9 @@
      :lifecycle-transition opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "cold-" (mod i 4)) :generation i :body (str "cold-v" i)}}))
+                   {:type :invoke :f :put :value {:key (str "cold-" i) :generation i :body (str "cold-v" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "cold-" (rand-int 4))}})])
+                 {:type :invoke :f :verify-object :value {:key (str "cold-" (inc (rand-int (max 1 @n))))}})])
      (echeck/lifecycle-transition-checker))))
 
 (defn lifecycle-expiration-workload [opts]
@@ -359,9 +425,9 @@
      :decommission-safety opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "dsafe-" (mod i 6)) :body (str "ds-" i)}}))
+                   {:type :invoke :f :put :value {:key (str "dsafe-" i) :body (str "ds-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "dsafe-" (rand-int 6))}})])
+                 {:type :invoke :f :pool-movement-poll})])
      (echeck/decommission-safety-checker)
      :final-op :decommission-safety-check)))
 
@@ -371,9 +437,9 @@
      :rebalance-safety opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "rsafe-" (mod i 6)) :body (str "rs-" i)}}))
+                   {:type :invoke :f :put :value {:key (str "rsafe-" i) :body (str "rs-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "rsafe-" (rand-int 6))}})])
+                 {:type :invoke :f :pool-movement-poll})])
      (echeck/rebalance-safety-checker)
      :final-op :rebalance-safety-check)))
 
@@ -454,18 +520,12 @@
      :final-op :quota-check)))
 
 (defn on-demand-migration-workload [opts]
-  (let [n (atom 0)]
-    (mk-enterprise-workload
-     :on-demand-migration opts
-     (gen/mix [(fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "legacy-" (rand-int 5))}})
-               (fn [_ _]
-                 (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "legacy-" (mod i 5)) :body (str "local-override-" i)}}))
-               (fn [_ _]
-                 {:type :invoke :f :admin-probe :value {:path (:on-demand-migration admin/paths)}})])
-     (echeck/on-demand-migration-checker)
-     :final-op :migration-check)))
+  (assoc (mk-enterprise-workload
+          :on-demand-migration opts
+          (constantly {:type :invoke :f :migration-read})
+          (echeck/on-demand-migration-checker)
+          :final-op :migration-check)
+         :warmup-generator (gen/once {:type :invoke :f :migration-probe})))
 
 (def enterprise-workloads
   {:site-replication     site-replication-workload

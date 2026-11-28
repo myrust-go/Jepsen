@@ -8,7 +8,7 @@
 
 | Workload | Consistency Engine | Operations | Verified Properties |
 |---|---|---|---|
-| `register` | **Knossos** (`checker/linearizable`) | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Strict linearizability of single-object state transitions and atomic conditional writes |
+| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability and successful conditional writes and conflicts |
 | `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability — catches G0, G1a (aborted read), G1b, G1c, G-single, and G2-item anomalies |
 | `versioned` | Custom durability checker | S3 versioned `PutObject`, `GetObject(VersionId)`, delete marker, `ListObjectVersions` | Unique non-empty `VersionId`, versions survive delete markers, SHA-256 payload integrity, final listing completeness, current object hidden by a delete marker |
 | `multipart` | Custom atomicity checker | `CreateMultipartUpload`, `UploadPart` (5 MiB non-final parts), `CompleteMultipartUpload`, `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (no partial part exposure) and exact post-heal SHA-256 integrity |
@@ -88,14 +88,14 @@ lein run test \
 ### 4. Inspecting Results
 
 Jepsen stores every run under `store/rustfs-<topology>-<workload>/latest/`:
-- `results.edn` — top-level `:valid?` (`true` = passed, `false` = consistency violation, `:unknown` = inconclusive)
+- `results.edn` — overall `:valid?` and the results of each checker. Read the workload, statistics and nemesis results before attributing an aggregate outcome to RustFS.
 - `timeline.html` — interactive operation concurrency timeline
 - `latency-raw.png` / `rate.png` — latency & throughput plots annotated with nemesis windows
 - `n*/rustfs.log` — collected RustFS server logs from every cluster node
 
 ## Documentation
 
-- [Complete 31-Workload Coverage Matrix (5 Core + 19 Enterprise + 7 Scanner)](docs/coverage-matrix.md)
+- [Workload Coverage Matrix and Fixture Requirements](docs/coverage-matrix.md)
 - [Topologies & Quorum Math](docs/topologies.md)
 - [Fault Model, VM Clock Skew & Result Analysis](docs/fault-model.md)
 - [Deterministic Simulation Testing Companion (`rustfs/DST`)](https://github.com/rustfs/DST)

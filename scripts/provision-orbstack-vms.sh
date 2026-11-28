@@ -24,6 +24,11 @@ else
   exit 1
 fi
 
+if [[ ! "${POOLS}" =~ ^[1-9][0-9]*$ || ! "${PREFIX}" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
+  echo "Expected a positive pool count and an alphanumeric VM prefix with optional hyphens" >&2
+  exit 1
+fi
+
 TOTAL_NODES=$(( NODES_PER_POOL * POOLS ))
 
 if [[ ! -f "${PUBKEY_FILE}" ]]; then
@@ -32,9 +37,13 @@ if [[ ! -f "${PUBKEY_FILE}" ]]; then
 fi
 PUBKEY_CONTENT="$(cat "${PUBKEY_FILE}")"
 
-echo "==> Deleting existing OrbStack VMs to guarantee a clean 1C/1G slate..."
-for vm in $(orbctl list -q 2>/dev/null || true); do
-  orbctl delete -f "${vm}"
+EXISTING_VMS="$(orbctl list -q)"
+for i in $(seq 1 "${TOTAL_NODES}"); do
+  vm="${PREFIX}${i}"
+  if grep -Fqx -- "${vm}" <<< "${EXISTING_VMS}"; then
+    echo "OrbStack VM ${vm} already exists. Choose an unused VM_PREFIX." >&2
+    exit 1
+  fi
 done
 
 echo "==> Creating ${TOTAL_NODES} OrbStack Debian Bookworm VMs (1 CPU, 1 GiB RAM each)..."

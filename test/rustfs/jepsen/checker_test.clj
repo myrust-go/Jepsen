@@ -2,6 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [knossos.linear :as linear]
+            [knossos.search :as search]
             [rustfs.jepsen.checker :as rcheck]))
 
 (defn- mk-history
@@ -63,6 +65,34 @@
                    {:process 1 :type :ok     :f :cas   :value [1 2]}
                    {:process 2 :type :ok     :f :cas   :value [1 3]}])]
         (is (false? (:valid? (checker/check chk nil hist {}))))))))
+
+(deftest register-evidence-and-bounded-per-key-analysis
+  (let [chk (rcheck/register-conditional-coverage-checker)
+        create {:process 0 :type :ok :f :cas :register-probe :create :value [nil -1]}
+        conflict {:process 1 :type :fail :f :cas :register-probe :conflict :value [nil -2]
+                  :error [:precondition 412 "PreconditionFailed"]}
+        replace {:process 2 :type :ok :f :cas :register-probe :replace :value [-1 -3]}]
+    (is (= :unknown (:valid? (checker/check chk nil (mk-history [create replace]) {}))))
+    (is (true? (:valid? (checker/check chk nil (mk-history [create conflict replace]) {}))))
+    (is (false? (:valid? (checker/check chk nil (mk-history [create (assoc conflict :type :ok) replace]) {}))))
+    (is (= :unknown (:valid? (checker/check (rcheck/operation-stats-checker) nil (mk-history [conflict]) {})))))
+  (let [history (mk-history [{:process 0 :type :invoke :f :write :register-key "a" :value 1}
+                            {:process 0 :type :ok :f :write :register-key "a" :value 1}
+                            {:process 0 :type :invoke :f :read :register-key "b"}
+                            {:process 0 :type :ok :f :read :register-key "b" :value nil}])
+        chk (rcheck/linearizable-register-checker)
+        aborts (atom [])
+        searched (atom [])]
+    (is (true? (:valid? (checker/check chk nil history {}))))
+    (with-redefs [linear/start-analysis (fn [_ his] (set (map :register-key his)))
+                  search/run (fn [keys opts]
+                               (swap! searched conj [keys (:time-limit opts)])
+                               {:valid? :unknown :cause :timeout})
+                  search/abort! (fn [keys _] (swap! aborts conj keys))
+                  search/results (fn [& _] nil)]
+      (is (= :unknown (:valid? (checker/check chk nil history {}))))
+      (is (= #{[#{"a"} 5000] [#{"b"} 5000]} (set @searched)))
+      (is (= #{#{"a"} #{"b"}} (set @aborts))))))
 
 (deftest elle-list-append-checker-test
   (let [chk (rcheck/elle-append-checker)]

@@ -14,6 +14,18 @@
 (defn- unconfigured-ops? [ops]
   (boolean (some #(true? (get-in % [:value :unconfigured?])) ops)))
 
+(defn- paired-successes [history f]
+  (second
+   (reduce (fn [[open reads :as acc] op]
+             (if (= f (:f op))
+               (let [process (:process op)]
+                 (case (:type op)
+                   :invoke [(assoc open process (:index op)) reads]
+                   :ok [(dissoc open process) (conj reads (assoc op :start (get open process (:index op))))]
+                   [(dissoc open process) reads]))
+               acc))
+           [{} []] history)))
+
 ;; ---------------------------------------------------------------------------
 ;; 1. Site Replication Checker
 ;; ---------------------------------------------------------------------------
@@ -23,30 +35,34 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [writes (ok-ops history :site-write)
-            expected-keys (set (map #(get-in % [:value :entity-key]) writes))
+            expected (into {} (map (fn [op] [(get-in op [:value :entity-key]) (get-in op [:value :sha256])])) writes)
             snaps (ok-ops history :site-snapshot)]
         (cond
-          (or (empty? snaps) (unconfigured-ops? snaps))
+          (or (empty? snaps) (empty? expected) (unconfigured-ops? snaps))
           {:valid? :unknown :reason :site-replication-unconfigured-or-no-snapshots}
 
           :else
-          (let [by-site (reduce (fn [acc op]
-                                  (assoc acc (get-in op [:value :site]) (get-in op [:value :entities])))
+          (let [by-site (reduce (fn [acc {:keys [value]}]
+                                  (if-let [sites (:sites value)]
+                                    (merge acc sites)
+                                    (assoc acc (:site value) (:entities value))))
                                 {}
                                 snaps)
                 site-maps (vals by-site)
-                converged? (and (seq site-maps) (apply = site-maps))
-                missing (when (seq site-maps)
-                          (set/difference expected-keys (set (keys (first site-maps)))))
+                mismatches (vec (for [[site entities] by-site, [key sha256] expected
+                                      :let [actual (get entities key)]
+                                      :when (or (nil? actual) (and sha256 (not= sha256 actual)))]
+                                  {:site site :key key :expected sha256 :actual actual}))
                 loops (filter #(get-in % [:value :loop-detected?]) (ok-ops history :site-sync))
                 errors (cond-> []
-                         (and (seq site-maps) (not converged?))
+                         (and (< 1 (count site-maps)) (not (apply = site-maps)))
                          (conj {:type :site-divergence :sites (keys by-site)})
-                         (seq missing) (conj {:type :lost-replicated-entities :missing (vec missing)})
+                         (and (< 1 (count site-maps)) (seq mismatches))
+                         (conj {:type :replicated-entity-mismatch :details mismatches})
                          (seq loops) (conj {:type :replication-loop-detected :count (count loops)}))]
-            {:valid? (empty? errors)
+            {:valid? (cond (seq errors) false (< 1 (count by-site)) true :else :unknown)
              :sites-checked (count by-site)
-             :tracked-entities (count expected-keys)
+             :tracked-entities (count expected)
              :errors errors}))))))
 
 ;; ---------------------------------------------------------------------------
@@ -148,16 +164,21 @@
 (defn lifecycle-transition-checker
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [acked-puts (reduce (fn [acc op]
                                  (let [{:keys [key generation sha256]} (:value op)]
-                                   (assoc acc key {:generation generation :sha256 sha256})))
+                                   (assoc acc key {:generation generation :sha256 sha256 :index (:index op)})))
                                {}
                                (ok-ops history :put))
-            reads (ok-ops history :verify-object)
+            observations (filter (fn [op]
+                                   (let [put (get acked-puts (get-in op [:value :key]))]
+                                     (and put (< (:index put) (:start op)))))
+                                 (paired-successes history :verify-object))
+            target (:transition-storage-class test)
+            transitioned? (and (seq target) (some #(= target (get-in % [:value :storage-class])) observations))
             errors
             (vec
-             (for [op reads
+             (for [op observations
                    :let [{:keys [key generation sha256 storage-class found?]} (:value op)
                          exp (get acked-puts key)]
                    :when exp
@@ -177,9 +198,9 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? reads) (unconfigured-ops? reads)) :unknown
+                   (not transitioned?) :unknown
                    :else true)
-         :checked-reads (count reads)
+         :checked-reads (count observations)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -358,10 +379,11 @@
       (let [checks (ok-ops history :decommission-safety-check)
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
+             (for [{:keys [value]} checks
+                   :when (not (:unconfigured? value))
+                   observation (or (:object-checks value) [value])
                    :let [{:keys [key expected-sha actual-sha deleted? exists?
-                                 worm-expected worm-actual]} (:value op)
+                                 worm-expected worm-actual]} observation
                          err (cond
                                (and deleted? exists?)
                                {:type :decommission-delete-resurrection :key key}
@@ -380,7 +402,7 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (not-any? #(true? (get-in % [:value :movement-observed?])) checks) :unknown
                    :else true)
          :errors errors}))))
 
@@ -395,10 +417,11 @@
       (let [checks (ok-ops history :rebalance-safety-check)
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
+             (for [{:keys [value]} checks
+                   :when (not (:unconfigured? value))
+                   observation (or (:object-checks value) [value])
                    :let [{:keys [key expected-sha actual-sha deleted? exists?
-                                 dest-durable-before-delete? duplicate-in-list?]} (:value op)
+                                 dest-durable-before-delete?]} observation
                          err (cond
                                (and deleted? exists?)
                                {:type :rebalance-delete-resurrection :key key}
@@ -412,13 +435,13 @@
                                (false? dest-durable-before-delete?)
                                {:type :rebalance-source-deleted-before-dest-durable :key key}
 
-                               (true? duplicate-in-list?)
+                               (true? (:duplicate-in-list? value))
                                {:type :rebalance-duplicate-listing :key key})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (not-any? #(true? (get-in % [:value :movement-observed?])) checks) :unknown
                    :else true)
          :errors errors}))))
 

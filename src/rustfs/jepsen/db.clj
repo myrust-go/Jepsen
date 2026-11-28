@@ -10,7 +10,7 @@
       Jepsen clock & kill nemeses)
     - Implementing `db/DB`, `db/Kill`, `db/Pause`, and `db/LogFiles`"
   (:require [clojure.string :as str]
-            [clojure.tools.logging :refer [info warn]]
+            [clojure.tools.logging :refer [info]]
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
@@ -268,11 +268,9 @@
 
     db/Kill
     (start! [_ test node]
+      ;; The nemesis worker must remain free to heal overlapping faults.
+      ;; Setup and the post-heal readiness barrier verify the S3 API.
       (c/su (start-node! test node))
-      (try
-        (wait-ready! test node)
-        (catch Throwable e
-          (warn e node "restarted but readiness probe timed out during active fault")))
       :started)
 
     (kill! [_ test node]

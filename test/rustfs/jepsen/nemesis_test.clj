@@ -2,7 +2,9 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
+            [jepsen.db :as db]
             [jepsen.nemesis :as nemesis]
+            [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]))
 
@@ -21,6 +23,24 @@
     (testing "misspelled faults are rejected"
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unknown RustFS nemesis faults"
                             (rnem/build-nemesis-package (assoc opts :faults #{:partiton})))))))
+
+(deftest readiness-barrier-dispatches-with-each-single-fault
+  (let [opts {:workload :register :topology :3x2 :host-template "n%d" :pools 1
+              :nodes ["n1" "n2" "n3"] :rate 10 :time-limit 1}]
+    (doseq [fault (sort rnem/supported-faults)]
+      (testing (name fault)
+        (let [nodes (atom [])
+              test (core/rustfs-test (assoc opts :faults #{fault}))]
+          (with-redefs [rdb/wait-ready! (fn [_ node] (swap! nodes conj node))]
+            (is (= :all-nodes-ready (:value (nemesis/invoke! (:nemesis test) test {:f :wait-cluster-ready}))))
+            (is (= (:nodes test) @nodes))))))))
+
+(deftest in-fault-restart-does-not-wait-for-quorum
+  (let [started (atom [])]
+    (with-redefs [rdb/start-node! (fn [_ node] (swap! started conj node))
+                  rdb/wait-ready! (fn [& _] (throw (ex-info "active partition has quorum blocked" {})))]
+      (is (= :started (db/start! (rdb/db) {} "n2")))
+      (is (= ["n2"] @started)))))
 
 (deftest drive-fault-checks-daemon-access-and-restores-original-mode
   (let [test {:nodes ["n1"] :topology :3x2}

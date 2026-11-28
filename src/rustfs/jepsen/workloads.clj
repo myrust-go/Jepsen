@@ -52,87 +52,107 @@
         (finally (s3/close-client! c)))))
 
   (invoke! [_ _test op]
-    (case (:f op)
-      :read
-      (try
-        (let [{:keys [body]} (s3/get-object! conn bucket key)]
-          (assoc op :type :ok :value (edn/read-string body)))
-        (catch Throwable e
-          (let [{:keys [class]} (s3/classify-exception e)]
-            (if (= class :not-found)
-              (assoc op :type :ok :value nil)
-              (handle-read-err op e)))))
+    (let [key (get op :register-key key)]
+      (case (:f op)
+        :read
+        (try
+          (let [{:keys [body]} (s3/get-object! conn bucket key)]
+            (assoc op :type :ok :value (edn/read-string body)))
+          (catch Throwable e
+            (let [{:keys [class]} (s3/classify-exception e)]
+              (if (= class :not-found)
+                (assoc op :type :ok :value nil)
+                (handle-read-err op e)))))
 
-      :write
-      (try
-        (s3/put-object! conn bucket key (pr-str (:value op)))
-        (assoc op :type :ok)
-        (catch Throwable e
-          (handle-write-err op e)))
+        :write
+        (try
+          (s3/put-object! conn bucket key (pr-str (:value op)))
+          (assoc op :type :ok)
+          (catch Throwable e
+            (handle-write-err op e)))
 
-      :delete
-      (try
-        (s3/delete-object! conn bucket key)
-        (assoc op :type :ok)
-        (catch Throwable e
-          (handle-write-err op e)))
+        :delete
+        (try
+          (s3/delete-object! conn bucket key)
+          (assoc op :type :ok)
+          (catch Throwable e
+            (handle-write-err op e)))
 
-      :cas
-      (let [[expected replacement] (:value op)]
-        ;; Only the conditional PUT is a write. A failed read means the PUT was
-        ;; never sent, so the CAS definitely did not happen. Recording that as
-        ;; :info lets Knossos explain an illegal later read as "the CAS landed".
-        (if (nil? expected)
-          (try
-            (s3/put-object! conn bucket key (pr-str replacement) :if-none-match "*")
-            (assoc op :type :ok)
-            (catch Throwable e
-              (handle-write-err op e)))
-          (let [observed (try
-                           (let [{:keys [body etag]} (s3/get-object! conn bucket key)]
-                             {:value (edn/read-string body) :etag etag})
-                           (catch Throwable e
-                             (let [classified (s3/classify-exception e)]
-                               (if (= :not-found (:class classified))
-                                 :absent
-                                 {:read-failed? true :classified classified}))))]
-            (cond
-              (= observed :absent)
-              (assoc op :type :fail :error :not-found)
+        :cas
+        (let [[expected replacement] (:value op)]
+          ;; Only the conditional PUT is a write. A failed read means the PUT was
+          ;; never sent, so the CAS definitely did not happen. Recording that as
+          ;; :info lets Knossos explain an illegal later read as "the CAS landed".
+          (if (nil? expected)
+            (try
+              (s3/put-object! conn bucket key (pr-str replacement) :if-none-match "*")
+              (assoc op :type :ok)
+              (catch Throwable e
+                (handle-write-err op e)))
+            (let [observed (try
+                             (let [{:keys [body etag]} (s3/get-object! conn bucket key)]
+                               {:value (edn/read-string body) :etag etag})
+                             (catch Throwable e
+                               (let [classified (s3/classify-exception e)]
+                                 (if (= :not-found (:class classified))
+                                   :absent
+                                   {:read-failed? true :classified classified}))))]
+              (cond
+                (= observed :absent)
+                (assoc op :type :fail :error :not-found)
 
-              (:read-failed? observed)
-              (let [{:keys [class status code message]} (:classified observed)]
-                (assoc op :type :fail :error [:cas-read-not-attempted class status code message]))
+                (:read-failed? observed)
+                (let [{:keys [class status code message]} (:classified observed)]
+                  (assoc op :type :fail :error [:cas-read-not-attempted class status code message]))
 
-              (not= (:value observed) expected)
-              (assoc op :type :fail :error :cas-value-mismatch)
+                (not= (:value observed) expected)
+                (assoc op :type :fail :error :cas-value-mismatch)
 
-              :else
-              (try
-                (s3/put-object! conn bucket key (pr-str replacement)
-                                :if-match (str "\"" (:etag observed) "\""))
-                (assoc op :type :ok)
-                (catch Throwable e
-                  (handle-write-err op e)))))))))
+                :else
+                (try
+                  (s3/put-object! conn bucket key (pr-str replacement)
+                                  :if-match (str "\"" (:etag observed) "\""))
+                  (assoc op :type :ok)
+                  (catch Throwable e
+                    (handle-write-err op e))))))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
 
+(defrecord RegisterGenerator [gen next-value observed]
+  gen/Generator
+  (op [this test ctx]
+    (when-let [[op gen'] (gen/op gen test ctx)]
+      (let [this' (assoc this :gen gen')
+            n (inc next-value)]
+        (case (:f op)
+          :write [(assoc op :value n) (assoc this' :next-value n)]
+          :cas [(assoc op :value [(get observed (:register-key op)) n])
+                (assoc this' :next-value n)]
+          [op this']))))
+
+  (update [this test ctx {:keys [f type value register-key] :as event}]
+    (let [this' (assoc this :gen (gen/update gen test ctx event))]
+      (if (and (= :ok type) register-key)
+        (assoc-in this' [:observed register-key]
+                  (case f :delete nil :cas (second value) value))
+        this'))))
+
 (defn register-workload
   [opts]
-  (let [next-val (atom 0)
-        r (fn [_ _] {:type :invoke :f :read})
-        w (fn [_ _] {:type :invoke :f :write :value (swap! next-val inc)})
-        d (fn [_ _] {:type :invoke :f :delete})
-        cas (fn [_ _]
-              (let [cur @next-val
-                    exp (if (zero? cur) nil (rand-int (inc cur)))
-                    rep (swap! next-val inc)]
-                {:type :invoke :f :cas :value [exp rep]}))]
-    {:client (RegisterClient. nil (:bucket opts) "jepsen-register")
-     :generator (gen/mix [r r w cas d])
+  (let [first-key "jepsen-register"
+        keys (cons first-key (map #(str first-key "-" %) (range 1 (:key-count opts 4))))
+        choices (for [key keys f [:read :read :write :cas :delete]]
+                  (fn [_ _] {:type :invoke :f f :register-key key}))]
+    {:client (RegisterClient. nil (:bucket opts) first-key)
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :cas :value [nil -1] :register-probe :create})
+                        (gen/once {:type :invoke :f :cas :value [nil -2] :register-probe :conflict})
+                        (gen/once {:type :invoke :f :cas :value [-1 -3] :register-probe :replace}))
+     :generator (->RegisterGenerator (gen/mix choices) 0 {})
      :checker (checker/compose
                {:linearizable (rcheck/linearizable-register-checker)
+                :conditional-coverage (rcheck/register-conditional-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :cas)})}))
 
 ;; ---------------------------------------------------------------------------
