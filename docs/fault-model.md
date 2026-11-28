@@ -45,4 +45,4 @@ Docker containers share the host Linux kernel clock (`CAP_SYS_TIME` in one conta
 
 The register workload first runs a successful conditional create, an S3 conflict on the same object, and a successful ETag replacement. Its concurrent phase uses recent observations as CAS candidates. Knossos checks each object separately, with a five-second search budget per key. A timed-out key leaves the register result inconclusive unless another key proves a violation.
 
-Restarts during a fault window start the process and return control to the nemesis. The recovery phase removes the remaining faults and then verifies that the S3 API responds on every node before final verification.
+Client traffic and faults use separate time limits. A future fault therefore leaves busy clients eligible to continue in their configured window. Restarts during a fault window start the process and return control to the nemesis. The recovery phase removes the remaining faults and then verifies that the S3 API responds on every node before final verification.

@@ -3,10 +3,13 @@
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
+            [jepsen.generator :as gen]
+            [jepsen.generator.test :as gtest]
             [jepsen.nemesis :as nemesis]
             [rustfs.jepsen.core :as core]
             [rustfs.jepsen.db :as rdb]
-            [rustfs.jepsen.nemesis :as rnem]))
+            [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.workloads :as workloads]))
 
 (deftest only-requested-faults-are-installed
   (let [opts {:db (rdb/db) :nodes ["n1" "n2" "n3"]}]
@@ -41,6 +44,25 @@
                   rdb/wait-ready! (fn [& _] (throw (ex-info "active partition has quorum blocked" {})))]
       (is (= :started (db/start! (rdb/db) {} "n2")))
       (is (= ["n2"] @started)))))
+
+(deftest a-late-fault-does-not-end-the-client-window-early
+  (let [opts {:workload :register :topology :3x2 :host-template "n%d" :pools 1
+              :nodes ["n1" "n2" "n3"] :rate 20 :time-limit 5 :faults #{:partition}}
+        faults [{:type :info :f :start-partition}
+                {:type :info :f :late-partition :time 30000000000}]
+        clients (gen/repeat {:type :invoke :f :read})
+        complete (fn [_ op]
+                   (if (= :nemesis (:process op))
+                     (update op :time inc)
+                     (-> op (assoc :type :ok) (update :time + 1000000000))))]
+    (with-redefs [rnem/build-nemesis-package (constantly {:generator faults})
+                  workloads/workloads {:register (constantly {:generator clients})}]
+      (let [test (core/rustfs-test opts)
+            events (gtest/simulate test gtest/default-context (:generator test) complete)
+            reads (gtest/invocations events)]
+        (is (not-any? #(= :late-partition (:f %)) events))
+        (is (< 2 (count reads)))
+        (is (some #(< 3000000000 (:time %) 5000000000) reads))))))
 
 (deftest drive-fault-checks-daemon-access-and-restores-original-mode
   (let [test {:nodes ["n1"] :topology :3x2}

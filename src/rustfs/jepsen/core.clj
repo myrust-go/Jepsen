@@ -148,11 +148,13 @@
                          #{:wait-cluster-ready} (rnem/readiness-barrier-nemesis)})
                        (:nemesis nem-pkg))
         client-gen (->> (:generator workload)
-                        (gen/stagger (/ 1.0 (:rate opts'))))
-        during-gen (->> (if-let [nem-gen (:generator nem-pkg)]
-                          (gen/nemesis nem-gen client-gen)
-                          client-gen)
+                        (gen/stagger (/ 1.0 (:rate opts')))
                         (gen/time-limit (:time-limit opts')))
+        ;; A distant scheduled fault must not end the client phase while all
+        ;; client threads are waiting for their current requests to complete.
+        during-gen (if-let [nem-gen (:generator nem-pkg)]
+                     (gen/nemesis (gen/time-limit (:time-limit opts') nem-gen) client-gen)
+                     client-gen)
         recovery-gen (gen/phases
                       (gen/log "Healing all nemesis faults")
                       (when-let [final-nem (:final-generator nem-pkg)]
