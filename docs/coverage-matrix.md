@@ -1,10 +1,12 @@
-# RustFS Jepsen 31-Workload Coverage Matrix (5 Core + 19 Enterprise + 7 Scanner)
+# RustFS Jepsen workload coverage
+
+The suite registers 33 workloads across core, enterprise, scanner and composite checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Core Workloads (`--suite core`)
 
 | Workload | Engine / Checker | Verified Invariants |
 |---|---|---|
-| `register` | Knossos `linearizable` (`S3Register`) | Linearizable PUT / GET / DELETE / conditional `If-Match` & `If-None-Match` CAS |
+| `register` | Bounded Knossos per key | Linearizable PUT / GET / DELETE and conditional CAS, with explicit success and conflict samples |
 | `append` | Elle `list-append` | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) |
 | `versioned` | `versioned-checker` | Non-empty `VersionId`, zero lost acknowledged versions, SHA-256 integrity, `ListObjectVersions` completeness |
 | `multipart` | `multipart-checker` | 5 MiB S3-compliant multipart all-or-nothing visibility & exact post-heal SHA-256 |
@@ -36,7 +38,7 @@
 
 ## Scanner-Centric Issue-Driven Workloads (`--suite scanner`, 7 Workloads)
 
-Directly targeting the 7 real production scanner/heal/bitrot/MRF/ILM/replication/pool-fencing failure classes from 75+ `rustfs/rustfs` and `rustfs/backlog` issues:
+The scanner checkers evaluate observed scanner and data-plane evidence. Admin HTTP success alone does not demonstrate a scan, failover, recovery or repair.
 
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
@@ -47,3 +49,15 @@ Directly targeting the 7 real production scanner/heal/bitrot/MRF/ILM/replication
 | S5 | `scanner-delete-recovery` | `scanner-delete-recovery-checker` | `#9517`, `#9560`, `#8464`, `#8666`, `#9673`, `#9594`, `#9461`, `#9647`, `#9015`: zero phantom keys or resurrected buckets, outdated-gen heal, ignores `.rustfs`, bounded legacy-residue quarantine, `DeleteObject` succeeds under `ENOSPC`, cleans sub-quorum MPUs |
 | S6 | `scanner-ilm-repl-coupling` | `scanner-ilm-repl-coupling-checker` | `#8620`, `#8454`, `#8768`, `#9354`, `#9670`, `#8834`, `#8758`, `#9434`, `#8321`, `#7959`: deleted ILM stays stopped after restart, benign already-deleted expiry, replication backfill & zero HEAD-405 heal loops, atomic restore copy-back, tierless no-op & corrupt skip |
 | S7 | `scanner-pool-fence` | `scanner-pool-fence-checker` | `#8456`, `#8961`, `#8477`, `#9469`, `#7967`, `#8667`, `#7968`, `#9196`, `#8564`, `backlog#2932`, `#2147`: bounded cache working set, dynamic concurrency recovery, transient drive recovery, non-blocking status reads, >64 part probe, zero decommission `FileCorrupt` / cleanup orphans |
+
+## Live fixtures
+
+| Workload | Required evidence |
+|---|---|
+| `site-replication` | Configure replication and a separate S3 peer in advance. Set `--site-peer-endpoint` and `--site-peer-bucket` with access for the test credentials. The harness compares acknowledged object digests on both sites. |
+| `on-demand-migration` | Configure and enable migration for the test bucket. Supply `--migration-fixture-key` and `--migration-fixture-sha256` for an object present only on the source. The harness checks an increase in inline or background pull counters and an exact read of that fixture. |
+| `lifecycle-transition` | Configure a transition rule and provide `--transition-storage-class`. Evidence includes a matching storage class and the acknowledged payload. |
+| `decommission-safety`, `rebalance-safety` | The fixture must expose the active and completed states of the same movement. The test verifies acknowledged object payloads after completion. |
+| `expansion-decommission-all-features`, `expansion-rebalance-all-features` | Provide two pools and a client thread for each node. A passing run requires active movement around successful S3 operations, matching terminal movement with positive progress and final checks from every endpoint. |
+
+Other enterprise cases can require an external replicator, notification sink, audit sink, identity provider, licensed feature or tier fixture. An available Admin route alone yields an inconclusive result when the workload lacks the feature-specific observation.

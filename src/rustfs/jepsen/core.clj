@@ -14,7 +14,8 @@
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.topology :as topo]
-            [rustfs.jepsen.workloads :as rwork]))
+            [rustfs.jepsen.workloads :as rwork])
+  (:import [java.net URI]))
 
 (defn parse-csv-keywords
   [s]
@@ -25,6 +26,14 @@
          (remove str/blank?)
          (map keyword)
          set)))
+
+(defn- s3-endpoint? [endpoint]
+  (try
+    (let [uri (URI/create endpoint)]
+      (and (#{"http" "https"} (.getScheme uri)) (.getHost uri)
+           (#{"" "/"} (.getPath uri))
+           (not-any? some? [(.getUserInfo uri) (.getQuery uri) (.getFragment uri)])))
+    (catch IllegalArgumentException _ false)))
 
 (def cli-opts
   [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2)."
@@ -81,6 +90,18 @@
    [nil "--bucket NAME" "Target S3 bucket name for this test."
     :default "jepsen"]
 
+   [nil "--site-peer-endpoint URL" "S3 endpoint of a preconfigured site-replication peer, using the test credentials."
+    :validate [s3-endpoint? "Use an HTTP or HTTPS endpoint without credentials, query parameters or a path."]]
+
+   [nil "--site-peer-bucket NAME" "Preconfigured bucket on the site-replication peer."]
+
+   [nil "--migration-fixture-key KEY" "Known source-only object key in a preconfigured migration bucket."]
+
+   [nil "--migration-fixture-sha256 HEX" "Expected SHA-256 of the source-only migration fixture."
+    :validate [#(re-matches #"[0-9a-f]{64}" %) "Must be a lowercase SHA-256 digest."]]
+
+   [nil "--transition-storage-class CLASS" "Expected storage class of a preconfigured lifecycle transition."]
+
    ["-r" "--rate HZ" "Target client request rate in operations per second."
     :default 10
     :parse-fn read-string
@@ -123,15 +144,17 @@
         nem-pkg (rnem/build-nemesis-package opts')
         full-nemesis (if (:final-generator nem-pkg)
                        (nemesis/compose
-                        {(nemesis/fs (:nemesis nem-pkg)) (:nemesis nem-pkg)
+                        {(set (nemesis/fs (:nemesis nem-pkg))) (:nemesis nem-pkg)
                          #{:wait-cluster-ready} (rnem/readiness-barrier-nemesis)})
                        (:nemesis nem-pkg))
         client-gen (->> (:generator workload)
-                        (gen/stagger (/ 1.0 (:rate opts'))))
-        during-gen (->> (if-let [nem-gen (:generator nem-pkg)]
-                          (gen/nemesis nem-gen client-gen)
-                          client-gen)
+                        (gen/stagger (/ 1.0 (:rate opts')))
                         (gen/time-limit (:time-limit opts')))
+        ;; A distant scheduled fault must not end the client phase while all
+        ;; client threads are waiting for their current requests to complete.
+        during-gen (if-let [nem-gen (:generator nem-pkg)]
+                     (gen/nemesis (gen/time-limit (:time-limit opts') nem-gen) client-gen)
+                     client-gen)
         recovery-gen (gen/phases
                       (gen/log "Healing all nemesis faults")
                       (when-let [final-nem (:final-generator nem-pkg)]
@@ -140,12 +163,13 @@
                          (gen/sleep 5)
                          (gen/log "Verifying post-heal S3 readiness across all cluster nodes")
                          (gen/nemesis {:type :info :f :wait-cluster-ready}))))
+        warmup (gen/clients (:warmup-generator workload))
         full-gen (if-let [fg (:final-generator workload)]
-                   (gen/phases during-gen
+                   (gen/phases warmup during-gen
                                recovery-gen
                                (gen/log "Running final post-heal verification")
                                (gen/clients fg))
-                   (gen/phases during-gen recovery-gen))]
+                   (gen/phases warmup during-gen recovery-gen))]
     (merge tests/noop-test
            opts'
            {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts')))
@@ -157,7 +181,7 @@
             :plot {:nemeses (:perf nem-pkg)}
             :checker (checker/compose
                       {:perf (checker/perf {:nemeses (:perf nem-pkg)})
-                       :stats (checker/stats)
+                       :stats (rcheck/operation-stats-checker)
                        :exceptions (checker/unhandled-exceptions)
                        :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
                        :timeline (timeline/html)

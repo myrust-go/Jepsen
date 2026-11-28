@@ -7,15 +7,48 @@
   (`:valid? false`) on any observed invariant violation."
   (:require [jepsen.checker :as checker]))
 
-(defn- ok-ops [history f]
-  (filter #(and (= :ok (:type %)) (= f (:f %))) history))
+(def ^:private required-evidence
+  {:scanner-checkpoint-verify [:cycle-state :checkpoint-resumed-after-failover? :checkpoint-advanced-after-fault?
+                               :unresolved-cycle-mismatch :follower-permanently-paused? :resumed-after-max-dirs?]
+   :scanner-usage-verify [:usage-state :expected-objects :observed-objects :bucket-failure-debt
+                          :readonly-tmp-restore-ok? :legacy-floor-self-healed? :ilm-decrement-reflected?
+                          :certified-bucket-quota-503s]
+   :scanner-mrf-verify [:pending-mrf :recreate-failed-loops :scanner-heal-executed :read-repair-executed
+                        :stranded-backup-converged? :valid-child-preserved?]
+   :scanner-bitrot-verify [:eexist-failures :xl-meta-bitrot-healed? :tail-truncation-healed?
+                           :stale-delete-marker-reconciled? :drives-healed-accurate? :stuck-in-permanent-deep-mode?]
+   :scanner-delete-verify [:phantom-keys :resurrected-buckets :outdated-gen-reconciled? :system-dir-deferred
+                           :infinite-retry-storm? :enospc-delete-succeeded? :sub-quorum-mp-cleaned?]
+   :scanner-ilm-repl-verify [:deleted-rule-still-expiring? :already-deleted-error-storm :backfill-completed?
+                             :site-repl-size-inflated? :head405-heal-retries :premature-restore-expiry?
+                             :tierless-bucket-walks :tier-corrupt-orphan-skipped?]
+   :scanner-pool-fence-verify [:peak-cache-entries :cache-cap :concurrency-recovered? :drive-recovered-without-restart?
+                               :status-read-lock-timeouts :over-64-parts-probed? :source-orphans-after-cleanup
+                               :list-file-corrupt-errors :odm-resurrected-tombstones]})
 
-(defn- finalize-verdict [final-op v errors]
-  (cond
-    (seq errors) false
-    (nil? final-op) :unknown
-    (true? (:admin-unavailable? v)) :unknown
-    :else true))
+(defn- evidence-value? [k v]
+  (case k
+    :cycle-state (#{:completed :superseded} v)
+    :usage-state (#{:certified :partial :usage-not-durable} v)
+    (if (.endsWith (name k) "?")
+      (boolean? v)
+      (and (number? v) (not (neg? v)) (== v (bigint v))))))
+
+(defn- measured [op]
+  (into {} (filter (fn [[k v]] (evidence-value? k v)))
+        (select-keys (:value op) (required-evidence (:f op)))))
+
+(defn- last-verification [history f]
+  (last (filter #(and (= f (:f %)) (#{:ok :fail :info} (:type %))) history)))
+
+(defn- verdict [f op evidence errors]
+  (let [missing (into [] (remove #(contains? evidence %)) (required-evidence f))]
+    {:valid? (cond
+               (seq errors) false
+               (or (not= :ok (:type op)) (:admin-unavailable? (:value op)) (seq missing)) :unknown
+               :else true)
+     :missing-evidence missing
+     :errors errors}))
 
 ;; ---------------------------------------------------------------------------
 ;; S1. Scanner Checkpoint Failover & SATB Convergence Checker
@@ -25,11 +58,11 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-checkpoint-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-checkpoint-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
-              (and v (not (:admin-unavailable? v)) (not= :completed (:cycle-state v)))
+              (= :superseded (:cycle-state v))
               (conj {:type :scanner-cycle-did-not-converge :state (:cycle-state v)})
 
               (and v (false? (:checkpoint-resumed-after-failover? v)))
@@ -46,8 +79,7 @@
 
               (and v (false? (:resumed-after-max-dirs? v)))
               (conj {:type :scanner-halted-after-cycle-max-dirs}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-checkpoint-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S2. Scanner Usage Census Durability & Dirty-Journal Convergence Checker
@@ -57,16 +89,16 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-usage-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-usage-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
-              (and v (not (:admin-unavailable? v)) (not= :certified (:usage-state v)))
+              (#{:usage-not-durable :partial} (:usage-state v))
               (conj {:type :usage-not-durable-or-partial :state (:usage-state v)})
 
-              (and v (pos? (or (:expected-objects v) 0))
-                   (zero? (or (:observed-objects v) 0)))
-              (conj {:type :usage-baseline-stuck-at-zero :expected (:expected-objects v)})
+              (and (= :certified (:usage-state v)) (number? (:expected-objects v))
+                   (number? (:observed-objects v)) (not (== (:expected-objects v) (:observed-objects v))))
+              (conj {:type :usage-count-mismatch :expected (:expected-objects v) :observed (:observed-objects v)})
 
               (and v (pos? (or (:bucket-failure-debt v) 0)))
               (conj {:type :uncleared-bucket-failure-debt :debt (:bucket-failure-debt v)})
@@ -82,8 +114,7 @@
 
               (and v (pos? (or (:certified-bucket-quota-503s v) 0)))
               (conj {:type :cluster-wide-quota-503-during-scan :count (:certified-bucket-quota-503s v)}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-usage-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S3. Scanner MRF Discharge & Anti-Starvation Checker
@@ -93,8 +124,8 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-mrf-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-mrf-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
               (and v (pos? (or (:pending-mrf v) 0)))
@@ -114,8 +145,7 @@
 
               (and v (false? (:valid-child-preserved? v)))
               (conj {:type :parent-heal-deleted-valid-child}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-mrf-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S4. Scanner Deep Bitrot, `xl.meta` Corruption & Tail-Truncation Checker
@@ -125,10 +155,14 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-bitrot-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-bitrot-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
+              (let [n (:verified-payload-mismatches (:value final-op))]
+                (and (= :ok (:type final-op)) (number? n) (pos? n)))
+              (conj {:type :acknowledged-version-missing-or-corrupt})
+
               (and v (pos? (or (:eexist-failures v) 0)))
               (conj {:type :inplace-heal-eexist-failure :count (:eexist-failures v)})
 
@@ -146,8 +180,7 @@
 
               (and v (:stuck-in-permanent-deep-mode? v))
               (conj {:type :scanner-stuck-in-permanent-deep-mode}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-bitrot-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S5. Scanner Delete Recovery, Legacy Residue & ENOSPC Delete Checker
@@ -157,8 +190,8 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-delete-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-delete-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
               (and v (pos? (or (:phantom-keys v) 0)))
@@ -181,8 +214,7 @@
 
               (and v (false? (:sub-quorum-mp-cleaned? v)))
               (conj {:type :sub-quorum-multipart-leak}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-delete-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S6. Scanner ILM, Replication Backfill & Tier Recovery Coupling Checker
@@ -192,8 +224,8 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-ilm-repl-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-ilm-repl-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
               (and v (:deleted-rule-still-expiring? v))
@@ -219,8 +251,7 @@
 
               (and v (false? (:tier-corrupt-orphan-skipped? v)))
               (conj {:type :tier-removal-wedged-by-file-corrupt}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-ilm-repl-verify final-op v errors)))))
 
 ;; ---------------------------------------------------------------------------
 ;; S7. Scanner Pacing, Bounded Memory, Drive Recovery & Pool Fence Checker
@@ -230,8 +261,8 @@
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [final-op (last (ok-ops history :scanner-pool-fence-verify))
-            v (:value final-op)
+      (let [final-op (last-verification history :scanner-pool-fence-verify)
+            v (when (= :ok (:type final-op)) (measured final-op))
             errors
             (cond-> []
               (and v (number? (:peak-cache-entries v)) (number? (:cache-cap v))
@@ -260,5 +291,4 @@
 
               (and v (pos? (or (:odm-resurrected-tombstones v) 0)))
               (conj {:type :odm-backfill-resurrected-tombstone :count (:odm-resurrected-tombstones v)}))]
-        {:valid? (finalize-verdict final-op v errors)
-         :errors errors}))))
+        (verdict :scanner-pool-fence-verify final-op v errors)))))

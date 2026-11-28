@@ -3,20 +3,39 @@
   helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
   signing."
   (:require [clojure.string :as str])
-  (:import [java.net URI]
+  (:import [java.net URI URLEncoder]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration Instant ZoneOffset ZonedDateTime]
            [java.time.format DateTimeFormatter]
            [javax.crypto Mac]
-           [javax.crypto.spec SecretKeySpec]))
+           [javax.crypto.spec SecretKeySpec]
+           [software.amazon.awssdk.protocols.jsoncore JsonNode JsonNodeParser]))
 
 (def ^:private amz-date-fmt
   (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'"))
 
 (def ^:private date-stamp-fmt
   (DateTimeFormatter/ofPattern "yyyyMMdd"))
+
+(def ^:private json-parser (JsonNodeParser/create))
+
+(defn- json-value [^JsonNode node]
+  (cond
+    (.isObject node) (into {} (map (fn [[k v]] [k (json-value v)])) (.asObject node))
+    (.isArray node) (mapv json-value (.asArray node))
+    (.isString node) (.asString node)
+    (.isBoolean node) (.asBoolean node)
+    (.isNumber node) (bigdec (.asNumber node))))
+
+(defn response-json
+  "Decode JSON evidence from a successful Admin HTTP response."
+  [{:keys [status body]}]
+  (when (and (number? status) (<= 200 status 299) (string? body))
+    (try
+      (json-value (.parse json-parser ^String body))
+      (catch RuntimeException _ nil))))
 
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
@@ -177,6 +196,54 @@
    :mrf-status              "/rustfs/admin/v3/heal"
    :delete-recovery         "/rustfs/admin/v3/scanner/status"
    :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"})
+
+(defn migration-status-path [bucket]
+  (str (:on-demand-migration paths) "/" (URLEncoder/encode ^String bucket StandardCharsets/UTF_8) "/status"))
+
+(defn pool-entries [document]
+  (cond
+    (vector? document) document
+    (vector? (get document "pools")) (get document "pools")))
+
+(defn- positive-counter? [n]
+  (and (number? n) (pos? n)))
+
+(defn movement-state
+  "Interpret a documented movement status for the requested pool or rebalance ID."
+  [mode identity document]
+  (let [pools (pool-entries document)]
+    (case mode
+      :decommission
+      (let [matches (filter #(and (number? identity) (number? (get % "id"))
+                                  (== identity (get % "id"))) pools)
+            pool (when (= 1 (count matches)) (first matches))
+            details (get pool "decommissionInfo")]
+        (cond
+          (or (true? (get details "failed")) (true? (get details "canceled"))) :failed
+          (and (= "Complete" (get pool "status"))
+               (= "Decommissioned" (get pool "poolStatus"))
+               (true? (get details "complete"))
+               (every? false? (map details ["failed" "canceled" "queued"]))
+               (empty? (get details "queuedBuckets"))
+               (positive-counter? (get details "objectsDecommissioned"))) :completed
+          (#{"Running" "Started" "InProgress"} (get pool "status")) :active
+          :else :unknown))
+
+      :rebalance
+      (let [statuses (mapv #(get % "status") pools)
+            moved? (fn [pool]
+                     (some #(positive-counter? (get-in pool ["progress" %]))
+                           ["objects" "versions" "bytes"]))]
+        (cond
+          (or (not (string? identity)) (str/blank? identity)
+              (not= identity (get document "id")) (empty? pools)) :unknown
+          (some #{"Failed" "Stopped"} statuses) :failed
+          (some #{"Started"} statuses) :active
+          (and (every? #{"Completed" "None"} statuses)
+               (some #(and (= "Completed" (get % "status")) (moved? %)) pools)) :completed
+          :else :unknown))
+
+      :unknown)))
 
 (defn- capability-proof-transient?
   [{:keys [status body]}]

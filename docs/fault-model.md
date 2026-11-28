@@ -39,6 +39,10 @@ Docker containers share the host Linux kernel clock (`CAP_SYS_TIME` in one conta
 
 | `:valid?` | Meaning | Next Step |
 |---|---|---|
-| `true` | History satisfied Knossos / Elle and all custom invariants | Archive artifacts |
-| `false` | Confirmed consistency violation | Inspect `timeline.html`, Elle anomaly cycle graph, and `n*/rustfs.log`; file an issue using the Consistency Violation template |
-| `:unknown` | History inconclusive (e.g., fault injection or recovery raised an exception, or a checker reached its search limit) | Inspect the checker details in `results.edn` before rerunning |
+| `true` | Every required checker passed for the recorded history | Archive the history with its workload, topology and fault settings |
+| `false` | At least one checker rejected the recorded evidence | Find the failing component in `results.edn` and inspect its operations in the history before filing a consistency issue |
+| `:unknown` | A required checker lacked evidence or could not finish | Inspect the component's reason, including unavailable fixtures, missing successful operations, failed fault injection or an analysis budget |
+
+The register workload first runs a successful conditional create, an S3 conflict on the same object, and a successful ETag replacement. Its concurrent phase uses recent observations as CAS candidates. Knossos checks each object separately, with a five-second search budget per key. A timed-out key leaves the register result inconclusive unless another key proves a violation.
+
+Client traffic and faults use separate time limits. A future fault therefore leaves busy clients eligible to continue in their configured window. Restarts during a fault window start the process and return control to the nemesis. The recovery phase removes the remaining faults and then verifies that the S3 API responds on every node before final verification.

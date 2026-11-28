@@ -9,11 +9,12 @@
                         Jepsen :info on writes so Knossos & Elle model ambiguous
                         commits accurately)."
   (:require [clojure.string :as str])
-  (:import [java.net URI]
+  (:import [java.net ConnectException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
+           [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
            [software.amazon.awssdk.core.exception SdkClientException]
            [software.amazon.awssdk.core.sync RequestBody]
@@ -155,7 +156,11 @@
        :message (.getMessage s3e)})
 
     (instance? SdkClientException e)
-    {:class :indeterminate :status nil :code "SdkClientException" :message (.getMessage e)}
+    (let [causes (take-while some? (iterate #(.getCause ^Throwable %) e))
+          connection-not-open? (some #(or (instance? ConnectException %)
+                                         (instance? UnknownHostException %)) causes)]
+      {:class (if connection-not-open? :definite-fail :indeterminate)
+       :status nil :code "SdkClientException" :message (.getMessage e)})
 
     :else
     {:class :indeterminate
@@ -179,6 +184,7 @@
         retry-strategy (-> (StandardRetryStrategy/builder) (.maxAttempts 1) (.build))
         client-config (-> (ClientOverrideConfiguration/builder)
                           (.retryStrategy ^RetryStrategy retry-strategy)
+                          (.apiCallTimeout timeout)
                           (.build))
         creds (StaticCredentialsProvider/create
                (AwsBasicCredentials/create access-key secret-key))
@@ -200,15 +206,25 @@
   (when client
     (try (.close client) (catch Throwable _))))
 
+(def ^:private bucket-setup-request
+  (-> (AwsRequestOverrideConfiguration/builder)
+      (.apiCallTimeout (Duration/ofSeconds 30))
+      (.build)))
+
 (defn ensure-bucket!
   "Idempotently create `bucket` and optionally enable S3 versioning or Object Lock."
   [^S3Client client bucket & {:keys [versioned? object-lock?]
                               :or {versioned? false object-lock? false}}]
   (try
-    (.headBucket client (-> (HeadBucketRequest/builder) (.bucket bucket) (.build)))
+    (.headBucket client (-> (HeadBucketRequest/builder)
+                            (.bucket bucket)
+                            (.overrideConfiguration bucket-setup-request)
+                            (.build)))
     (catch S3Exception _
       (try
-        (let [cb (-> (CreateBucketRequest/builder) (.bucket bucket))
+        (let [cb (-> (CreateBucketRequest/builder)
+                     (.bucket bucket)
+                     (.overrideConfiguration bucket-setup-request))
               _ (when object-lock? (.objectLockEnabledForBucket cb true))]
           (.createBucket client (.build cb)))
         (catch S3Exception e
@@ -220,6 +236,7 @@
      client
      (-> (PutBucketVersioningRequest/builder)
          (.bucket bucket)
+         (.overrideConfiguration bucket-setup-request)
          (.versioningConfiguration
           (-> (VersioningConfiguration/builder)
               (.status BucketVersioningStatus/ENABLED)
@@ -246,7 +263,7 @@
 
 (defn get-object!
   "Read object at `bucket`/`key` (optionally specific `version-id`).
-  Returns {:body string :bytes byte-array :etag str :version-id str :sha256 str}."
+  Returns payload bytes, SHA-256, ETag, version ID and storage class."
   [^S3Client client bucket key & {:keys [version-id]}]
   (let [b (-> (GetObjectRequest/builder)
               (.bucket bucket)
@@ -259,6 +276,7 @@
      :bytes raw
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :storage-class (.storageClassAsString resp)
      :sha256 (sha256-hex raw)}))
 
 (defn delete-object!

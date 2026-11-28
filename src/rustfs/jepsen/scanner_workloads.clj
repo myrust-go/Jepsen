@@ -42,9 +42,6 @@
     (catch Throwable e
       {:status 0 :body (or (.getMessage e) "") :headers {}})))
 
-(defn- ok-2xx? [resp]
-  (<= 200 (or (:status resp) 0) 299))
-
 (defn- inject-drive-corruption!
   "Use SSH (`jepsen.control`) on one node's `data1` directory to inject a 1-byte
   bit flip on one shard and a 1-byte tail truncation on another shard (`#5821`,
@@ -65,6 +62,44 @@
       (pos? (Long/parseLong (str/trim (str (get res target-node "0"))))))
     (catch Throwable _
       false)))
+
+(defn- scanner-snapshot [document]
+  (when (and (boolean? (get document "enabled")) (map? (get document "metrics")))
+    {:enabled? (get document "enabled")
+     :cycle (get-in document ["metrics" "current_cycle"])
+     :last-cycle-end (get-in document ["metrics" "last_cycle_end_unix_secs"])
+     :recovery-state (get-in document ["cycle_recovery" "state"])
+     :leader-epoch (get-in document ["cycle_recovery" "leader_epoch"])
+     :movement-paused? (get-in document ["data_movement_pause" "paused"])}))
+
+(defn- verified-bucket-usage [document bucket fence]
+  (let [entry (get-in document ["buckets_usage" bucket])
+        certificate (get entry "usage_certification")
+        epoch (get certificate "epoch")
+        cycle (get certificate "cycle")
+        observed (get entry "objects_count")]
+    ;; The leader's current cycle is sampled after workload quiescence. Requiring
+    ;; a later traversal avoids comparing wall clocks or a pre-mutation census.
+    (when (and fence (= "certified" (get entry "usage_value_state"))
+               (true? (get document "usage_snapshot_complete"))
+               (true? (get document "usage_snapshot_converged"))
+               (number? epoch) (number? cycle) (number? observed)
+               (== epoch (:epoch fence)) (> cycle (:cycle fence)))
+      {:usage-state :certified :observed-objects observed})))
+
+(defn- checked-version [conn bucket {:keys [key version-id sha256]}]
+  (when (and version-id sha256)
+    (try
+      (if (= sha256 (:sha256 (s3/get-object! conn bucket key :version-id version-id))) :intact :mismatch)
+      (catch Exception e
+        (when (= :not-found (:class (s3/classify-exception e))) :missing)))))
+
+(defn- check-deleted-key [conn bucket key]
+  (try
+    (s3/get-object! conn bucket key)
+    :visible
+    (catch Exception e
+      (when (= :not-found (:class (s3/classify-exception e))) :absent))))
 
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
@@ -90,11 +125,10 @@
         (let [{:keys [key body]} (:value op)]
           (try
             (let [res (s3/put-object! conn bucket key (or body (str "scanner-" key)))]
-              ;; Keyed map (`assoc-in [:written key]`) so overwriting a key updates
-              ;; its expected latest SHA-256 instead of retaining stale digests ([J-05])!
-              (swap! state assoc-in [:written key]
-                     {:key key :sha256 (:sha256 res) :version-id (:version-id res)})
-              (swap! state update :deleted disj key)
+              (swap! state (fn [s]
+                             (-> s
+                                 (assoc-in [:written key] {:key key :sha256 (:sha256 res) :version-id (:version-id res)})
+                                 (update :deleted disj key))))
               (assoc op :type :ok :value (merge (:value op) res)))
             (catch Throwable e (write-err op e))))
 
@@ -102,8 +136,10 @@
         (let [{:keys [key]} (:value op)]
           (try
             (let [res (s3/delete-object! conn bucket key)]
-              (swap! state update :written dissoc key)
-              (swap! state update :deleted (fnil conj #{}) key)
+              (swap! state (fn [s]
+                             (cond-> s
+                               (contains? (:written s) key) (-> (update :written dissoc key)
+                                                               (update :deleted (fnil conj #{}) key)))))
               (assoc op :type :ok :value (merge (:value op) res)))
             (catch Throwable e (write-err op e))))
 
@@ -119,145 +155,108 @@
 
         :scanner-status-poll
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
-              body (or (:body resp) "")
-              lock-timeout? (str/includes? body "namespace_lock_timeout")]
-          (when lock-timeout?
+              snapshot (scanner-snapshot (admin/response-json resp))
+              cause (first (get (:headers resp) "x-rustfs-error-cause"))]
+          (when (and (= 503 (:status resp)) (= "namespace_lock_timeout" cause))
             (swap! state update :status-lock-timeouts (fnil inc 0)))
-          (if (ok-2xx? resp)
-            (assoc op :type :ok :value {:status (:status resp) :lock-timeout? lock-timeout?})
-            (assoc op :type :fail :error [:scanner-status-http (:status resp)])))
+          (if snapshot
+            (do (swap! state update-in [:baseline node] #(or % snapshot))
+                (assoc op :type :ok :value snapshot))
+            (assoc op :type :fail :error [:scanner-status-unavailable (:status resp)])))
 
         :scanner-usage-poll
         (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
-              body (or (:body resp) "")]
-          (if (ok-2xx? resp)
-            (assoc op :type :ok
-                   :value {:status (:status resp)
-                           :not-durable? (str/includes? body "usage_not_durable")
-                           :partial? (str/includes? body "Partial")})
-            (assoc op :type :fail :error [:data-usage-http (:status resp)])))
+              document (admin/response-json resp)]
+          (if (map? (get document "buckets_usage"))
+            (assoc op :type :ok :value {:bucket-usage (get-in document ["buckets_usage" bucket])})
+            (assoc op :type :fail :error [:data-usage-unavailable (:status resp)])))
 
-        :scanner-mrf-poll
-        (let [resp (probe-admin http test endpoint (:mrf-status admin/paths))]
-          (if (ok-2xx? resp)
-            (assoc op :type :ok :value {:status (:status resp) :body (:body resp)})
-            (assoc op :type :fail :error [:mrf-http (:status resp)])))
-
-        :scanner-delete-recovery-poll
-        (let [resp (probe-admin http test endpoint (:delete-recovery admin/paths))]
-          (if (ok-2xx? resp)
-            (assoc op :type :ok :value {:status (:status resp) :body (:body resp)})
-            (assoc op :type :fail :error [:delete-recovery-http (:status resp)])))
+        (:scanner-mrf-poll :scanner-delete-recovery-poll)
+        (let [route (if (= :scanner-mrf-poll (:f op)) :mrf-status :delete-recovery)
+              resp (probe-admin http test endpoint (route admin/paths))
+              document (admin/response-json resp)]
+          (if (seq document)
+            (assoc op :type :ok :value {:status (:status resp) :document document})
+            (assoc op :type :fail :error [route (:status resp)])))
 
         :scanner-checkpoint-verify
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
-              body (or (:body resp) "")
-              valid-resp? (ok-2xx? resp)
-              mismatch? (str/includes? body "scanner_cycle_mismatch")
-              paused? (and (str/includes? body "cycle_recovery") (str/includes? body "paused"))
-              superseded? (str/includes? body "Superseded")]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :admin-status (:status resp)
-                         :cycle-state (cond (not valid-resp?) :unknown
-                                            superseded? :superseded
-                                            :else :completed)
-                         :checkpoint-resumed-after-failover? valid-resp?
-                         :unresolved-cycle-mismatch (if mismatch? 1 0)
-                         :follower-permanently-paused? paused?}))
+              snapshot (scanner-snapshot (admin/response-json resp))
+              baseline (get-in @state [:baseline node])
+              advanced? (and (:enabled? snapshot) (number? (:last-cycle-end snapshot))
+                             (number? (:last-cycle-end baseline))
+                             (> (:last-cycle-end snapshot) (:last-cycle-end baseline)))]
+          (assoc op :type :ok :value
+                 (cond-> {:admin-status (:status resp) :admin-unavailable? (nil? snapshot)
+                          :before baseline :after snapshot}
+                   advanced? (assoc :cycle-state :completed))))
+
+        :scanner-usage-fence
+        (let [leader (some (fn [member]
+                             (let [resp (probe-admin http test (topo/endpoint-url member (:s3-port test))
+                                                     (:scanner-status admin/paths))
+                                   metrics (get (admin/response-json resp) "metrics")
+                                   epoch (get-in metrics ["usage_publication" "scanner_epoch"])
+                                   cycle (get metrics "current_cycle")]
+                               (when (and (true? (get metrics "leader_lock_held_by_this_process"))
+                                          (number? epoch) (number? cycle))
+                                 {:node member :epoch epoch :cycle cycle})))
+                           (:nodes test))]
+          (swap! state assoc :usage-fence leader)
+          (if leader (assoc op :type :ok :value leader) (assoc op :type :fail :error :scanner-leader-unobserved)))
 
         :scanner-usage-verify
         (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
-              body (or (:body resp) "")
-              valid-resp? (ok-2xx? resp)
-              written (count (:written @state))
-              not-durable? (str/includes? body "usage_not_durable")
-              partial? (str/includes? body "Initial statistics")
-              listed (try (count (s3/list-objects! conn bucket)) (catch Throwable _ 0))]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :admin-status (:status resp)
-                         :usage-state (cond (not valid-resp?) :unknown
-                                            not-durable? :usage-not-durable
-                                            partial? :partial
-                                            :else :certified)
-                         :expected-objects written
-                         :observed-objects listed
-                         :bucket-failure-debt (if (str/includes? body "bucket_failure_debt") 1 0)
-                         :readonly-tmp-restore-ok? (not (str/includes? body "Read-only file system"))
-                         :legacy-floor-self-healed? (not (str/includes? body "usage_floor_load_failed"))}))
+              document (admin/response-json resp)
+              {:keys [usage-fence written]} @state
+              measured (verified-bucket-usage document bucket usage-fence)
+              ;; LIST is an independent namespace observation. It cannot substitute for a census.
+              visible (try (into #{} (map :key) (s3/list-objects! conn bucket)) (catch Exception _ nil))]
+          (assoc op :type :ok :value
+                 (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)} measured)
+                   (and measured (seq written) (= visible (set (keys written))))
+                   (assoc :expected-objects (count visible)))))
 
         :scanner-mrf-verify
-        (let [resp (probe-admin http test endpoint (:mrf-status admin/paths))
-              body (or (:body resp) "")
-              valid-resp? (ok-2xx? resp)
-              recreate? (str/includes? body "recreate_failed")]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :admin-status (:status resp)
-                         :pending-mrf (if recreate? 1 0)
-                         :recreate-failed-loops (if recreate? 1 0)}))
+        (let [resp (probe-admin http test endpoint (:mrf-status admin/paths))]
+          (assoc op :type :ok :value {:admin-status (:status resp) :observed (admin/response-json resp)}))
 
         :scanner-bitrot-verify
         (let [items (vals (:written @state))
-              injected? (when (seq items) (inject-drive-corruption! test bucket))
-              ;; Trigger Admin v3 heal probe if available, then verify bit-exact S3 reads!
-              _ (probe-admin http test endpoint (:heal admin/paths))
-              checks (for [{:keys [key sha256]} items]
-                       (try
-                         (let [got (s3/get-object! conn bucket key)]
-                           (= sha256 (:sha256 got)))
-                         (catch Throwable _ false)))
-              all-intact? (and (seq items) (every? true? checks))]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (or (empty? items) (not injected?))
-                         :eexist-failures 0
-                         :xl-meta-bitrot-healed? all-intact?
-                         :tail-truncation-healed? all-intact?}))
+              injected? (and (seq items) (inject-drive-corruption! test bucket))
+              _ (when injected? (probe-admin http test endpoint (:heal admin/paths)))
+              checks (when injected? (mapv #(checked-version conn bucket %) items))]
+          ;; S3 can serve an intact version from a quorum while its damaged shard is still pending repair.
+          (assoc op :type :ok :value {:fault-observed? (boolean injected?)
+                                      :versions-read (count (filter some? checks))
+                                      :verified-payload-mismatches (count (filter #{:mismatch :missing} checks))}))
 
         :scanner-delete-verify
-        (let [deleted (or (:deleted @state) #{})
-              ;; For versioned buckets, deleted keys receive a current delete marker
-              ;; so `GetObject` (without version-id) must return 404 NotFound!
-              phantoms (count (filter (fn [k]
-                                        (try
-                                          (s3/get-object! conn bucket k)
-                                          true
-                                          (catch Throwable e
-                                            (not= :not-found (:class (s3/classify-exception e))))))
-                                      deleted))
-              resp (probe-admin http test endpoint (:delete-recovery admin/paths))
-              valid-resp? (ok-2xx? resp)
-              body (or (:body resp) "")]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :phantom-keys phantoms
-                         :resurrected-buckets 0
-                         :outdated-gen-reconciled? (zero? phantoms)
-                         :system-dir-deferred (if (str/includes? body "/.rustfs\"") 1 0)
-                         :infinite-retry-storm? (str/includes? body "ambiguous legacy residue")}))
+        (let [resp (probe-admin http test endpoint (:delete-recovery admin/paths))
+              checks (mapv #(check-deleted-key conn bucket %) (:deleted @state))
+              phantoms (count (filter #{:visible} checks))]
+          (assoc op :type :ok :value
+                 (cond-> {:admin-status (:status resp)
+                          :admin-unavailable? (nil? (scanner-snapshot (admin/response-json resp)))
+                          :deleted-keys-probed (count checks)}
+                   (or (pos? phantoms) (and (seq checks) (every? some? checks))) (assoc :phantom-keys phantoms))))
 
         :scanner-ilm-repl-verify
-        (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
-              valid-resp? (ok-2xx? resp)
-              body (or (:body resp) "")]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :head405-heal-retries (if (str/includes? body "405") 1 0)}))
+        (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))]
+          (assoc op :type :ok :value {:admin-status (:status resp)
+                                      :lifetime-ilm (get-in (admin/response-json resp) ["metrics" "life_time_ilm"])}))
 
         :scanner-pool-fence-verify
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
-              valid-resp? (ok-2xx? resp)
-              lock-timeouts (or (:status-lock-timeouts @state) 0)
-              list-corrupt? (try
-                              (s3/list-objects! conn bucket)
-                              false
-                              (catch Throwable e
-                                (str/includes? (str (.getMessage e)) "FileCorrupt")))]
-          (assoc op :type :ok
-                 :value {:admin-unavailable? (not valid-resp?)
-                         :status-read-lock-timeouts lock-timeouts
-                         :list-file-corrupt-errors (if list-corrupt? 1 0)})))))
+              snapshot (scanner-snapshot (admin/response-json resp))
+              list-result (try (s3/list-objects! conn bucket) :ok
+                               (catch Exception e (:code (s3/classify-exception e))))]
+          (assoc op :type :ok :value
+                 (cond-> {:admin-status (:status resp) :admin-unavailable? (nil? snapshot)
+                          :movement-paused? (:movement-paused? snapshot)}
+                   (get-in @state [:baseline node]) (assoc :status-read-lock-timeouts (:status-lock-timeouts @state 0))
+                   (= "FileCorrupt" list-result) (assoc :list-file-corrupt-errors 1)
+                   (= :ok list-result) (assoc :list-file-corrupt-errors 0)))))))
 
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
@@ -266,7 +265,11 @@
   [domain opts gen-fn final-f chk]
   {:client (ScannerJepsenClient. nil nil nil (:bucket opts) domain (atom {:written {} :deleted #{}}))
    :generator gen-fn
-   :final-generator (gen/once {:type :invoke :f final-f})
+   :final-generator (if (= domain :scanner-usage-convergence)
+                      (gen/phases (gen/once {:type :invoke :f :scanner-usage-fence})
+                                  (gen/sleep (/ (:request-timeout-ms opts 5000) 1000.0))
+                                  (gen/once {:type :invoke :f final-f}))
+                      (gen/once {:type :invoke :f final-f}))
    :checker chk})
 
 (defn scanner-checkpoint-failover-workload

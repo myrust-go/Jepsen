@@ -1,6 +1,14 @@
 (ns rustfs.jepsen.s3-test
   (:require [clojure.test :refer [deftest is testing]]
-            [rustfs.jepsen.s3 :as s3]))
+            [rustfs.jepsen.s3 :as s3])
+  (:import [java.net ConnectException SocketTimeoutException UnknownHostException]
+           [software.amazon.awssdk.core.exception SdkClientException]))
+
+(deftest only-pre-connection-sdk-errors-are-definite
+  (let [classify (fn [cause] (:class (s3/classify-exception (SdkClientException/create "transport" cause))))]
+    (is (= :definite-fail (classify (ConnectException. "connection refused"))))
+    (is (= :definite-fail (classify (UnknownHostException. "unresolvable host"))))
+    (is (= :indeterminate (classify (SocketTimeoutException. "response timed out"))))))
 
 (deftest error-classification-test
   (testing "404 and NoSuchKey map to :not-found"

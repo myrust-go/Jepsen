@@ -20,7 +20,6 @@
        non-resurrection of deletes, intact version chains, intact WORM retention,
        intact tags, and exact ListObjectsV2 results."
   (:require [clojure.set :as set]
-            [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -137,7 +136,9 @@
                                                   :secret-key (:secret-key test)
                                                   :timeout-ms 10000})]
             (info "Admin v3 pools/list after expansion:" (:status pools-resp) (:body pools-resp))
-            (swap! state assoc :pools-list-body (:body pools-resp) :pools-list-status (:status pools-resp)))
+            (swap! state assoc
+                   :pools-list-status (:status pools-resp)
+                   :listed-pools (count (admin/pool-entries (admin/response-json pools-resp)))))
 
           (if (= mode :decommission)
             (let [resp (admin/start-pool-decommission! {:http http
@@ -146,30 +147,33 @@
                                                         :access-key (:access-key test)
                                                         :secret-key (:secret-key test)})]
               (info "Started Pool 0 Decommission:" (:status resp) (:body resp))
-              (swap! state assoc :movement-started? true :movement-start-body (:body resp)))
+              (swap! state assoc :movement-started? true :movement-id 0))
             (let [resp (admin/start-pool-rebalance! {:http http
                                                      :endpoint endpoint
                                                      :access-key (:access-key test)
                                                      :secret-key (:secret-key test)})]
               (info "Started Cross-Pool Rebalance:" (:status resp) (:body resp))
-              (swap! state assoc :movement-started? true :movement-start-body (:body resp))))
+              (swap! state assoc :movement-started? true
+                     :movement-id (get (admin/response-json resp) "id"))))
 
           (swap! state assoc :expanded? true)
           (finally
             (s3/close-client! conn)))))))
 
-(defn- movement-settled?
-  [mode body]
-  (let [b (str/lower-case (str body))]
-    (if (= mode :decommission)
-      (or (str/includes? b "\"complete\"")
-          (str/includes? b "\"completed\"")
-          (str/includes? b "\"decommissioned\"")
-          (str/includes? b "\"drained\""))
-      (or (not (str/includes? b "\"started\""))
-          (str/includes? b "\"completed\"")
-          (str/includes? b "\"succeeded\"")
-          (str/includes? b "\"stopped\"")))))
+(defn- record-indeterminate-write
+  [state key sha256]
+  (cond-> (update-in state [:maybe-crud key] (fnil conj #{}) sha256)
+    (contains? (:deleted state) key)
+    (-> (update :deleted disj key)
+        (update :maybe-deleted (fnil conj #{}) key))))
+
+(defn- observe-sha256 [conn bucket key & {:keys [version-id]}]
+  (try
+    {:found? true :sha256 (:sha256 (s3/get-object! conn bucket key :version-id version-id))}
+    (catch Throwable e
+      (if (= :not-found (:class (s3/classify-exception e)))
+        {:found? false}
+        (throw e)))))
 
 (defrecord ExpansionCompositeClient [conn http endpoint base-bucket mode state lock-obj]
   client/Client
@@ -205,11 +209,7 @@
               (catch Throwable e
                 (let [res (write-err op e)]
                   (when (= :info (:type res))
-                    (swap! state (fn [s]
-                                   (cond-> (update-in s [:maybe-crud key] (fnil conj #{}) cand-sha)
-                                     (contains? (:deleted s) key)
-                                     (-> (update :deleted disj key)
-                                         (update :maybe-deleted (fnil conj #{}) key))))))
+                    (swap! state record-indeterminate-write key cand-sha))
                   res)))))
 
         :crud-delete
@@ -247,11 +247,7 @@
                 (catch Throwable e
                   (let [res (write-err op e)]
                     (when (= :info (:type res))
-                      (swap! state (fn [s]
-                                     (cond-> (update-in s [:maybe-crud dst-key] (fnil conj #{}) src-sha)
-                                       (contains? (:deleted s) dst-key)
-                                       (-> (update :deleted disj dst-key)
-                                           (update :maybe-deleted (fnil conj #{}) dst-key))))))
+                      (swap! state record-indeterminate-write dst-key src-sha))
                     res)))
               (assoc op :type :fail :error :source-absent))))
 
@@ -292,7 +288,7 @@
               (catch Throwable e
                 (let [res (write-err op e)]
                   (when (= :info (:type res))
-                    (swap! state update-in [:maybe-crud key] (fnil conj #{}) cand-sha))
+                    (swap! state record-indeterminate-write key cand-sha))
                   res)))))
 
         :versioned-put
@@ -375,6 +371,8 @@
                                               :access-key (:access-key test)
                                               :secret-key (:secret-key test)})]
             (assoc op :type :ok :value {:movement-status (:status m-resp)
+                                        :movement-state (admin/movement-state mode (:movement-id @state)
+                                                                              (admin/response-json m-resp))
                                         :usage-status (:status u-resp)}))
           (catch Throwable e
             (read-err op e)))
@@ -384,7 +382,8 @@
           (let [status-path (if (= mode :decommission)
                               (:pool-decommission admin/paths)
                               (:rebalance-status admin/paths))
-                deadline (+ (System/currentTimeMillis) 60000)
+                movement-id (:movement-id @state)
+                deadline (+ (System/currentTimeMillis) (:movement-verify-timeout-ms test 60000))
                 final-move-resp
                 (loop []
                   (let [r (admin/admin-request! {:http http
@@ -393,7 +392,7 @@
                                                  :access-key (:access-key test)
                                                  :secret-key (:secret-key test)
                                                  :timeout-ms 10000})]
-                    (if (or (movement-settled? mode (:body r))
+                    (if (or (#{:completed :failed} (admin/movement-state mode movement-id (admin/response-json r)))
                             (> (System/currentTimeMillis) deadline))
                       r
                       (do (Thread/sleep 1500) (recur)))))
@@ -405,24 +404,16 @@
                  (for [k all-crud-keys
                        :let [allowed (cond-> (set (get-in snap [:maybe-crud k]))
                                        (get-in snap [:crud k]) (conj (get-in snap [:crud k])))
-                             outcome (try {:found? true :sha256 (:sha256 (s3/get-object! conn (:crud bkts) k))}
-                                          (catch Throwable e
-                                            (let [{:keys [class]} (s3/classify-exception e)]
-                                              (if (= class :not-found)
-                                                {:found? false}
-                                                {:error (.getMessage e)}))))
-                             ok? (cond
-                                   (:error outcome) false
-                                   (:found? outcome) (contains? allowed (:sha256 outcome))
-                                   :else (contains? maybe-del k))]
+                             outcome (observe-sha256 conn (:crud bkts) k)
+                             ok? (if (:found? outcome)
+                                   (contains? allowed (:sha256 outcome))
+                                   (or (contains? maybe-del k) (not (contains? (:crud snap) k))))]
                        :when (not ok?)]
                    {:key k :allowed allowed :maybe-deleted? (contains? maybe-del k) :actual outcome}))
                 resurrected
                 (vec
                  (for [dk (set/difference (set (:deleted snap)) maybe-del)
-                       :let [exists? (try (s3/get-object! conn (:crud bkts) dk) true
-                                          (catch Throwable e
-                                            (not= :not-found (:class (s3/classify-exception e)))))]
+                       :let [exists? (:found? (observe-sha256 conn (:crud bkts) dk))]
                        :when exists?]
                    dk))
                 listed-crud (mapv :key (s3/list-objects! conn (:crud bkts)))
@@ -430,8 +421,8 @@
                 version-mismatches
                 (vec
                  (for [{:keys [key version-id sha256]} (:versions snap)
-                       :let [got (try (:sha256 (s3/get-object! conn (:ver bkts) key :version-id version-id))
-                                      (catch Throwable e [:err (.getMessage e)]))]
+                       :let [got (when (and (seq version-id) (not= "null" version-id))
+                                   (:sha256 (observe-sha256 conn (:ver bkts) key :version-id version-id)))]
                        :when (not= got sha256)]
                    {:key key :version-id version-id :expected sha256 :actual got}))
                 worm-results
@@ -445,8 +436,7 @@
                                        (catch Throwable e
                                          (let [{:keys [status code]} (s3/classify-exception e)]
                                            {:blocked? true :status status :code code})))
-                             got-sha (try (:sha256 (s3/get-object! conn (:worm bkts) k :version-id version-id))
-                                          (catch Throwable _ nil))]]
+                             got-sha (:sha256 (observe-sha256 conn (:worm bkts) k :version-id version-id))]]
                    {:key k
                     :version-id version-id
                     :sha-ok? (= got-sha sha256)
@@ -459,16 +449,17 @@
                 (vec
                  (for [[k exp] (:tags snap)
                        :let [allowed (conj (set (get-in snap [:maybe-tags k])) exp)
-                             got-sha (try (:sha256 (s3/get-object! conn (:tag bkts) k))
-                                          (catch Throwable _ nil))
-                             got-tags (try (s3/get-object-tagging! conn (:tag bkts) k)
-                                           (catch Throwable _ nil))]
-                       :when (not (contains? allowed {:sha256 got-sha :tags got-tags}))]
-                   {:key k :allowed allowed :actual {:sha256 got-sha :tags got-tags}}))]
+                             {:keys [sha256 found?]} (observe-sha256 conn (:tag bkts) k)
+                             got-tags (when found? (s3/get-object-tagging! conn (:tag bkts) k))]
+                       :when (not (contains? allowed {:sha256 sha256 :tags got-tags}))]
+                   {:key k :allowed allowed :actual {:sha256 sha256 :tags got-tags}}))]
             (assoc op :type :ok
                    :value {:mode mode
+                           :endpoint endpoint
                            :movement-started? (boolean (:movement-started? snap))
+                           :movement-id movement-id
                            :pools-list-status (:pools-list-status snap)
+                           :listed-pools (:listed-pools snap)
                            :final-movement-status (:status final-move-resp)
                            :final-movement-body (:body final-move-resp)
                            :checked-crud (count all-crud-keys)
@@ -479,6 +470,7 @@
                            :resurrected resurrected
                            :duplicate-in-list? (not= (count listed-crud) (count (set listed-crud)))
                            :list-missing (vec (set/difference must-exist-keys (set listed-crud)))
+                           :list-phantoms (vec (set/difference (set listed-crud) all-crud-keys))
                            :version-mismatches version-mismatches
                            :worm-failures worm-failures
                            :worm-non403-rejections worm-503-anomalies
@@ -489,54 +481,65 @@
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
 
+(defn- check-movement-snapshot [test v]
+  (let [movement (admin/movement-state (:mode v) (:movement-id v)
+                                       (admin/response-json {:status (:final-movement-status v)
+                                                             :body (:final-movement-body v)}))
+        errors (cond-> []
+                 (= :failed movement) (conj {:type :pool-movement-failed})
+                 (seq (:crud-mismatches v))
+                 (conj {:type :crud-or-multipart-or-cas-corruption :details (:crud-mismatches v)})
+                 (seq (:resurrected v)) (conj {:type :deleted-keys-resurrected :keys (:resurrected v)})
+                 (:duplicate-in-list? v) (conj {:type :duplicate-keys-in-cross-pool-list})
+                 (seq (:list-missing v)) (conj {:type :missing-keys-in-cross-pool-list :keys (:list-missing v)})
+                 (seq (:list-phantoms v)) (conj {:type :phantom-keys-in-cross-pool-list :keys (:list-phantoms v)})
+                 (seq (:version-mismatches v))
+                 (conj {:type :versioned-history-corruption :details (:version-mismatches v)})
+                 (seq (:worm-failures v)) (conj {:type :worm-lock-or-payload-compromised :details (:worm-failures v)})
+                 (seq (:tag-mismatches v)) (conj {:type :object-tags-lost-or-corrupted :details (:tag-mismatches v)}))]
+    {:valid? (cond
+               (seq errors) false
+               (and (:movement-started? v) (= :completed movement)
+                    (<= (or (:pools test) 2) (or (:listed-pools v) 0))
+                    (every? #(pos? (get v % 0)) [:checked-crud :checked-versions :checked-worm :checked-tags])
+                    (empty? (:worm-non403-rejections v))) true
+               :else :unknown)
+     :movement-state movement
+     :summary (select-keys v [:checked-crud :checked-versions :checked-worm :checked-tags
+                              :final-movement-status :worm-non403-rejections])
+     :errors errors}))
+
 (defn expansion-movement-composite-checker
-  "Validate all functional invariants across live multi-pool expansion + concurrent
-  Decommission or Rebalance."
+  "Check movement identity and completion, in-movement IO, and all final endpoints."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [worm-ops (filter #(and (= :ok (:type %)) (= :worm-verify-and-put (:f %))) history)
-            mid-worm-leaks (filter #(false? (get-in % [:value :worm-delete-blocked?])) worm-ops)
-            snaps (filter #(and (= :ok (:type %)) (= :composite-final-verify (:f %))) history)
-            final-snap (last snaps)]
-        (cond
-          (seq mid-worm-leaks)
-          {:valid? false
-           :errors [{:type :worm-deleted-during-pool-movement :count (count mid-worm-leaks)}]}
-
-          (nil? final-snap)
-          {:valid? :unknown :reason :no-composite-final-verify}
-
-          (not (:movement-started? (:value final-snap)))
-          {:valid? :unknown :reason :pool-movement-not-started}
-
-          :else
-          (let [v (:value final-snap)
-                errors
-                (vec
-                 (concat
-                  (when-not (<= 200 (or (:pools-list-status v) 0) 299)
-                    [{:type :pools-list-failed :status (:pools-list-status v)}])
-                  (when-not (<= 200 (or (:final-movement-status v) 0) 299)
-                    [{:type :movement-status-http-error :status (:final-movement-status v)}])
-                  (when (seq (:crud-mismatches v))
-                    [{:type :crud-or-multipart-or-cas-corruption :details (:crud-mismatches v)}])
-                  (when (seq (:resurrected v))
-                    [{:type :deleted-keys-resurrected :keys (:resurrected v)}])
-                  (when (:duplicate-in-list? v)
-                    [{:type :duplicate-keys-in-cross-pool-list}])
-                  (when (seq (:list-missing v))
-                    [{:type :missing-keys-in-cross-pool-list :keys (:list-missing v)}])
-                  (when (seq (:version-mismatches v))
-                    [{:type :versioned-history-corruption :details (:version-mismatches v)}])
-                  (when (seq (:worm-failures v))
-                    [{:type :worm-lock-or-payload-compromised :details (:worm-failures v)}])
-                  (when (seq (:tag-mismatches v))
-                    [{:type :object-tags-lost-or-corrupted :details (:tag-mismatches v)}])))]
-            {:valid? (empty? errors)
-             :summary (select-keys v [:mode :checked-crud :checked-versions :checked-worm :checked-tags
-                                      :final-movement-status :worm-non403-rejections])
-             :errors errors}))))))
+    (check [_ test history _opts]
+      (let [ok (filter #(= :ok (:type %)) history)
+            mid-worm-leaks (filter #(and (= :worm-verify-and-put (:f %))
+                                        (false? (get-in % [:value :worm-delete-blocked?]))) ok)
+            active-probes (filter #(and (= :admin-movement-probe (:f %))
+                                        (= :active (get-in % [:value :movement-state]))) ok)
+            window (when (seq active-probes) [(:index (first active-probes)) (:index (last active-probes))])
+            io-in-window? (when-let [[start end] window]
+                            (some #(and (#{:crud-put :crud-delete :crud-copy :cas-update :multipart-put
+                                           :versioned-put :worm-verify-and-put :tag-put-and-retag} (:f %))
+                                        (< start (:index %) end)) ok))
+            snapshots (filter #(= :composite-final-verify (:f %)) ok)
+            by-endpoint (into {} (map (fn [{:keys [value]}] [(:endpoint value) (check-movement-snapshot test value)])) snapshots)
+            expected (set (map #(topo/endpoint-url % (:s3-port test)) (:nodes test)))
+            missing (set/difference expected (set (keys by-endpoint)))
+            errors (cond-> (vec (mapcat :errors (vals by-endpoint)))
+                     (seq mid-worm-leaks)
+                     (conj {:type :worm-deleted-during-pool-movement :count (count mid-worm-leaks)}))]
+        {:valid? (cond
+                   (seq errors) false
+                   (and io-in-window? (empty? missing) (seq by-endpoint)
+                        (every? #(true? (:valid? %)) (vals by-endpoint))) true
+                   :else :unknown)
+         :io-during-movement-observed? (boolean io-in-window?)
+         :missing-endpoints missing
+         :endpoints by-endpoint
+         :errors errors}))))
 
 (defn- build-composite-workload
   [mode opts]
@@ -592,7 +595,7 @@
                            "seq" (str i)}}}))
        (fn [_ _]
          {:type :invoke :f :admin-movement-probe})])
-     :final-generator (gen/once {:type :invoke :f :composite-final-verify})
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :composite-final-verify}))
      :checker (expansion-movement-composite-checker)}))
 
 (defn expansion-decommission-all-features-workload
