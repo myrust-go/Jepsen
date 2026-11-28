@@ -3,11 +3,14 @@
   checkers, proving each catches real `rustfs/rustfs` failure regressions."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as core-checker]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.scanner-checkers :as sc]
+            [rustfs.jepsen.scanner-workloads :as sw]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history [ops]
@@ -217,3 +220,52 @@
             {:process 2 :type :invoke :f :final-get-current :value {:key "ver-0"}}
             {:process 2 :type :ok :f :final-get-current :value {:key "ver-0" :found? true :sha256 "sha-2" :version-id "vid-2"}}])]
       (is (true? (:valid? (checker/check ver-chk nil concurrent-v2-wins {})))))))
+
+(defn- scanner-result [domain operation response initial-state]
+  (let [{:keys [client checker]} ((sw/scanner-workloads domain) {:bucket "fixture"})
+        client (assoc client :node "n1" :state (atom initial-state))]
+    (with-redefs [admin/admin-request! (constantly response)]
+      (let [op (client/invoke! client {:s3-port 9000} {:type :invoke :process 0 :f operation})]
+        [(checker/check checker {} (mk-history [op]) {}) (:value op)]))))
+
+(deftest responses-without-measurements-cannot-qualify-scanner-workloads
+  (with-redefs [s3/list-objects! (constantly [])]
+    (doseq [[domain op] [[:scanner-checkpoint-failover :scanner-checkpoint-verify]
+                         [:scanner-usage-convergence :scanner-usage-verify]
+                         [:scanner-mrf-discharge :scanner-mrf-verify]
+                         [:scanner-deep-bitrot :scanner-bitrot-verify]
+                         [:scanner-delete-recovery :scanner-delete-verify]
+                         [:scanner-ilm-repl-coupling :scanner-ilm-repl-verify]
+                         [:scanner-pool-fence :scanner-pool-fence-verify]]
+            body ["{}" "{\"message\":\"healthy and completed\"}" "not JSON"]]
+      (let [[result _] (scanner-result domain op {:status 200 :body body} {})]
+        (is (= :unknown (:valid? result)) [domain body])
+        (is (seq (:missing-evidence result)) [domain body])))))
+
+(deftest checkpoint-requires-observed-progress-and-failover
+  (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":3,\"last_cycle_end_unix_secs\":12},"
+                  "\"cycle_recovery\":{\"state\":\"healthy\"},\"data_movement_pause\":{\"paused\":false}}")
+        [result sample] (scanner-result :scanner-checkpoint-failover :scanner-checkpoint-verify
+                                        {:status 200 :body body} {:baseline {"n1" {:last-cycle-end 9}}})]
+    (is (= :completed (:cycle-state sample)))
+    (is (= :unknown (:valid? result)))
+    (is (empty? (:errors result)))
+    (is (some #{:checkpoint-resumed-after-failover?} (:missing-evidence result)))))
+
+(deftest usage-requires-a-fresh-certified-count-for-the-fixture-bucket
+  (with-redefs [s3/list-objects! (fn [& _] [{:key "one"} {:key "two"}])]
+    (let [body (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":1,"
+                    "\"usage_certification\":{\"epoch\":2,\"cycle\":12}}}}")
+          probe (fn [last-cycle]
+                  (scanner-result :scanner-usage-convergence :scanner-usage-verify {:status 200 :body body}
+                                  {:usage-fence {:epoch 2 :cycle last-cycle} :written {"one" {} "two" {}}}))]
+      (is (= :unknown (:valid? (first (probe 13)))))
+      (is (= :usage-count-mismatch (-> (probe 11) first :errors first :type))))))
+
+(deftest unavailable-read-is-distinct-from-a-visible-deleted-key
+  (doseq [[read-fn expected] [[(fn [& _] (throw (RuntimeException. "transport unavailable"))) :unknown]
+                               [(constantly {:body "returned data"}) false]]]
+    (with-redefs [s3/get-object! read-fn]
+      (let [[result _] (scanner-result :scanner-delete-recovery :scanner-delete-verify
+                                       {:status 200 :body "{}"} {:deleted #{"acknowledged-key"}})]
+        (is (= expected (:valid? result)))))))
