@@ -1,6 +1,6 @@
 (ns rustfs.jepsen.enterprise-checker-test
   "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
-  Jepsen checkers and workload registry completeness (39 total workloads)."
+  Jepsen checkers and workload registry completeness (41 total workloads)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -18,12 +18,12 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 39 (count workloads/workloads)))
+  (is (= 41 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
   (is (= 7 (count workloads/scanner-workloads)))
-  (is (= 2 (count workloads/composite-workloads)))
+  (is (= 4 (count workloads/composite-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
@@ -523,3 +523,114 @@
         (client/teardown! c1 opts)
         (client/teardown! c2 opts)
         (is (= 1 @stop-calls))))))
+
+(deftest pool-hot-reload-admin-helpers-and-checker-test
+  (testing "Admin v3 exposes all 6 pool maintenance, config/preflight, and reload paths"
+    (is (= "/rustfs/admin/v3/pools/maintenance/status" (:pool-maintenance-status admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/maintenance/enter" (:pool-maintenance-enter admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/maintenance/exit" (:pool-maintenance-exit admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/config/check" (:pool-config-check admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/preflight" (:pool-preflight admin/paths)))
+    (is (= "/rustfs/admin/v3/pools/reload" (:pool-reload admin/paths))))
+
+  (testing "json-encode round-trips cleanly through response-json and hot-reload-outcome"
+    (let [encoded (admin/json-encode {"mode" "expand" "apply" true "reason" "line \"quoted\""})
+          decoded (admin/response-json {:status 200 :body encoded})
+          outcome (admin/hot-reload-outcome
+                   {"reloaded" true
+                    "aborted" false
+                    "zeroDowntime" true
+                    "maintenanceExited" true
+                    "previousGeneration" 0
+                    "newGeneration" 1
+                    "previousPoolCount" 1
+                    "newPoolCount" 2
+                    "transitionKind" "expand"
+                    "peerResults" [{"endpoint" "n2:9000" "success" true}]})]
+      (is (= "expand" (get decoded "mode")))
+      (is (true? (get decoded "apply")))
+      (is (= "line \"quoted\"" (get decoded "reason")))
+      (is (true? (:reloaded? outcome)))
+      (is (true? (:zero-downtime? outcome)))
+      (is (= 0 (:previous-generation outcome)))
+      (is (= 1 (:new-generation outcome)))
+      (is (empty? (:failed-peers outcome)))))
+
+  (testing "hot-reload-composite-checker validates expand & decommission and rejects PID/guard/data breaches"
+    (let [chk (cw/hot-reload-composite-checker)
+          expand-rec {:target-pools 2
+                      :pids-before {"n1" 2001 "n2" 2002}
+                      :pids-after {"n1" 2001 "n2" 2002}
+                      :pids-preserved? true
+                      :config-drift-locked? true
+                      :guards {:rebalance-409-blocked? true
+                               :bad-syntax-rejected? true
+                               :abort-clean? true
+                               :reentered? true}
+                      :outcome {:reloaded? true
+                                :zero-downtime? true
+                                :previous-generation 0
+                                :new-generation 1
+                                :failed-peers []}}
+          decom-rec {:surviving-pools 1
+                     :surviving-nodes ["n3" "n4"]
+                     :retiring-nodes ["n1" "n2"]
+                     :undrained-rejected? true
+                     :pids-before {"n3" 3001 "n4" 3002}
+                     :pids-after {"n3" 3001 "n4" 3002}
+                     :pids-preserved? true
+                     :outcome {:reloaded? true
+                               :zero-downtime? true
+                               :previous-generation 1
+                               :new-generation 2
+                               :failed-peers []}}
+          base-val {:mode :expand
+                    :endpoint "http://n1:9000"
+                    :retired-node? false
+                    :listed-pools 2
+                    :expansion-records [expand-rec]
+                    :decommission-record nil
+                    :checked-crud 8
+                    :checked-versions 4
+                    :checked-worm 1
+                    :checked-tags 1
+                    :crud-mismatches []
+                    :resurrected []
+                    :duplicate-in-list? false
+                    :list-missing []
+                    :list-phantoms []
+                    :version-mismatches []
+                    :worm-failures []
+                    :tag-mismatches []}
+          good-expand (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify :value base-val}])
+          bad-pid (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify
+                                :value (assoc-in base-val [:expansion-records 0 :pids-preserved?] false)}])
+          bad-guard (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify
+                                  :value (assoc-in base-val [:expansion-records 0 :guards :rebalance-409-blocked?] false)}])
+          good-decom (mk-history [{:process 0 :type :ok :f :hot-reload-final-verify
+                                   :value {:mode :decommission :endpoint "http://n1:9000" :retired-node? true}}
+                                  {:process 1 :type :ok :f :hot-reload-final-verify
+                                   :value (assoc base-val
+                                                 :mode :decommission
+                                                 :endpoint "http://n3:9000"
+                                                 :listed-pools 1
+                                                 :decommission-record decom-rec)}
+                                  {:process 2 :type :ok :f :hot-reload-final-verify
+                                   :value (assoc base-val
+                                                 :mode :decommission
+                                                 :endpoint "http://n4:9000"
+                                                 :listed-pools 1
+                                                 :decommission-record decom-rec)}])
+          bad-undrained (mk-history [{:process 1 :type :ok :f :hot-reload-final-verify
+                                      :value (assoc base-val
+                                                    :mode :decommission
+                                                    :endpoint "http://n3:9000"
+                                                    :listed-pools 1
+                                                    :decommission-record (assoc decom-rec :undrained-rejected? false))}])]
+      (is (true? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} good-expand {}))))
+      (is (= :unknown (:valid? (checker/check chk {:nodes ["n1" "n2"] :s3-port 9000} good-expand {}))))
+      (is (= :unknown (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} (mk-history []) {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} bad-pid {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} bad-guard {}))))
+      (is (true? (:valid? (checker/check chk {:nodes ["n1" "n2" "n3" "n4"] :s3-port 9000} good-decom {}))))
+      (is (false? (:valid? (checker/check chk {:nodes ["n1" "n2" "n3" "n4"] :s3-port 9000} bad-undrained {})))))))

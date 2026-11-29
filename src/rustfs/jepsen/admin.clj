@@ -37,6 +37,45 @@
       (json-value (.parse json-parser ^String body))
       (catch RuntimeException _ nil))))
 
+(defn- escape-json-string
+  [^String s]
+  (let [sb (StringBuilder. "\"")]
+    (dotimes [i (.length s)]
+      (let [ch (.charAt s i)]
+        (case ch
+          \" (.append sb "\\\"")
+          \\ (.append sb "\\\\")
+          \backspace (.append sb "\\b")
+          \formfeed (.append sb "\\f")
+          \newline (.append sb "\\n")
+          \return (.append sb "\\r")
+          \tab (.append sb "\\t")
+          (if (< (int ch) 0x20)
+            (.append sb (format "\\u%04x" (int ch)))
+            (.append sb ch)))))
+    (.append sb "\"")
+    (.toString sb)))
+
+(defn json-encode
+  "Encode a Clojure data structure (map, sequential, string, keyword, boolean,
+  number, nil) as a compact JSON string without external JSON libraries."
+  [v]
+  (cond
+    (nil? v) "null"
+    (boolean? v) (if v "true" "false")
+    (number? v) (str v)
+    (string? v) (escape-json-string v)
+    (keyword? v) (escape-json-string (name v))
+    (map? v) (str "{"
+                  (str/join "," (map (fn [[k val]]
+                                       (str (escape-json-string (if (keyword? k) (name k) (str k)))
+                                            ":"
+                                            (json-encode val)))
+                                     v))
+                  "}")
+    (sequential? v) (str "[" (str/join "," (map json-encode v)) "]")
+    :else (escape-json-string (str v))))
+
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
   (let [mac (Mac/getInstance "HmacSHA256")]
@@ -211,6 +250,12 @@
    :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
    :pool-cancel             "/rustfs/admin/v3/pools/cancel"
    :pool-clear              "/rustfs/admin/v3/pools/clear"
+   :pool-maintenance-status "/rustfs/admin/v3/pools/maintenance/status"
+   :pool-maintenance-enter  "/rustfs/admin/v3/pools/maintenance/enter"
+   :pool-maintenance-exit   "/rustfs/admin/v3/pools/maintenance/exit"
+   :pool-config-check       "/rustfs/admin/v3/pools/config/check"
+   :pool-preflight          "/rustfs/admin/v3/pools/preflight"
+   :pool-reload             "/rustfs/admin/v3/pools/reload"
    :site-repl-status        "/rustfs/admin/v3/site-replication/status"
    :site-repl-info          "/rustfs/admin/v3/site-replication/info"
    :pool-decommission       "/rustfs/admin/v3/decommission/status"
@@ -617,3 +662,108 @@
           :else
           (throw (ex-info "Failed to start RustFS pool rebalance."
                           {:path path :status (:status resp) :body (:body resp)})))))))
+
+(defn admin-json-request!
+  "Issue a SigV4-authenticated Admin v3 request with an optional JSON payload
+  and return {:status :body :headers :json}."
+  [{:keys [payload headers] :as opts}]
+  (let [has-payload? (some? payload)
+        body (if has-payload? (json-encode payload) "")
+        hdrs (cond-> (or headers {})
+               has-payload? (assoc "Content-Type" "application/json"))
+        resp (admin-request! (assoc opts :body body :headers hdrs))]
+    (assoc resp :json (response-json resp))))
+
+(defn pool-maintenance-status!
+  "Fetch `GET /rustfs/admin/v3/pools/maintenance/status`."
+  [opts]
+  (admin-json-request! (assoc opts :method "GET" :path (:pool-maintenance-status paths))))
+
+(defn enter-pool-maintenance!
+  "Enter pool maintenance mode (`expand` or `decommission`) via
+  `POST /rustfs/admin/v3/pools/maintenance/enter`."
+  [{:keys [mode reason config-file-path] :or {mode "expand"} :as opts}]
+  (let [payload (cond-> {"mode" (if (keyword? mode) (name mode) (str mode))}
+                  reason (assoc "reason" reason)
+                  config-file-path (assoc "configFilePath" config-file-path))]
+    (admin-json-request! (assoc opts
+                                :method "POST"
+                                :path (:pool-maintenance-enter paths)
+                                :payload payload))))
+
+(defn exit-pool-maintenance!
+  "Exit pool maintenance mode via `POST /rustfs/admin/v3/pools/maintenance/exit`
+  with `apply` (`true` for live hot-reload cutover, `false` for clean abort)."
+  [{:keys [apply? mode volumes-spec config-file-path timeout-ms]
+    :or {apply? true timeout-ms 120000} :as opts}]
+  (let [payload (cond-> {"apply" (boolean apply?)}
+                  mode (assoc "mode" (if (keyword? mode) (name mode) (str mode)))
+                  volumes-spec (assoc "volumesSpec" volumes-spec)
+                  config-file-path (assoc "configFilePath" config-file-path))]
+    (admin-json-request! (assoc opts
+                                :method "POST"
+                                :path (:pool-maintenance-exit paths)
+                                :payload payload
+                                :timeout-ms timeout-ms))))
+
+(defn check-pool-config!
+  "Validate candidate pool configuration via `POST /rustfs/admin/v3/pools/config/check`."
+  [{:keys [mode volumes-spec config-file-path] :as opts}]
+  (let [payload (cond-> {}
+                  mode (assoc "mode" (if (keyword? mode) (name mode) (str mode)))
+                  volumes-spec (assoc "volumesSpec" volumes-spec)
+                  config-file-path (assoc "configFilePath" config-file-path))]
+    (admin-json-request! (assoc opts
+                                :method "POST"
+                                :path (:pool-config-check paths)
+                                :payload payload))))
+
+(defn preflight-pool-reload!
+  "Run live cluster preflight via `POST /rustfs/admin/v3/pools/preflight`."
+  [{:keys [mode volumes-spec config-file-path timeout-ms]
+    :or {timeout-ms 30000} :as opts}]
+  (let [payload (cond-> {}
+                  mode (assoc "mode" (if (keyword? mode) (name mode) (str mode)))
+                  volumes-spec (assoc "volumesSpec" volumes-spec)
+                  config-file-path (assoc "configFilePath" config-file-path))]
+    (admin-json-request! (assoc opts
+                                :method "POST"
+                                :path (:pool-preflight paths)
+                                :payload payload
+                                :timeout-ms timeout-ms))))
+
+(defn hot-reload-pools!
+  "Trigger direct hot-reload via `POST /rustfs/admin/v3/pools/reload`."
+  [{:keys [mode volumes-spec config-file-path require-maintenance? timeout-ms]
+    :or {timeout-ms 120000} :as opts}]
+  (let [payload (cond-> {}
+                  mode (assoc "mode" (if (keyword? mode) (name mode) (str mode)))
+                  volumes-spec (assoc "volumesSpec" volumes-spec)
+                  config-file-path (assoc "configFilePath" config-file-path)
+                  (some? require-maintenance?) (assoc "requireMaintenance" (boolean require-maintenance?)))]
+    (admin-json-request! (assoc opts
+                                :method "POST"
+                                :path (:pool-reload paths)
+                                :payload payload
+                                :timeout-ms timeout-ms))))
+
+(defn hot-reload-outcome
+  "Parse structured zero-downtime hot-reload evidence from a decoded
+  `maintenance/exit` or `pools/reload` response map."
+  [document]
+  (when (map? document)
+    (let [peer-results (or (get document "peerResults") [])
+          failed-peers (vec (remove #(true? (get % "success")) peer-results))
+          prev-gen (get document "previousGeneration")
+          new-gen (get document "newGeneration")]
+      {:reloaded? (true? (get document "reloaded"))
+       :aborted? (true? (get document "aborted"))
+       :zero-downtime? (true? (get document "zeroDowntime"))
+       :maintenance-exited? (true? (get document "maintenanceExited"))
+       :previous-generation (when (number? prev-gen) (long prev-gen))
+       :new-generation (when (number? new-gen) (long new-gen))
+       :previous-pool-count (when-let [n (get document "previousPoolCount")] (long n))
+       :new-pool-count (when-let [n (get document "newPoolCount")] (long n))
+       :transition-kind (get document "transitionKind")
+       :peer-count (count peer-results)
+       :failed-peers failed-peers})))

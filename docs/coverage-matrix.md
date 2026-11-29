@@ -1,6 +1,6 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 39 workloads across core (5), storage (6), enterprise (19), scanner (7), and composite (2) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 41 workloads across core (5), storage (6), enterprise (19), scanner (7), and composite (4) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Core Workloads (`--suite core`)
 
@@ -70,5 +70,6 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | `lifecycle-transition` | Configure a transition rule and provide `--transition-storage-class`. Evidence includes a matching storage class and the acknowledged payload. |
 | `decommission-safety`, `rebalance-safety` | The fixture must expose the active and completed states of the same movement. The test verifies acknowledged object payloads after completion. |
 | `expansion-decommission-all-features`, `expansion-rebalance-all-features` | Provide two pools and a client thread for each node. A passing run requires active movement around successful S3 operations, matching terminal movement with positive progress and final checks from every endpoint. |
+| `hot-reload-expand-all-features`, `hot-reload-decommission-all-features` | Provide 2+ pools (e.g. `4x4` with `--pools 2`, or `3x2` with `--pools 4` for 3 consecutive expansions) running RustFS with pool maintenance & live hot-reload APIs. A passing run requires verified 4-phase maintenance/preflight/reload evidence, strictly preserved `MainPID` across all existing/surviving nodes, negative guard rejection (409 rebalance block, malformed syntax, clean abort, undrained pool removal), and bit-exact post-reload verification from every surviving endpoint. |
 
 Other enterprise cases can require an external replicator, notification sink, audit sink, identity provider, licensed feature or tier fixture. An available Admin route alone yields an inconclusive result when the workload lacks the feature-specific observation.

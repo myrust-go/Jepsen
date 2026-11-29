@@ -107,11 +107,13 @@
   (let [test {:nodes ["n1" "n2" "n3"] :topology :3x2 :s3-port 9000}
         launch (atom nil)]
     (with-redefs [rdb/write-credentials! (constantly nil)
+                  rdb/write-env-config! (constantly nil)
                   rdb/data-device-ids! (constantly ["1" "2"])
                   cu/start-daemon! (fn [opts & _] (reset! launch [c/*sudo* opts]))]
       (c/su (rdb/start-node! test "n1"))
       (is (= rdb/daemon-user (first @launch)))
-      (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
+      (is (= rdb/pid-file (get-in @launch [1 :pidfile])))
+      (is (= rdb/env-config-file (get-in @launch [1 :env :RUSTFS_CONFIG_FILE]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
   (testing "supported-faults includes all 13 fault injectors"

@@ -14,6 +14,7 @@
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
 
@@ -21,6 +22,7 @@
 (def daemon-user "rustfs-jepsen")
 (def runtime-dir "/run/rustfs-jepsen")
 (def pid-file (str runtime-dir "/rustfs.pid"))
+(def env-config-file (str runtime-dir "/rustfs.env"))
 (def access-key-file (str runtime-dir "/access-key"))
 (def secret-key-file (str runtime-dir "/secret-key"))
 (def log-file "/var/log/rustfs/rustfs.log")
@@ -141,6 +143,39 @@
                (topo/node-name node))
     true))
 
+(defn write-env-config!
+  "Atomically write `RUSTFS_VOLUMES` and runtime config to `env-config-file` so
+  RustFS maintenance mode (`flock` + SHA-256 drift detection) and live hot-reload
+  can inspect and reload it without restarting the daemon."
+  [test volumes]
+  (let [rpc-secret (:rpc-secret test default-rpc-secret)
+        content (str "RUSTFS_ADDRESS=\"0.0.0.0:" (:s3-port test) "\"\n"
+                     "RUSTFS_ACCESS_KEY_FILE=\"" access-key-file "\"\n"
+                     "RUSTFS_SECRET_KEY_FILE=\"" secret-key-file "\"\n"
+                     "RUSTFS_RPC_SECRET=\"" rpc-secret "\"\n"
+                     "RUSTFS_REGION=\"us-east-1\"\n"
+                     "RUSTFS_CONFIG_FILE=\"" env-config-file "\"\n"
+                     "RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS=\"1800\"\n"
+                     "RUSTFS_VOLUMES=\"" volumes "\"\n")
+        tmp-file (str env-config-file ".tmp")]
+    (c/sudo daemon-user
+      (cu/write-file! content tmp-file)
+      (c/exec :mv :-f tmp-file env-config-file))))
+
+(defn node-pid!
+  "Return the currently running RustFS daemon PID on the active SSH node, or nil
+  if no live process matches `pid-file`."
+  []
+  (when (cu/exists? pid-file)
+    (let [raw (str/trim (str (c/exec :cat pid-file)))]
+      (when (re-matches #"\d+" raw)
+        (let [pid (Long/parseLong raw)
+              alive? (try
+                       (c/exec :kill :-0 raw)
+                       true
+                       (catch Throwable _ false))]
+          (when alive? pid))))))
+
 (defn start-node!
   [test node]
   (let [pools (active-pool-count test)
@@ -156,12 +191,15 @@
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
     (info node "starting rustfs server with pools=" pools "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
+    (write-env-config! test volumes)
     (c/sudo daemon-user
       (cu/start-daemon!
        {:env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
                       :RUSTFS_SECRET_KEY_FILE secret-key-file
                       :RUSTFS_RPC_SECRET rpc-secret
                       :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
+                      :RUSTFS_CONFIG_FILE env-config-file
+                      :RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS "1800"
                       :RUSTFS_VOLUMES volumes
                       :RUSTFS_CONSOLE_ENABLE "false"
                       :RUSTFS_REGION "us-east-1"
@@ -245,6 +283,232 @@
                 (fn [t n]
                   (wait-ready! t n)))
     :expanded))
+
+(defn wait-http-listening!
+  "Wait until a newly started standby node accepts HTTP connections on :s3-port."
+  [test node]
+  (let [http (admin/make-http-client 3000)
+        endpoint (topo/endpoint-url node (:s3-port test))
+        deadline (+ (System/currentTimeMillis) (* 1000 (:ready-timeout-sec test 60)))]
+    (try
+      (loop []
+        (let [up? (try
+                    (let [{:keys [status]} (admin/admin-request! {:http http
+                                                                  :endpoint endpoint
+                                                                  :method "GET"
+                                                                  :path "/health/ready"
+                                                                  :timeout-ms 3000})]
+                      (boolean (and (number? status) (#{200 400 403 404 503} status))))
+                    (catch Throwable _ false))]
+          (cond
+            up? (info node "RustFS standby HTTP server listening at" endpoint)
+            (> (System/currentTimeMillis) deadline)
+            (throw (ex-info "Timed out waiting for standby RustFS HTTP listener."
+                            {:node node :endpoint endpoint}))
+            :else (do (Thread/sleep 500) (recur)))))
+      (finally
+        (admin/close-http-client! http)))))
+
+(defn collect-node-pids!
+  "Return a map of {node-name pid} for every node in `nodes`."
+  [test nodes]
+  (let [pids (atom {})]
+    (c/on-nodes test nodes
+                (fn [_t n]
+                  (swap! pids assoc (topo/node-name n) (c/su (node-pid!)))))
+    @pids))
+
+(defn hot-reload-expand-cluster-pools!
+  "Execute the 4-phase zero-downtime pool expansion hot-reload workflow from
+  `current-pools` to `target-pools` WITHOUT stopping or restarting any existing
+  node. Captures before/after MainPIDs and exercises negative maintenance guards
+  when `verify-guards?` is true."
+  [test target-pools & {:keys [verify-guards?] :or {verify-guards? false}}]
+  (let [existing-nodes (active-cluster-nodes test)
+        per-pool (:nodes (get topo/topologies (:topology test)))
+        all-target-nodes (vec (take (* (long target-pools) per-pool) (:nodes test)))
+        new-nodes (vec (drop (count existing-nodes) all-target-nodes))
+        new-volumes (topo/volumes-arg all-target-nodes (:topology test) (:s3-port test) target-pools)
+        standby-test (assoc test :active-pools-atom (atom (long target-pools)))
+        pids-before (collect-node-pids! test existing-nodes)
+        coord-ep (topo/endpoint-url (first existing-nodes) (:s3-port test))
+        http (admin/make-http-client 15000)
+        base-req {:http http
+                  :endpoint coord-ep
+                  :access-key (:access-key test)
+                  :secret-key (:secret-key test)}]
+    (try
+      ;; Phase 1: Enter Expand Maintenance Mode
+      (let [enter-resp (admin/enter-pool-maintenance!
+                        (assoc base-req
+                               :mode "expand"
+                               :reason (str "Jepsen zero-downtime expand to " target-pools " pools")
+                               :config-file-path env-config-file))]
+        (when-not (and (= 200 (:status enter-resp)) (true? (get-in enter-resp [:json "active"])))
+          (throw (ex-info "Failed to enter expand maintenance mode." enter-resp))))
+
+      ;; Optional negative guards: 409 rebalance block, invalid syntax rejection, clean apply=false abort
+      (let [guards
+            (when verify-guards?
+              (let [reb-resp (admin/admin-json-request!
+                              (assoc base-req :method "POST" :path (:rebalance-start admin/paths)))
+                    bad-chk (admin/check-pool-config!
+                             (assoc base-req :mode "expand" :volumes-spec "\"unclosed-quote"))
+                    abort-resp (admin/exit-pool-maintenance! (assoc base-req :apply? false))
+                    reenter (admin/enter-pool-maintenance!
+                             (assoc base-req
+                                    :mode "expand"
+                                    :reason (str "Jepsen re-enter expand to " target-pools " pools")
+                                    :config-file-path env-config-file))]
+                {:rebalance-409-blocked? (= 409 (:status reb-resp))
+                 :bad-syntax-rejected? (and (= 200 (:status bad-chk))
+                                            (false? (get-in bad-chk [:json "valid"])))
+                 :abort-clean? (and (= 200 (:status abort-resp))
+                                    (true? (get-in abort-resp [:json "aborted"]))
+                                    (false? (get-in abort-resp [:json "reloaded"])))
+                 :reentered? (and (= 200 (:status reenter))
+                                  (true? (get-in reenter [:json "active"])))}))]
+
+        ;; Phase 2: Start brand-new pool nodes in standby & stage env file on existing nodes (NO restart!)
+        (c/on-nodes standby-test new-nodes
+                    (fn [t n]
+                      (c/su (start-node! t n))
+                      (wait-http-listening! t n)))
+        (c/on-nodes test existing-nodes
+                    (fn [t _n]
+                      (c/su (write-env-config! t new-volumes))))
+
+        (let [ms-resp (admin/pool-maintenance-status! base-req)
+              drift-ok? (and (= 200 (:status ms-resp))
+                             (true? (get-in ms-resp [:json "configFileChanged"]))
+                             (true? (get-in ms-resp [:json "configFileLocked"])))
+              ;; Phase 3: Config check + live preflight (retry briefly for standby formatsReady)
+              cc-resp (admin/check-pool-config! base-req)
+              pf-deadline (+ (System/currentTimeMillis) 30000)
+              pf-resp (loop []
+                        (let [r (admin/preflight-pool-reload! base-req)]
+                          (if (or (and (= 200 (:status r))
+                                       (true? (get-in r [:json "readyForHotReload"])))
+                                  (> (System/currentTimeMillis) pf-deadline))
+                            r
+                            (do (Thread/sleep 1000) (recur)))))]
+          (when-not (and (= 200 (:status cc-resp))
+                         (true? (get-in cc-resp [:json "valid"]))
+                         (true? (get-in cc-resp [:json "canExitMaintenance"])))
+            (throw (ex-info "Expand config/check failed." cc-resp)))
+          (when-not (and (= 200 (:status pf-resp))
+                         (true? (get-in pf-resp [:json "readyForHotReload"])))
+            (throw (ex-info "Expand preflight failed." pf-resp)))
+
+          ;; Phase 4: Exit Maintenance Mode & Hot-Reload (apply=true)
+          (let [exit-resp (admin/exit-pool-maintenance! (assoc base-req :apply? true))
+                outcome (admin/hot-reload-outcome (:json exit-resp))]
+            (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome))
+              (throw (ex-info "Zero-downtime expand hot-reload failed." {:resp exit-resp :outcome outcome})))
+            (when-let [a (:active-pools-atom test)]
+              (reset! a (long target-pools)))
+            (c/on-nodes test new-nodes (fn [t n] (wait-ready! t n)))
+            (let [pids-after (collect-node-pids! test existing-nodes)
+                  pids-preserved? (and (= pids-before pids-after)
+                                       (every? some? (vals pids-after)))]
+              {:target-pools target-pools
+               :pids-before pids-before
+               :pids-after pids-after
+               :pids-preserved? pids-preserved?
+               :config-drift-locked? drift-ok?
+               :guards guards
+               :outcome outcome}))))
+      (finally
+        (admin/close-http-client! http)))))
+
+(defn hot-reload-decommission-remove-pool0!
+  "Execute the 4-phase zero-downtime decommission removal workflow for Pool 0
+  from a surviving coordinator node WITHOUT restarting surviving nodes, then
+  physically stop retired Pool 0 daemons and verify surviving MainPIDs."
+  [test]
+  (let [per-pool (:nodes (get topo/topologies (:topology test)))
+        all-nodes (active-cluster-nodes test)
+        retiring-nodes (vec (take per-pool all-nodes))
+        surviving-nodes (vec (drop per-pool all-nodes))
+        surviving-pools (dec (active-pool-count test))
+        surviving-volumes (topo/volumes-arg surviving-nodes (:topology test) (:s3-port test) surviving-pools)
+        pids-before (collect-node-pids! test surviving-nodes)
+        coord-ep (topo/endpoint-url (first surviving-nodes) (:s3-port test))
+        http (admin/make-http-client 15000)
+        base-req {:http http
+                  :endpoint coord-ep
+                  :access-key (:access-key test)
+                  :secret-key (:secret-key test)}]
+    (try
+      ;; Phase 1: Enter Decommission Maintenance Mode first, then verify undrained removal guard
+      (let [enter-resp (admin/enter-pool-maintenance!
+                        (assoc base-req
+                               :mode "decommission"
+                               :reason "Jepsen zero-downtime pool 0 retirement"
+                               :config-file-path env-config-file))]
+        (when-not (and (= 200 (:status enter-resp)) (true? (get-in enter-resp [:json "active"])))
+          (throw (ex-info "Failed to enter decommission maintenance mode." enter-resp)))
+
+        (let [undrained-chk (admin/check-pool-config!
+                             (assoc base-req
+                                    :mode "decommission"
+                                    :volumes-spec surviving-volumes))
+              undrained-rejected? (and (= 200 (:status undrained-chk))
+                                       (false? (get-in undrained-chk [:json "valid"])))]
+
+          ;; Trigger real Pool 0 decommission drain and wait for completion
+          (admin/start-pool-decommission! (assoc base-req :pool-id 0))
+          (let [drain-deadline (+ (System/currentTimeMillis) (:decommission-timeout-ms test 240000))]
+            (loop []
+              (let [r (admin/admin-json-request!
+                       (assoc base-req :method "GET" :path (str (:pool-decommission admin/paths) "?pool=0&by-id=true")))
+                    info-doc (or (get-in r [:json "decommissionInfo"]) (:json r))]
+                (cond
+                  (and (= 200 (:status r)) (true? (get info-doc "complete")))
+                  :drained
+                  (and (= 200 (:status r)) (true? (get info-doc "failed")))
+                  (throw (ex-info "Pool 0 decommission failed during drain." r))
+                  (> (System/currentTimeMillis) drain-deadline)
+                  (throw (ex-info "Timed out waiting for Pool 0 decommission drain." r))
+                  :else (do (Thread/sleep 1000) (recur))))))
+
+          ;; Phase 2: Stage surviving volumes on surviving nodes (NO restart!)
+          (c/on-nodes test surviving-nodes
+                      (fn [t _n]
+                        (c/su (write-env-config! t surviving-volumes))))
+
+          ;; Phase 3: Config check + live preflight
+          (let [cc-resp (admin/check-pool-config! base-req)
+                pf-resp (admin/preflight-pool-reload! base-req)]
+            (when-not (and (= 200 (:status cc-resp))
+                           (true? (get-in cc-resp [:json "valid"]))
+                           (true? (get-in cc-resp [:json "canExitMaintenance"])))
+              (throw (ex-info "Decommission config/check failed." cc-resp)))
+            (when-not (and (= 200 (:status pf-resp))
+                           (true? (get-in pf-resp [:json "readyForHotReload"])))
+              (throw (ex-info "Decommission preflight failed." pf-resp)))
+
+            ;; Phase 4: Zero-downtime hot-reload removal & stop retired Pool 0 daemons
+            (let [exit-resp (admin/exit-pool-maintenance! (assoc base-req :apply? true))
+                  outcome (admin/hot-reload-outcome (:json exit-resp))]
+              (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome))
+                (throw (ex-info "Zero-downtime decommission hot-reload failed." {:resp exit-resp :outcome outcome})))
+              (when-let [a (:active-pools-atom test)]
+                (reset! a (long surviving-pools)))
+              (c/on-nodes test retiring-nodes (fn [t n] (c/su (stop-node! t n))))
+              (let [pids-after (collect-node-pids! test surviving-nodes)
+                    pids-preserved? (and (= pids-before pids-after)
+                                         (every? some? (vals pids-after)))]
+                {:surviving-pools surviving-pools
+                 :surviving-nodes surviving-nodes
+                 :retiring-nodes retiring-nodes
+                 :undrained-rejected? undrained-rejected?
+                 :pids-before pids-before
+                 :pids-after pids-after
+                 :pids-preserved? pids-preserved?
+                 :outcome outcome})))))
+      (finally
+        (admin/close-http-client! http)))))
 
 (defn db
   "Construct the Jepsen DB implementation for RustFS."
