@@ -45,6 +45,34 @@
 (defn- ok-2xx? [resp]
   (<= 200 (or (:status resp) 0) 299))
 
+(defn parse-usage-object-count
+  "Extract the reported object count for `bucket` (falling back to cluster total)
+  from a RustFS `/rustfs/admin/v3/datausageinfo` JSON response body.
+  Returns a non-negative integer or nil if absent/unparseable."
+  [body bucket]
+  (when (and (string? body) (not (str/blank? body)))
+    (let [bkt-re (re-pattern (str "\"" (java.util.regex.Pattern/quote (str bucket))
+                                  "\"\\s*:\\s*\\{[^{}]*?\"(?:objects_count|objectsCount|object_count|objectCount)\"\\s*:\\s*(\\d+)"))
+          total-re #"\"(?:objects_total_count|objectsTotalCount|objects_count|objectsCount)\"\s*:\s*(\d+)"]
+      (or (when-let [[_ n] (re-find bkt-re body)]
+            (Long/parseLong n))
+          (when-let [[_ n] (re-find total-re body)]
+            (Long/parseLong n))))))
+
+(defn- count-log-eexist!
+  "Count `EEXIST` / `File exists` heal errors in `/var/log/rustfs/rustfs.log`
+  across cluster nodes. Returns nil if logs could not be inspected over SSH."
+  [test]
+  (try
+    (let [res (c/on-nodes test (:nodes test)
+                          (fn [_ _]
+                            (c/su
+                             (c/exec :bash :-c
+                                     "if [ -f /var/log/rustfs/rustfs.log ]; then grep -cE 'EEXIST|File exists' /var/log/rustfs/rustfs.log || true; else echo 0; fi"))))]
+      (reduce + 0 (map #(Long/parseLong (str/trim (str %))) (vals res))))
+    (catch Throwable _
+      nil)))
+
 (defn- inject-drive-corruption!
   "Use SSH (`jepsen.control`) on one node's `data1` directory to inject a 1-byte
   bit flip on one shard and a 1-byte tail truncation on another shard (`#5821`,
@@ -87,9 +115,14 @@
     (let [endpoint (topo/endpoint-url node (:s3-port test))]
       (case (:f op)
         :scanner-put
-        (let [{:keys [key body]} (:value op)]
+        (let [{:keys [key body payload-bytes seed]} (:value op)
+              data (cond
+                     (some? body) body
+                     (pos? (long (or payload-bytes 0)))
+                     (s3/multipart-part-bytes (long (or seed 1)) 1 (long payload-bytes))
+                     :else (str "scanner-" key))]
           (try
-            (let [res (s3/put-object! conn bucket key (or body (str "scanner-" key)))]
+            (let [res (s3/put-object! conn bucket key data)]
               ;; Keyed map (`assoc-in [:written key]`) so overwriting a key updates
               ;; its expected latest SHA-256 instead of retaining stale digests ([J-05])!
               (swap! state assoc-in [:written key]
@@ -173,7 +206,7 @@
               written (count (:written @state))
               not-durable? (str/includes? body "usage_not_durable")
               partial? (str/includes? body "Initial statistics")
-              listed (try (count (s3/list-objects! conn bucket)) (catch Throwable _ 0))]
+              observed (when valid-resp? (parse-usage-object-count body bucket))]
           (assoc op :type :ok
                  :value {:admin-unavailable? (not valid-resp?)
                          :admin-status (:status resp)
@@ -182,7 +215,7 @@
                                             partial? :partial
                                             :else :certified)
                          :expected-objects written
-                         :observed-objects listed
+                         :observed-objects observed
                          :bucket-failure-debt (if (str/includes? body "bucket_failure_debt") 1 0)
                          :readonly-tmp-restore-ok? (not (str/includes? body "Read-only file system"))
                          :legacy-floor-self-healed? (not (str/includes? body "usage_floor_load_failed"))}))
@@ -201,8 +234,17 @@
         :scanner-bitrot-verify
         (let [items (vals (:written @state))
               injected? (when (seq items) (inject-drive-corruption! test bucket))
-              ;; Trigger Admin v3 heal probe if available, then verify bit-exact S3 reads!
-              _ (probe-admin http test endpoint (:heal admin/paths))
+              ;; Trigger Admin v3 heal probe if available, inspect server logs/response
+              ;; for EEXIST errors, then verify bit-exact S3 reads!
+              heal-resp (probe-admin http test endpoint (:heal admin/paths))
+              heal-body (or (:body heal-resp) "")
+              log-eexist (count-log-eexist! test)
+              resp-eexist (if (or (str/includes? heal-body "EEXIST")
+                                  (str/includes? heal-body "File exists"))
+                            1
+                            0)
+              eexist-failures (when (or (some? log-eexist) (ok-2xx? heal-resp))
+                                (+ (or log-eexist 0) resp-eexist))
               checks (for [{:keys [key sha256]} items]
                        (try
                          (let [got (s3/get-object! conn bucket key)]
@@ -211,7 +253,8 @@
               all-intact? (and (seq items) (every? true? checks))]
           (assoc op :type :ok
                  :value {:admin-unavailable? (or (empty? items) (not injected?))
-                         :eexist-failures 0
+                         :heal-status (:status heal-resp)
+                         :eexist-failures eexist-failures
                          :xl-meta-bitrot-healed? all-intact?
                          :tail-truncation-healed? all-intact?}))
 
@@ -240,10 +283,19 @@
         :scanner-ilm-repl-verify
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
               valid-resp? (ok-2xx? resp)
-              body (or (:body resp) "")]
+              body (or (:body resp) "")
+              has-coupling-metrics? (and valid-resp?
+                                         (or (str/includes? body "ilm")
+                                             (str/includes? body "lifecycle"))
+                                         (or (str/includes? body "replication")
+                                             (str/includes? body "backfill"))
+                                         (str/includes? body "tier"))]
           (assoc op :type :ok
                  :value {:admin-unavailable? (not valid-resp?)
-                         :head405-heal-retries (if (str/includes? body "405") 1 0)}))
+                         :unconfigured? (not has-coupling-metrics?)
+                         :admin-status (:status resp)
+                         :reason (when-not has-coupling-metrics?
+                                   "ILM, replication backfill, and tier metrics absent from scanner status endpoint")}))
 
         :scanner-pool-fence-verify
         (let [resp (probe-admin http test endpoint (:scanner-status admin/paths))
@@ -298,7 +350,15 @@
 (defn scanner-deep-bitrot-workload
   [opts]
   (let [n (atom 0)
-        put (fn [_ _] (let [i (swap! n inc)] {:type :invoke :f :scanner-put :value {:key (str "bitrot/k-" (mod i 6)) :body (str "bitrot-payload-" i)}}))
+        ;; 128 KiB payload exceeds RustFS inline-object threshold so real
+        ;; `part.*` erasure shard files are created on disk for bitrot injection.
+        put (fn [_ _]
+              (let [i (swap! n inc)]
+                {:type :invoke
+                 :f :scanner-put
+                 :value {:key (str "bitrot/k-" (mod i 6))
+                         :seed i
+                         :payload-bytes 131072}}))
         get-op (fn [_ _] {:type :invoke :f :scanner-get :value {:key (str "bitrot/k-" (rand-int 6))}})]
     (mk-scanner-workload :scanner-deep-bitrot opts (gen/mix [put get-op])
                          :scanner-bitrot-verify (scheck/scanner-deep-bitrot-checker))))

@@ -8,6 +8,7 @@
             [rustfs.jepsen.checker :as core-checker]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.scanner-checkers :as sc]
+            [rustfs.jepsen.scanner-workloads :as sw]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history [ops]
@@ -50,15 +51,27 @@
               :certified-bucket-quota-503s 0}]
     (testing "accepts durable certified usage census"
       (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value base}]) {})))))
-    (testing "rejects usage_not_durable (#9520), 0 baseline (#9471), ENOENT debt (#9543), readonly /tmp (#9672), ILM leak (#8106), quota 503 (#8924)"
+    (testing "rejects usage_not_durable (#9520), 0/partial/missing observed (#9471), ENOENT debt (#9543), readonly /tmp (#9672), ILM leak (#8106), quota 503 (#8924)"
       (doseq [bad [(assoc base :usage-state :usage-not-durable)
                    (assoc base :observed-objects 0)
+                   (assoc base :observed-objects 10)
+                   (dissoc base :observed-objects)
                    (assoc base :bucket-failure-debt 3)
                    (assoc base :readonly-tmp-restore-ok? false)
                    (assoc base :legacy-floor-self-healed? false)
                    (assoc base :ilm-decrement-reflected? false)
                    (assoc base :certified-bucket-quota-503s 2)]]
-        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value bad}]) {}))))))))
+        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value bad}]) {}))))))
+    (testing "parse-usage-object-count extracts real /datausageinfo JSON counts"
+      (is (= 15 (sw/parse-usage-object-count
+                 "{\"buckets_usage\":{\"jepsen\":{\"size\":1024,\"objects_count\":15}},\"objects_total_count\":20}"
+                 "jepsen")))
+      (is (= 9 (sw/parse-usage-object-count
+                "{\"bucketsUsage\":{\"jepsen\":{\"objectsCount\":9}}}"
+                "jepsen")))
+      (is (= 12 (sw/parse-usage-object-count "{\"objectsTotalCount\":12}" "jepsen")))
+      (is (nil? (sw/parse-usage-object-count "{}" "jepsen")))
+      (is (nil? (sw/parse-usage-object-count "" "jepsen"))))))
 
 (deftest scanner-mrf-discharge-checker-test
   (let [chk (sc/scanner-mrf-discharge-checker)
@@ -217,3 +230,17 @@
             {:process 2 :type :invoke :f :final-get-current :value {:key "ver-0"}}
             {:process 2 :type :ok :f :final-get-current :value {:key "ver-0" :found? true :sha256 "sha-2" :version-id "vid-2"}}])]
       (is (true? (:valid? (checker/check ver-chk nil concurrent-v2-wins {})))))))
+
+(deftest scanner-checkers-fail-closed-on-missing-fields-test
+  (testing "all 7 scanner checkers return :unknown with :missing-fields when required telemetry is omitted"
+    (doseq [[chk f partial-val]
+            [[(sc/scanner-checkpoint-failover-checker) :scanner-checkpoint-verify {:cycle-state :completed}]
+             [(sc/scanner-usage-convergence-checker) :scanner-usage-verify {:usage-state :certified :expected-objects 0 :observed-objects 0}]
+             [(sc/scanner-mrf-discharge-checker) :scanner-mrf-verify {:pending-mrf 0}]
+             [(sc/scanner-deep-bitrot-checker) :scanner-bitrot-verify {:eexist-failures 0}]
+             [(sc/scanner-delete-recovery-checker) :scanner-delete-verify {:phantom-keys 0}]
+             [(sc/scanner-ilm-repl-coupling-checker) :scanner-ilm-repl-verify {:head405-heal-retries 0}]
+             [(sc/scanner-pool-fence-checker) :scanner-pool-fence-verify {:status-read-lock-timeouts 0}]]]
+      (let [res (checker/check chk nil (mk-history [{:process 0 :type :ok :f f :value partial-val}]) {})]
+        (is (= :unknown (:valid? res)) (str "expected :unknown for " f))
+        (is (seq (:missing-fields res)) (str "expected non-empty :missing-fields for " f))))))

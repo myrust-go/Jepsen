@@ -32,6 +32,14 @@ Mirroring `rustfs/rustfs/crates/ecstore`:
 - **Quorums**: `data=4`, `parity=4`, `R=4`, `W=5`.
 - **Failure behavior**: Losing 1 node (6 drives remaining) retains both read and write quorum; a 2-2 split (4 drives each) blocks writes on both sides because `4 < 5`.
 
+### `6x2` (Multi-Pool Docker Topology: `3x2 + 3x2`)
+- **Layout**: 6 nodes (`n1..n6`) × 2 drives (`data1..data2`) = 2 independent `3x2` erasure pools (`Pool 0` on `n1..n3`, `Pool 1` on `n4..n6`).
+- **Usage**: `./scripts/up.sh 6x2 && docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 6x2` runs the `composite` live expansion, decommission, and rebalance workloads end-to-end.
+
+### `2site` (Dual-Cluster + Cold-Tier Docker Topology)
+- **Layout**: Two independent `3x2` clusters (`site-a` on `n1..n3` and `site-b` on `site-b-n1..site-b-n3`) plus a remote S3 `cold-tier` node (`cold-tier`).
+- **Usage**: `./scripts/up.sh 2site && docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 2site` auto-bootstraps `site-b` and `cold-tier` via SSH and wires Admin v3 replication, remote tiering, restore, and bucket quota end-to-end.
+
 ## Important: Never Reuse Volumes Across Topologies
 
 RustFS persists cluster erasure geometry inside `format.json` on each drive. Always wipe volumes when switching between `4x4`, `3x2`, and `4x2` (`./scripts/up.sh` handles this automatically via `docker compose down -v`).

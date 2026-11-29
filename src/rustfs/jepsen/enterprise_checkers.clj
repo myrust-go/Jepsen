@@ -6,7 +6,8 @@
   (never a vacuous `true`) when zero verification operations succeeded or when
   the required external fixture / cluster feature was unconfigured."
   (:require [clojure.set :as set]
-            [jepsen.checker :as checker]))
+            [jepsen.checker :as checker]
+            [rustfs.jepsen.s3 :as s3]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
@@ -24,26 +25,38 @@
     (check [_ _test history _opts]
       (let [writes (ok-ops history :site-write)
             expected-keys (set (map #(get-in % [:value :entity-key]) writes))
-            snaps (ok-ops history :site-snapshot)]
+            snaps (ok-ops history :site-snapshot)
+            loops (filter #(get-in % [:value :loop-detected?]) (ok-ops history :site-sync))
+            by-site (reduce (fn [acc op]
+                              (if-let [site (get-in op [:value :site])]
+                                (assoc acc site (get-in op [:value :entities]))
+                                acc))
+                            {}
+                            snaps)]
         (cond
+          (seq loops)
+          {:valid? false
+           :sites-checked (count by-site)
+           :tracked-entities (count expected-keys)
+           :errors [{:type :replication-loop-detected :count (count loops)}]}
+
           (or (empty? snaps) (unconfigured-ops? snaps))
           {:valid? :unknown :reason :site-replication-unconfigured-or-no-snapshots}
 
+          (< (count by-site) 2)
+          {:valid? :unknown
+           :reason :insufficient-sites-for-replication-check
+           :sites-checked (count by-site)}
+
           :else
-          (let [by-site (reduce (fn [acc op]
-                                  (assoc acc (get-in op [:value :site]) (get-in op [:value :entities])))
-                                {}
-                                snaps)
-                site-maps (vals by-site)
+          (let [site-maps (vals by-site)
                 converged? (and (seq site-maps) (apply = site-maps))
                 missing (when (seq site-maps)
                           (set/difference expected-keys (set (keys (first site-maps)))))
-                loops (filter #(get-in % [:value :loop-detected?]) (ok-ops history :site-sync))
                 errors (cond-> []
                          (and (seq site-maps) (not converged?))
                          (conj {:type :site-divergence :sites (keys by-site)})
-                         (seq missing) (conj {:type :lost-replicated-entities :missing (vec missing)})
-                         (seq loops) (conj {:type :replication-loop-detected :count (count loops)}))]
+                         (seq missing) (conj {:type :lost-replicated-entities :missing (vec missing)}))]
             {:valid? (empty? errors)
              :sites-checked (count by-site)
              :tracked-entities (count expected-keys)
@@ -105,16 +118,30 @@
 ;; 3. WORM / Object Lock Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- worm-attack-op?
+  "Return true when `op` is a real WORM delete or retention-modification attack
+  that reached the server (either succeeded `:ok` or was rejected by the server
+  with a definite 4xx/precondition error, excluding client-side skips and
+  indeterminate timeouts)."
+  [op]
+  (and (#{:delete-locked :update-retention} (:f op))
+       (or (= :ok (:type op))
+           (and (= :fail (:type op))
+                (not= :no-locked-object-yet (:error op))
+                (sequential? (:error op))
+                (#{:definite-fail :precondition} (first (:error op)))))))
+
 (defn worm-checker
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [worm-ops (filter #(and (= :ok (:type %))
-                                   (#{:worm-put-and-lock :delete-locked :update-retention} (:f %)))
-                             history)
+      (let [ok-worm-ops (filter #(and (= :ok (:type %))
+                                      (#{:worm-put-and-lock :delete-locked :update-retention} (:f %)))
+                                history)
+            attack-ops (filter worm-attack-op? history)
             errors
             (vec
-             (for [op worm-ops
+             (for [op ok-worm-ops
                    :let [{:keys [key mode retain-until-ms now-ms legal-hold? bypass?
                                  old-retain-until-ms new-retain-until-ms]} (:value op)
                          active? (and retain-until-ms now-ms (< now-ms retain-until-ms))]
@@ -136,43 +163,125 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (empty? worm-ops) :unknown
+                   (empty? attack-ops) :unknown
                    :else true)
-         :checked-worm-ops (count worm-ops)
+         :checked-worm-ops (count ok-worm-ops)
+         :attack-ops (count attack-ops)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Lifecycle Transition Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- transition-intervals
+  "Pair `:invoke` and completion events per `:process` for `:put` and
+  `:verify-object` so mid-run reads are validated against the puts that were
+  historically/concurrently valid at read time rather than end-of-run state."
+  [history]
+  (let [[puts reads open]
+        (reduce (fn [[puts reads open] {:keys [f process type index value] :as op}]
+                  (if-not (#{:put :verify-object} f)
+                    [puts reads open]
+                    (case type
+                      :invoke
+                      [puts reads (assoc open process (assoc op :start index))]
+
+                      (:ok :info)
+                      (let [inv (get open process)
+                            merged (merge (:value inv) value)
+                            k (:key merged)
+                            start (:start inv index)]
+                        (cond
+                          (and (= :put f) (some? k))
+                          (let [sha (or (:sha256 merged)
+                                        (when (some? (:body merged))
+                                          (s3/sha256-hex (:body merged))))]
+                            [(conj puts {:key k
+                                         :start start
+                                         :end (when (= :ok type) index)
+                                         :type type
+                                         :generation (:generation merged)
+                                         :sha256 sha})
+                             reads
+                             (dissoc open process)])
+
+                          (and (= :verify-object f) (= :ok type))
+                          [puts
+                           (conj reads {:key k
+                                        :start start
+                                        :end index
+                                        :value merged})
+                           (dissoc open process)]
+
+                          :else
+                          [puts reads (dissoc open process)]))
+
+                      :fail
+                      [puts reads (dissoc open process)]
+
+                      [puts reads open])))
+                [[] [] {}]
+                history)
+        dangling-puts
+        (for [inv (vals open)
+              :when (= :put (:f inv))
+              :let [v (:value inv)
+                    k (:key v)]
+              :when (some? k)]
+          {:key k
+           :start (:start inv 0)
+           :end nil
+           :type :info
+           :generation (:generation v)
+           :sha256 (or (:sha256 v)
+                       (when (some? (:body v))
+                         (s3/sha256-hex (:body v))))})]
+    {:puts-by-key (group-by :key (concat puts dangling-puts))
+     :reads reads}))
+
 (defn lifecycle-transition-checker
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [acked-puts (reduce (fn [acc op]
-                                 (let [{:keys [key generation sha256]} (:value op)]
-                                   (assoc acc key {:generation generation :sha256 sha256})))
-                               {}
-                               (ok-ops history :put))
-            reads (ok-ops history :verify-object)
+      (let [{:keys [puts-by-key reads]} (transition-intervals history)
             errors
             (vec
-             (for [op reads
-                   :let [{:keys [key generation sha256 storage-class found?]} (:value op)
-                         exp (get acked-puts key)]
-                   :when exp
+             (for [{:keys [key start end value]} reads
+                   :let [{:keys [generation sha256 storage-class found?]} value
+                         key-puts (get puts-by-key key)
+                         prior-acked (filter #(and (:end %) (< (:end %) start)) key-puts)
+                         cutoff (when (seq prior-acked)
+                                  (apply max (map :start prior-acked)))
+                         latest-acked (when cutoff
+                                        (filter #(>= (:end %) cutoff) prior-acked))
+                         min-expected-gen (let [gens (keep :generation latest-acked)]
+                                            (when (seq gens) (apply min gens)))
+                         visible-puts (filter (fn [p]
+                                                (and (< (:start p) end)
+                                                     (or (nil? cutoff)
+                                                         (nil? (:end p))
+                                                         (>= (:end p) cutoff))))
+                                              key-puts)
+                         visible-shas (set (keep :sha256 visible-puts))
+                         unknown-sha? (some #(nil? (:sha256 %)) visible-puts)]
+                   :when (or (seq prior-acked) (and found? (seq key-puts)))
                    :let [err (cond
-                               (not found?)
+                               (and (seq prior-acked) (not found?))
                                {:type :transition-lost-object :key key}
 
-                               (and (number? generation) (number? (:generation exp))
-                                    (< generation (:generation exp)))
+                               (and found?
+                                    (number? generation)
+                                    (number? min-expected-gen)
+                                    (< generation min-expected-gen))
                                {:type :stale-transition-clobbered-overwrite
-                                :key key :expected-gen (:generation exp) :actual-gen generation
+                                :key key :expected-gen min-expected-gen :actual-gen generation
                                 :storage-class storage-class}
 
-                               (not= sha256 (:sha256 exp))
-                               {:type :transition-sha256-mismatch :key key})]
+                               (and found?
+                                    (not unknown-sha?)
+                                    (not (contains? visible-shas sha256)))
+                               {:type :transition-sha256-mismatch
+                                :key key :expected visible-shas :actual sha256})]
                    :when err]
                err))]
         {:valid? (cond
@@ -334,18 +443,28 @@
         (if (or (nil? final-snap) (unconfigured-ops? [final-snap]))
           {:valid? :unknown :reason :pool-rebalance-unconfigured}
           (let [{:keys [before-spread after-spread listed-keys read-results]} (:value final-snap)
+                missing-spread? (not (and (number? before-spread) (number? after-spread)))
+                missing-fields (cond-> []
+                                 (not (number? before-spread)) (conj :before-spread)
+                                 (not (number? after-spread)) (conj :after-spread)
+                                 (nil? listed-keys) (conj :listed-keys)
+                                 (nil? read-results) (conj :read-results))
                 errors
                 (vec
                  (concat
-                  (when (>= after-spread before-spread)
+                  (when (and (not missing-spread?) (>= after-spread before-spread))
                     [{:type :rebalance-did-not-reduce-skew :before before-spread :after after-spread}])
-                  (when (not= (set listed-keys) (set (keys puts)))
+                  (when (and (some? listed-keys) (not= (set listed-keys) (set (keys puts))))
                     [{:type :rebalance-key-set-mismatch}])
                   (for [[k sha] puts
-                        :when (not= (get read-results k) sha)]
+                        :when (and (map? read-results) (not= (get read-results k) sha))]
                     {:type :rebalance-data-mismatch :key k})))]
-            {:valid? (empty? errors)
-             :errors errors}))))))
+            (cond-> {:valid? (cond
+                               (seq errors) false
+                               (seq missing-fields) :unknown
+                               :else true)
+                     :errors errors}
+              (seq missing-fields) (assoc :missing-fields missing-fields))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. Decommission Data Consistency & Safety Checker
@@ -581,8 +700,12 @@
                               :base-token tok :winners (count ops)})
             acked-snaps (set (map #(get-in % [:value :snapshot-id]) commits))
             final-snap (last (ok-ops history :table-verify))
-            lineage (set (get-in final-snap [:value :snapshot-lineage]))
-            missing-snaps (when (and final-snap (not (unconfigured-ops? [final-snap])))
+            lineage-present? (and final-snap
+                                  (not (unconfigured-ops? [final-snap]))
+                                  (sequential? (get-in final-snap [:value :snapshot-lineage])))
+            lineage (when lineage-present?
+                      (set (get-in final-snap [:value :snapshot-lineage])))
+            missing-snaps (when lineage-present?
                             (set/difference acked-snaps lineage))
             non-empty-ns-del (filter #(true? (get-in % [:value :deleted-non-empty-namespace?]))
                                      (ok-ops history :delete-namespace))
@@ -593,8 +716,10 @@
                                   [{:type :non-empty-namespace-deleted}])))]
         {:valid? (cond
                    (seq errors) false
-                   (or (and (empty? commits) (nil? final-snap))
-                       (unconfigured-ops? [final-snap])) :unknown
+                   (or (nil? final-snap)
+                       (unconfigured-ops? [final-snap])
+                       (and (seq commits) (not lineage-present?)))
+                   :unknown
                    :else true)
          :committed-snapshots (count acked-snaps)
          :errors errors}))))

@@ -6,21 +6,25 @@ set -euo pipefail
 # with distinct st_dev device IDs for multi-pool RustFS Jepsen verification.
 #
 # Usage:
-#   ./scripts/provision-orbstack-vms.sh <3x2|4x4> [pools=2] [ssh_pubkey_file=~/.ssh/id_ed25519.pub]
+#   ./scripts/provision-orbstack-vms.sh <3x2|4x2|4x4> [pools=2] [ssh_pubkey_file=~/.ssh/id_ed25519.pub]
 
 TOPO="${1:-3x2}"
 POOLS="${2:-2}"
 PUBKEY_FILE="${3:-$HOME/.ssh/id_ed25519.pub}"
-PREFIX="${VM_PREFIX:-rfs-n}"
+VM_PREFIX="${VM_PREFIX:-rfs}"
+VM_PREFIX="${VM_PREFIX%-}"
 
 if [[ "${TOPO}" == "3x2" ]]; then
   NODES_PER_POOL=3
+  DRIVES_PER_NODE=2
+elif [[ "${TOPO}" == "4x2" ]]; then
+  NODES_PER_POOL=4
   DRIVES_PER_NODE=2
 elif [[ "${TOPO}" == "4x4" ]]; then
   NODES_PER_POOL=4
   DRIVES_PER_NODE=4
 else
-  echo "Usage: $0 <3x2|4x4> [pools] [ssh_pubkey_file]" >&2
+  echo "Usage: $0 <3x2|4x2|4x4> [pools] [ssh_pubkey_file]" >&2
   exit 1
 fi
 
@@ -32,20 +36,22 @@ if [[ ! -f "${PUBKEY_FILE}" ]]; then
 fi
 PUBKEY_CONTENT="$(cat "${PUBKEY_FILE}")"
 
-echo "==> Deleting existing OrbStack VMs to guarantee a clean 1C/1G slate..."
-for vm in $(orbctl list -q 2>/dev/null || true); do
-  orbctl delete -f "${vm}"
-done
+echo "==> Deleting existing ${VM_PREFIX}-* OrbStack VMs to guarantee a clean 1C/1G slate..."
+while IFS= read -r vm; do
+  if [[ -n "${vm}" ]]; then
+    orbctl delete -f "${vm}"
+  fi
+done < <(orbctl list -q 2>/dev/null | grep -E "^${VM_PREFIX}-" || true)
 
 echo "==> Creating ${TOTAL_NODES} OrbStack Debian Bookworm VMs (1 CPU, 1 GiB RAM each)..."
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${PREFIX}${i}"
+  vm="${VM_PREFIX}-n${i}"
   orbctl create --cpus 1 --memory 1G --disk 32G debian:bookworm "${vm}"
 done
 
 HOSTS_BLOCK=""
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${PREFIX}${i}"
+  vm="${VM_PREFIX}-n${i}"
   ip="$(orbctl list | awk -v m="${vm}" '$1 == m {print $NF}')"
   if [[ -z "${ip}" ]]; then
     echo "Failed to resolve IP for ${vm}" >&2
@@ -56,12 +62,13 @@ done
 
 echo "==> Configuring SSH, packages, /etc/hosts, and ${DRIVES_PER_NODE}x5GiB loop disks per VM..."
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${PREFIX}${i}"
-  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" <<'EOS'
+  vm="${VM_PREFIX}-n${i}"
+  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" "${VM_PREFIX}-" <<'EOS'
 set -euo pipefail
 DRIVES="$1"
 PUBKEY="$2"
 HOSTS="$3"
+HOST_PREFIX="$4"
 
 export DEBIAN_FRONTEND=noninteractive
 if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
@@ -69,7 +76,7 @@ if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip wget e2fsprogs >/dev/null
+  ca-certificates chrony curl dmsetup e2fsprogs gcc iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip wget >/dev/null
 
 id -u jepsen >/dev/null 2>&1 || useradd -m -s /bin/bash jepsen
 echo "jepsen ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/jepsen
@@ -87,7 +94,7 @@ chown -R jepsen:jepsen /home/jepsen/.ssh
 mkdir -p /run/sshd
 systemctl enable --now ssh >/dev/null 2>&1 || /usr/sbin/sshd
 
-grep -v "rfs-n" /etc/hosts > /tmp/hosts.clean || true
+grep -vF "${HOST_PREFIX}" /etc/hosts > /tmp/hosts.clean || true
 printf '%s\n' "${HOSTS}" >> /tmp/hosts.clean
 cp /tmp/hosts.clean /etc/hosts
 

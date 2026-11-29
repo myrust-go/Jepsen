@@ -25,9 +25,11 @@ The official RustFS Linux `.deb`/`.rpm` systemd unit configures `Restart=always`
 
 `rustfs.jepsen.db` therefore installs the verified static `rustfs` binary directly and manages it with `start-stop-daemon`.
 
-## Drive Access Faults
+## Drive Access & Kernel Block-Layer Gray-Failure Faults
 
-RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user. The `drive` nemesis removes permissions from one drive directory and checks that this user cannot traverse it. Recovery restores the directory's original mode. Files that were already open can still be used until their descriptors close.
+- **`drive`**: RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user. The `drive` nemesis removes permissions (`chmod 0000`) from one drive directory and checks that this user cannot traverse it; recovery restores the directory's original mode.
+- **`slow-drive`**: On Linux VMs backed by loop/raw block devices (e.g. `./scripts/provision-orbstack-vms.sh`), wraps a drive mount in a kernel `dm-delay` device-mapper target (`delay-ms` default `150ms`); in unprivileged Docker containers without `dmsetup`/block devices, cleanly falls back to `tc netem` node latency.
+- **`flakey-drive`**: On Linux VMs with loop/raw block devices and `dmsetup`, wraps a drive mount in a kernel `dm-flakey` target (`up=2s`, `down=3s`, `error_writes`) injecting intermittent kernel `EIO` read/write errors, with guaranteed device-mapper removal and clean remount in `teardown!`.
 
 ## Clock Skew Testing (VMs Only)
 

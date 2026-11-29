@@ -1,0 +1,137 @@
+# Official 2site Dual-Cluster + Cold-Tier RustFS Jepsen topology:
+#   - site-a: 3x2 primary cluster (n1..n3, also aliased as site-a-n1..site-a-n3)
+#   - site-b: 3x2 peer cluster    (site-b-n1..site-b-n3)
+#   - cold-tier: remote S3 cold-tier backend node (cold-tier, aliased as cold-tier1)
+# Enables end-to-end site-replication, bucket-replication, tiering, tiered-restore, and quota runs.
+
+x-rustfs-node: &rustfs-node
+  build:
+    context: .
+    dockerfile: Dockerfile
+  cap_add:
+    - NET_ADMIN
+    - SYS_PTRACE
+  environment:
+    JEPSEN_SSH_PUBKEY: ${JEPSEN_SSH_PUBKEY:?Set JEPSEN_SSH_PUBKEY to your SSH public key}
+    RUSTFS_DRIVES_PER_NODE: "2"
+  mem_limit: 2g
+  cpus: "1.0"
+
+services:
+  # ---- Primary Cluster: site-a (3x2) ----
+  n1:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n1
+    hostname: n1
+    volumes:
+      - site-a-n1-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - n1
+          - site-a-n1
+
+  n2:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n2
+    hostname: n2
+    volumes:
+      - site-a-n2-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - n2
+          - site-a-n2
+
+  n3:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-n3
+    hostname: n3
+    volumes:
+      - site-a-n3-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - n3
+          - site-a-n3
+
+  # ---- Peer Cluster: site-b (3x2) ----
+  site-b-n1:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-site-b-n1
+    hostname: site-b-n1
+    volumes:
+      - site-b-n1-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - site-b-n1
+          - site-b
+
+  site-b-n2:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-site-b-n2
+    hostname: site-b-n2
+    volumes:
+      - site-b-n2-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - site-b-n2
+
+  site-b-n3:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-site-b-n3
+    hostname: site-b-n3
+    volumes:
+      - site-b-n3-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - site-b-n3
+
+  # ---- Remote Cold-Tier Node ----
+  cold-tier:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-cold-tier
+    hostname: cold-tier
+    volumes:
+      - cold-tier-data:/var/lib/rustfs
+    networks:
+      jepsen-net:
+        aliases:
+          - cold-tier
+          - cold-tier1
+
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control.Dockerfile
+    container_name: rustfs-jepsen-control
+    hostname: control
+    depends_on:
+      - n1
+      - n2
+      - n3
+      - site-b-n1
+      - site-b-n2
+      - site-b-n3
+      - cold-tier
+    volumes:
+      - ..:/jepsen
+      - ${JEPSEN_SSH_KEY_DIR:-~/.ssh}:/root/.ssh:ro
+    networks:
+      - jepsen-net
+
+networks:
+  jepsen-net:
+    driver: bridge
+
+volumes:
+  site-a-n1-data:
+  site-a-n2-data:
+  site-a-n3-data:
+  site-b-n1-data:
+  site-b-n2-data:
+  site-b-n3-data:
+  cold-tier-data:

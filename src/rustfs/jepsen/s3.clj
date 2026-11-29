@@ -7,12 +7,16 @@
     - :definite-fail -> HTTP 400 / 403 / explicit pre-commit rejection
     - :indeterminate -> network timeouts, 500/503, connection resets (mapped to
                         Jepsen :info on writes so Knossos & Elle model ambiguous
-                        commits accurately)."
+                        commits accurately).
+
+  Supports optional SSE parameterization (`:none`, `:sse-s3`, `:sse-c`, `:sse-kms`)
+  across object write, read, head, multipart, and server-side copy operations."
   (:require [clojure.string :as str])
   (:import [java.net URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration]
+           [java.util Base64]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
            [software.amazon.awssdk.core.exception SdkClientException]
@@ -29,17 +33,23 @@
             CompletedMultipartUpload
             CompletedPart
             CopyObjectRequest
+            CopyObjectRequest$Builder
             CreateBucketRequest
             CreateMultipartUploadRequest
+            CreateMultipartUploadRequest$Builder
             DeleteObjectRequest
             DeleteObjectTaggingRequest
             GetObjectRequest
+            GetObjectRequest$Builder
             GetObjectRetentionRequest
             GetObjectTaggingRequest
             HeadBucketRequest
             HeadObjectRequest
+            HeadObjectRequest$Builder
+            ListMultipartUploadsRequest
             ListObjectVersionsRequest
             ListObjectsV2Request
+            MultipartUpload
             NoSuchKeyException
             ObjectLockLegalHold
             ObjectLockLegalHoldStatus
@@ -48,14 +58,17 @@
             PutBucketVersioningRequest
             PutObjectLegalHoldRequest
             PutObjectRequest
+            PutObjectRequest$Builder
             PutObjectRetentionRequest
             PutObjectTaggingRequest
             RestoreObjectRequest
             RestoreRequest
             S3Exception
+            ServerSideEncryption
             Tag
             Tagging
             UploadPartRequest
+            UploadPartRequest$Builder
             VersioningConfiguration]))
 
 (defn- digest-hex
@@ -80,6 +93,131 @@
       (.update md chunk))
     (digest-hex md)))
 
+(defn- base64-encode
+  ^String [^bytes bs]
+  (.encodeToString (Base64/getEncoder) bs))
+
+(defn- md5-base64
+  ^String [^bytes bs]
+  (let [md (MessageDigest/getInstance "MD5")]
+    (.update md bs)
+    (base64-encode (.digest md))))
+
+(def supported-sse-modes
+  #{:none :sse-s3 :sse-c :sse-kms})
+
+(defn derive-ssec-material
+  "Derive deterministic 32-byte AES-256 customer key material (`:key-b64` and `:md5-b64`)
+  from `seed-label` at runtime so no static customer key literal lives in source."
+  [seed-label]
+  (let [md (MessageDigest/getInstance "SHA-256")
+        _ (.update md (.getBytes (str "rustfs-jepsen-ssec:" (or seed-label "default"))
+                                 StandardCharsets/UTF_8))
+        raw (.digest md)]
+    {:algorithm "AES256"
+     :key-bytes raw
+     :key-b64 (base64-encode raw)
+     :md5-b64 (md5-base64 raw)}))
+
+(defn sse-spec
+  "Normalize encryption CLI/test options into a canonical SSE descriptor map
+  `{:mode :none|:sse-s3|:sse-c|:sse-kms, :kms-key-id ..., :ssec {...}}`."
+  [opts]
+  (let [raw-mode (:sse-mode opts :none)
+        kms-id (some-> (:kms-key-id opts) str str/trim not-empty)
+        mode (cond
+               (and (= :none raw-mode) kms-id) :sse-kms
+               (keyword? raw-mode) raw-mode
+               (string? raw-mode) (keyword (str/lower-case (str/trim raw-mode)))
+               :else :none)]
+    (when-not (contains? supported-sse-modes mode)
+      (throw (ex-info "Unsupported S3 SSE mode."
+                      {:sse-mode raw-mode :supported supported-sse-modes})))
+    (cond-> {:mode mode}
+      (= mode :sse-kms)
+      (assoc :kms-key-id kms-id)
+
+      (= mode :sse-c)
+      (assoc :ssec (derive-ssec-material (:ssec-seed opts "jepsen-cluster-ssec-v1"))))))
+
+(defn- apply-put-sse!
+  [^PutObjectRequest$Builder b sse]
+  (when-let [mode (:mode sse)]
+    (case mode
+      :none nil
+      :sse-s3 (.serverSideEncryption b ServerSideEncryption/AES256)
+      :sse-kms (do (.serverSideEncryption b ServerSideEncryption/AWS_KMS)
+                   (when-let [kid (:kms-key-id sse)]
+                     (.ssekmsKeyId b ^String kid)))
+      :sse-c (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+               (.sseCustomerAlgorithm b ^String algorithm)
+               (.sseCustomerKey b ^String key-b64)
+               (.sseCustomerKeyMD5 b ^String md5-b64))))
+  b)
+
+(defn- apply-create-mpu-sse!
+  [^CreateMultipartUploadRequest$Builder b sse]
+  (when-let [mode (:mode sse)]
+    (case mode
+      :none nil
+      :sse-s3 (.serverSideEncryption b ServerSideEncryption/AES256)
+      :sse-kms (do (.serverSideEncryption b ServerSideEncryption/AWS_KMS)
+                   (when-let [kid (:kms-key-id sse)]
+                     (.ssekmsKeyId b ^String kid)))
+      :sse-c (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+               (.sseCustomerAlgorithm b ^String algorithm)
+               (.sseCustomerKey b ^String key-b64)
+               (.sseCustomerKeyMD5 b ^String md5-b64))))
+  b)
+
+(defn- apply-upload-part-sse!
+  [^UploadPartRequest$Builder b sse]
+  (when (= :sse-c (:mode sse))
+    (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+      (.sseCustomerAlgorithm b ^String algorithm)
+      (.sseCustomerKey b ^String key-b64)
+      (.sseCustomerKeyMD5 b ^String md5-b64)))
+  b)
+
+(defn- apply-get-sse!
+  [^GetObjectRequest$Builder b sse]
+  (when (= :sse-c (:mode sse))
+    (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+      (.sseCustomerAlgorithm b ^String algorithm)
+      (.sseCustomerKey b ^String key-b64)
+      (.sseCustomerKeyMD5 b ^String md5-b64)))
+  b)
+
+(defn- apply-head-sse!
+  [^HeadObjectRequest$Builder b sse]
+  (when (= :sse-c (:mode sse))
+    (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+      (.sseCustomerAlgorithm b ^String algorithm)
+      (.sseCustomerKey b ^String key-b64)
+      (.sseCustomerKeyMD5 b ^String md5-b64)))
+  b)
+
+(defn- apply-copy-sse!
+  [^CopyObjectRequest$Builder b sse src-sse]
+  (let [eff-src (or src-sse sse)]
+    (when (= :sse-c (:mode eff-src))
+      (let [{:keys [algorithm key-b64 md5-b64]} (:ssec eff-src)]
+        (.copySourceSSECustomerAlgorithm b ^String algorithm)
+        (.copySourceSSECustomerKey b ^String key-b64)
+        (.copySourceSSECustomerKeyMD5 b ^String md5-b64)))
+    (when-let [mode (:mode sse)]
+      (case mode
+        :none nil
+        :sse-s3 (.serverSideEncryption b ServerSideEncryption/AES256)
+        :sse-kms (do (.serverSideEncryption b ServerSideEncryption/AWS_KMS)
+                     (when-let [kid (:kms-key-id sse)]
+                       (.ssekmsKeyId b ^String kid)))
+        :sse-c (let [{:keys [algorithm key-b64 md5-b64]} (:ssec sse)]
+                 (.sseCustomerAlgorithm b ^String algorithm)
+                 (.sseCustomerKey b ^String key-b64)
+                 (.sseCustomerKeyMD5 b ^String md5-b64)))))
+  b)
+
 (def s3-min-part-size
   "S3 minimum size of every non-final UploadPart. RustFS enforces the same 5 MiB floor."
   (* 5 1024 1024))
@@ -92,7 +230,7 @@
         prefix (.getBytes (format "P%d-%016d-" (long part-number) (long seed))
                           StandardCharsets/UTF_8)
         out (byte-array size)
-        fill (unchecked-byte (if (= 1 (long part-number)) 0x52 0x53))
+        fill (unchecked-byte (+ 0x41 (mod (+ (long seed) (long part-number)) 26)))
         prefix-len (min (alength prefix) size)]
     (System/arraycopy prefix 0 out 0 prefix-len)
     (java.util.Arrays/fill out prefix-len size fill)
@@ -200,6 +338,18 @@
   (when client
     (try (.close client) (catch Throwable _))))
 
+(defn check-reachable!
+  "Lightweight S3 API liveness check using HeadBucket (never paginates objects).
+  Returns true when the server answers 200 OK or 404 NoSuchBucket."
+  [^S3Client client bucket]
+  (try
+    (.headBucket client (-> (HeadBucketRequest/builder)
+                            (.bucket (or bucket "jepsen"))
+                            (.build)))
+    true
+    (catch Throwable e
+      (= :not-found (:class (classify-exception e))))))
+
 (defn ensure-bucket!
   "Idempotently create `bucket` and optionally enable S3 versioning or Object Lock."
   [^S3Client client bucket & {:keys [versioned? object-lock?]
@@ -229,8 +379,8 @@
 
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
-  `if-match` or `if-none-match` conditional headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match]}]
+  `if-match`, `if-none-match`, and `sse` encryption descriptor."
+  [^S3Client client bucket key body & {:keys [if-match if-none-match sse]}]
   (let [bytes (if (bytes? body)
                 body
                 (.getBytes (str body) StandardCharsets/UTF_8))
@@ -239,19 +389,23 @@
               (.key key))
         _ (when if-match (.ifMatch b if-match))
         _ (when if-none-match (.ifNoneMatch b if-none-match))
+        _ (when sse (apply-put-sse! b sse))
         resp (.putObject client (.build b) (RequestBody/fromBytes bytes))]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :sse (.serverSideEncryptionAsString resp)
+     :ssec-algorithm (.sseCustomerAlgorithm resp)
      :sha256 (sha256-hex bytes)}))
 
 (defn get-object!
-  "Read object at `bucket`/`key` (optionally specific `version-id`).
+  "Read object at `bucket`/`key` (optionally specific `version-id` and `sse`).
   Returns {:body string :bytes byte-array :etag str :version-id str :sha256 str}."
-  [^S3Client client bucket key & {:keys [version-id]}]
+  [^S3Client client bucket key & {:keys [version-id sse]}]
   (let [b (-> (GetObjectRequest/builder)
               (.bucket bucket)
               (.key key))
         _ (when version-id (.versionId b version-id))
+        _ (when sse (apply-get-sse! b sse))
         resp-bytes (.getObjectAsBytes client (.build b))
         raw (.asByteArray resp-bytes)
         resp (.response resp-bytes)]
@@ -259,6 +413,8 @@
      :bytes raw
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
+     :sse (.serverSideEncryptionAsString resp)
+     :ssec-algorithm (.sseCustomerAlgorithm resp)
      :sha256 (sha256-hex raw)}))
 
 (defn delete-object!
@@ -311,11 +467,7 @@
    :latest? (boolean (.isLatest dm))})
 
 (defn list-versions!
-  "List every object version and delete marker in `bucket` (optional `prefix`).
-
-  ListObjectVersions returns at most 1,000 entries per response. A single page
-  drops acknowledged versions once a versioned key is overwritten enough times,
-  which the durability checker would report as data loss."
+  "List every object version and delete marker in `bucket` (optional `prefix`)."
   [^S3Client client bucket & {:keys [prefix]}]
   (loop [key-marker nil
          version-marker nil
@@ -344,26 +496,25 @@
          :delete-markers markers'}))))
 
 (defn create-multipart!
-  [^S3Client client bucket key]
-  (let [resp (.createMultipartUpload
-              client
-              (-> (CreateMultipartUploadRequest/builder)
-                  (.bucket bucket)
-                  (.key key)
-                  (.build)))]
+  "Initiate a multipart upload for `bucket`/`key` with optional `sse` descriptor."
+  [^S3Client client bucket key & {:keys [sse]}]
+  (let [b (-> (CreateMultipartUploadRequest/builder)
+              (.bucket bucket)
+              (.key key))
+        _ (when sse (apply-create-mpu-sse! b sse))
+        resp (.createMultipartUpload client (.build b))]
     (.uploadId resp)))
 
 (defn upload-part!
-  [^S3Client client bucket key upload-id part-number ^bytes data]
-  (let [resp (.uploadPart
-              client
-              (-> (UploadPartRequest/builder)
-                  (.bucket bucket)
-                  (.key key)
-                  (.uploadId upload-id)
-                  (.partNumber (int part-number))
-                  (.build))
-              (RequestBody/fromBytes data))]
+  "Upload part `part-number` for `upload-id` with optional `sse` (SSE-C) descriptor."
+  [^S3Client client bucket key upload-id part-number ^bytes data & {:keys [sse]}]
+  (let [b (-> (UploadPartRequest/builder)
+              (.bucket bucket)
+              (.key key)
+              (.uploadId upload-id)
+              (.partNumber (int part-number)))
+        _ (when sse (apply-upload-part-sse! b sse))
+        resp (.uploadPart client (.build b) (RequestBody/fromBytes data))]
     {:part-number part-number
      :etag (.eTag resp)}))
 
@@ -400,31 +551,64 @@
        (.build)))
   :aborted)
 
+(defn list-multipart-uploads!
+  "List all in-progress multipart uploads in `bucket` (optional `prefix`) using
+  paginated `ListMultipartUploads`."
+  [^S3Client client bucket & {:keys [prefix]}]
+  (loop [key-marker nil
+         upload-marker nil
+         seen-markers #{}
+         acc []]
+    (let [b (-> (ListMultipartUploadsRequest/builder)
+                (.bucket bucket)
+                (.maxUploads (int 1000)))
+          _ (when prefix (.prefix b prefix))
+          _ (when key-marker (.keyMarker b key-marker))
+          _ (when upload-marker (.uploadIdMarker b upload-marker))
+          resp (.listMultipartUploads client (.build b))
+          page (mapv (fn [^MultipartUpload u]
+                       {:key (.key u)
+                        :upload-id (.uploadId u)})
+                     (.uploads resp))
+          acc' (into acc page)]
+      (if (.isTruncated resp)
+        (let [next-key (.nextKeyMarker resp)
+              next-upload (.nextUploadIdMarker resp)
+              next-marker [next-key next-upload]]
+          (when (or (str/blank? next-key) (contains? seen-markers next-marker))
+            (throw (ex-info "ListMultipartUploads returned a missing or repeated marker."
+                            {:bucket bucket :prefix prefix :listed (count acc')})))
+          (recur next-key next-upload (conj seen-markers next-marker) acc'))
+        acc'))))
+
 (defn head-object!
-  "HEAD an object returning metadata, storage class, replication & restore headers."
-  [^S3Client client bucket key & {:keys [version-id]}]
+  "HEAD an object returning metadata, storage class, SSE, replication & restore headers."
+  [^S3Client client bucket key & {:keys [version-id sse]}]
   (let [b (-> (HeadObjectRequest/builder) (.bucket bucket) (.key key))
         _ (when version-id (.versionId b version-id))
+        _ (when sse (apply-head-sse! b sse))
         resp (.headObject client (.build b))]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :content-length (.contentLength resp)
      :storage-class (.storageClassAsString resp)
      :replication-status (.replicationStatusAsString resp)
+     :sse (.serverSideEncryptionAsString resp)
+     :ssec-algorithm (.sseCustomerAlgorithm resp)
      :restore (.restore resp)
      :last-modified (some-> (.lastModified resp) (.toEpochMilli))}))
 
 (defn copy-object!
-  "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`."
-  [^S3Client client src-bucket src-key dst-bucket dst-key]
-  (let [resp (.copyObject
-              client
-              (-> (CopyObjectRequest/builder)
-                  (.sourceBucket src-bucket)
-                  (.sourceKey src-key)
-                  (.destinationBucket dst-bucket)
-                  (.destinationKey dst-key)
-                  (.build)))]
+  "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`
+  with optional destination `sse` and source `src-sse` descriptors."
+  [^S3Client client src-bucket src-key dst-bucket dst-key & {:keys [sse src-sse]}]
+  (let [b (-> (CopyObjectRequest/builder)
+              (.sourceBucket src-bucket)
+              (.sourceKey src-key)
+              (.destinationBucket dst-bucket)
+              (.destinationKey dst-key))
+        _ (when (or sse src-sse) (apply-copy-sse! b sse src-sse))
+        resp (.copyObject client (.build b))]
     {:etag (some-> (.copyObjectResult resp) (.eTag) normalize-etag)
      :version-id (.versionId resp)}))
 

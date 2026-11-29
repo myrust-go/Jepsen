@@ -2,7 +2,9 @@
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
-            [rustfs.jepsen.checker :as rcheck]))
+            [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.workloads :as rwork]))
 
 (defn- mk-history
   [ops]
@@ -123,15 +125,25 @@
       (is (false? (:valid? (checker/check chk nil marker {}))))
       (is (true? (:valid? (checker/check chk nil hidden {}))))))
 
-  (testing "an indeterminate delete marker may hide the current object without failing the run"
+  (testing "an indeterminate delete marker may hide the current object ONLY when listed in final-list-versions"
     (let [chk (rcheck/versioned-checker)
-          hist (mk-history
-                [{:process 0 :type :ok :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}
-                 {:process 1 :type :info :f :delete-marker :value {:key "ver-0"}}
-                 {:process 1 :type :ok :f :final-get-current :value {:key "ver-0" :found? false}}
-                 {:process 0 :type :ok :f :final-list-versions
-                  :value {:versions [{:key "ver-0" :version-id "v1"}] :delete-markers []}}])]
-      (is (true? (:valid? (checker/check chk nil hist {}))))))
+          committed-marker (mk-history
+                            [{:process 0 :type :ok :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}
+                             {:process 1 :type :info :f :delete-marker :value {:key "ver-0"}}
+                             {:process 1 :type :ok :f :final-get-current :value {:key "ver-0" :found? false}}
+                             {:process 0 :type :ok :f :final-list-versions
+                              :value {:versions [{:key "ver-0" :version-id "v1"}]
+                                      :delete-markers [{:key "ver-0" :version-id "dm-info"}]}}])
+          disappearing-no-marker (mk-history
+                                  [{:process 0 :type :ok :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}
+                                   {:process 1 :type :info :f :delete-marker :value {:key "ver-0"}}
+                                   {:process 1 :type :ok :f :final-get-current :value {:key "ver-0" :found? false}}
+                                   {:process 0 :type :ok :f :final-list-versions
+                                    :value {:versions [{:key "ver-0" :version-id "v1"}] :delete-markers []}}])]
+      (is (true? (:valid? (checker/check chk nil committed-marker {}))))
+      (let [res (checker/check chk nil disappearing-no-marker {})]
+        (is (false? (:valid? res)))
+        (is (= :missing-current-without-delete-marker (-> res :errors first :type))))))
 
   (testing "multipart checker accepts full assembly and rejects partial/corrupt bytes"
     (let [chk (rcheck/multipart-checker)
@@ -274,3 +286,183 @@
           result (checker/check chk nil hist {})]
       (is (false? (:valid? result)))
       (is (= [{:type :duplicate-listed-key :key "list-k-1" :count 2}] (:errors result))))))
+
+(deftest parse-edn-body-and-payload-integrity-checker-test
+  (testing "parse-edn-body rejects empty, blank, malformed, trailing-garbage, and wrong-type bodies"
+    (is (= {:ok? true :value 42} (rwork/parse-edn-body "42" integer?)))
+    (is (= {:ok? true :value [1 2]} (rwork/parse-edn-body "[1 2]" vector?)))
+    (is (false? (:ok? (rwork/parse-edn-body "" integer?))))
+    (is (= :empty-body (second (:corrupt (rwork/parse-edn-body "   " integer?)))))
+    (is (= :edn-parse-error (second (:corrupt (rwork/parse-edn-body "[1 2" vector?)))))
+    (is (= :trailing-garbage (second (:corrupt (rwork/parse-edn-body "1 2" integer?)))))
+    (is (= :unexpected-type (second (:corrupt (rwork/parse-edn-body "nil" integer?)))))
+    (is (= :unexpected-type (second (:corrupt (rwork/parse-edn-body "42" vector?))))))
+
+  (testing "corrupt/empty 200 OK body fails both Knossos and payload-integrity-checker"
+    (let [lin (rcheck/linearizable-register-checker)
+          integrity (rcheck/payload-integrity-checker)
+          corrupt [:corrupt-body :empty-body "\"\""]
+          reg-read-hist (mk-history
+                         [{:process 0 :type :invoke :f :write :value 1}
+                          {:process 0 :type :ok     :f :write :value 1}
+                          {:process 1 :type :invoke :f :read  :value nil}
+                          {:process 1 :type :ok     :f :read  :value corrupt :corrupt-read corrupt}])
+          reg-cas-hist (mk-history
+                        [{:process 0 :type :invoke :f :write :value 1}
+                         {:process 0 :type :ok     :f :write :value 1}
+                         {:process 1 :type :invoke :f :cas   :value [1 2]}
+                         {:process 1 :type :ok     :f :cas   :value corrupt :corrupt-read corrupt}])
+          elle-r-hist (mk-history
+                       [{:process 0 :type :invoke :f :txn :value [[:r 0 nil]]}
+                        {:process 0 :type :ok     :f :txn :value [[:r 0 corrupt]]}])
+          elle-a-hist (mk-history
+                       [{:process 0 :type :invoke :f :txn :value [[:append 0 1]]}
+                        {:process 0 :type :fail   :f :txn :value [[:append 0 1]]
+                         :error corrupt :corrupt-read corrupt}])]
+      (is (false? (:valid? (checker/check lin nil reg-read-hist {}))))
+      (is (false? (:valid? (checker/check integrity nil reg-read-hist {}))))
+      (is (false? (:valid? (checker/check lin nil reg-cas-hist {}))))
+      (is (false? (:valid? (checker/check integrity nil reg-cas-hist {}))))
+      (is (false? (:valid? (checker/check integrity nil elle-r-hist {}))))
+      (is (false? (:valid? (checker/check integrity nil elle-a-hist {})))))))
+
+(deftest conditional-write-checker-flags-all-local-skips-as-unknown
+  (let [chk (rcheck/conditional-write-checker :cas)
+        only-local-skips (mk-history
+                          [{:process 0 :type :invoke :f :cas :value [1 2]}
+                           {:process 0 :type :fail   :f :cas :value [1 2] :error :cas-value-mismatch}])]
+    (is (= :unknown (:valid? (checker/check chk nil only-local-skips {}))))))
+
+(deftest versioned-checker-hardened-invariants-test
+  (let [chk (rcheck/versioned-checker)]
+    (testing "indeterminate :info PUT still validates SHA-256 from invoke body"
+      (let [v2-sha (s3/sha256-hex "body-v2")
+            valid-info (mk-history
+                        [{:process 0 :type :invoke :f :put-version :value {:key "ver-0" :body "body-v1"}}
+                         {:process 0 :type :ok     :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 (s3/sha256-hex "body-v1")}}
+                         {:process 1 :type :invoke :f :put-version :value {:key "ver-0" :body "body-v2"}}
+                         {:process 1 :type :info   :f :put-version :value {:key "ver-0" :body "body-v2"}}
+                         {:process 2 :type :ok     :f :final-get-current :value {:key "ver-0" :found? true :sha256 v2-sha}}
+                         {:process 2 :type :ok     :f :final-list-versions :value {:versions [{:key "ver-0" :version-id "v1"}] :delete-markers []}}])
+            corrupt-info (mk-history
+                          [{:process 0 :type :invoke :f :put-version :value {:key "ver-0" :body "body-v1"}}
+                           {:process 0 :type :ok     :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 (s3/sha256-hex "body-v1")}}
+                           {:process 1 :type :invoke :f :put-version :value {:key "ver-0" :body "body-v2"}}
+                           {:process 1 :type :info   :f :put-version :value {:key "ver-0" :body "body-v2"}}
+                           {:process 2 :type :ok     :f :final-get-current :value {:key "ver-0" :found? true :sha256 "corrupt-bytes"}}
+                           {:process 2 :type :ok     :f :final-list-versions :value {:versions [{:key "ver-0" :version-id "v1"}] :delete-markers []}}])]
+        (is (true? (:valid? (checker/check chk nil valid-info {}))))
+        (let [res (checker/check chk nil corrupt-info {})]
+          (is (false? (:valid? res)))
+          (is (= :current-payload-corruption (-> res :errors first :type))))))
+
+    (testing "rejects duplicate listed versions/markers and missing final checks after mutations"
+      (let [dup-listed (mk-history
+                        [{:process 0 :type :ok :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}
+                         {:process 1 :type :ok :f :final-list-versions
+                          :value {:versions [{:key "ver-0" :version-id "v1"}
+                                             {:key "ver-0" :version-id "v1"}]
+                                  :delete-markers []}}])
+            missing-list (mk-history
+                          [{:process 0 :type :ok :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}])
+            failed-gets (mk-history
+                         [{:process 0 :type :ok   :f :put-version :value {:key "ver-0" :version-id "v1" :sha256 "aaa"}}
+                          {:process 1 :type :ok   :f :final-list-versions :value {:versions [{:key "ver-0" :version-id "v1"}] :delete-markers []}}
+                          {:process 2 :type :invoke :f :final-get-current :value {:key "ver-0"}}
+                          {:process 2 :type :fail   :f :final-get-current :value {:key "ver-0"} :error [:indeterminate 503]}])]
+        (is (false? (:valid? (checker/check chk nil dup-listed {}))))
+        (is (= :duplicate-listed-version (-> (checker/check chk nil dup-listed {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk nil missing-list {}))))
+        (is (= :missing-final-list-versions (-> (checker/check chk nil missing-list {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk nil failed-gets {}))))
+        (is (= :all-final-get-current-failed (-> (checker/check chk nil failed-gets {}) :errors first :type)))))))
+
+(deftest multipart-mid-run-staleness-and-list-concurrent-fail-test
+  (testing "multipart-checker catches stale mid-run :get-object after newer assembly completed"
+    (let [chk (rcheck/multipart-checker)
+          stale-mid (mk-history
+                     [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "old"}}
+                      {:process 0 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "old"}}
+                      {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "new"}}
+                      {:process 0 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "new"}}
+                      {:process 1 :type :invoke :f :get-object         :value {:key "mp-0"}}
+                      {:process 1 :type :ok     :f :get-object         :value {:key "mp-0" :found? true :sha256 "old"}}
+                      {:process 2 :type :ok     :f :final-get          :value {:key "mp-0" :found? true :sha256 "new"}}])
+          overlap-mid (mk-history
+                       [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "old"}}
+                        {:process 0 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "old"}}
+                        {:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "new"}}
+                        {:process 1 :type :invoke :f :get-object         :value {:key "mp-0"}}
+                        {:process 0 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "new"}}
+                        {:process 1 :type :ok     :f :get-object         :value {:key "mp-0" :found? true :sha256 "old"}}
+                        {:process 2 :type :ok     :f :final-get          :value {:key "mp-0" :found? true :sha256 "new"}}])]
+      (let [res (checker/check chk nil stale-mid {})]
+        (is (false? (:valid? res)))
+        (is (= :stale-multipart-read (-> res :errors first :type))))
+      (is (true? (:valid? (checker/check chk nil overlap-mid {}))))))
+
+  (testing "list-consistency-checker does not let one process's :fail overwrite another process's active :inflight PUT"
+    (let [chk (rcheck/list-consistency-checker)
+          hist (mk-history
+                [{:process 0 :type :invoke :f :put :value {:key "list-k-1" :body "v1"}}
+                 {:process 1 :type :invoke :f :put :value {:key "list-k-1" :body "v2"}}
+                 {:process 1 :type :fail   :f :put :value {:key "list-k-1" :body "v2"}
+                  :error [:definite-fail 400 "InvalidArgument" "rejected"]}
+                 {:process 2 :type :ok     :f :final-list :value [{:key "list-k-1"}]}])]
+      (is (true? (:valid? (checker/check chk nil hist {})))))))
+
+(deftest hardened-multipart-race-and-leaked-uploads-checker-test
+  (let [chk (rcheck/multipart-checker {:require-list-uploads? true})]
+    (testing "accepts race-abort-complete (:completed and :aborted) with zero leaked uploads"
+      (let [hist (mk-history
+                  [{:process 0 :type :invoke :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "aborted-sha"}}
+                   {:process 0 :type :ok     :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "aborted-sha" :outcome :aborted}}
+                   {:process 1 :type :invoke :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "winner-sha"}}
+                   {:process 1 :type :ok     :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "winner-sha" :outcome :completed}}
+                   {:process 2 :type :ok     :f :final-get           :value {:key "mp-0" :found? true :sha256 "winner-sha"}}
+                   {:process 2 :type :ok     :f :final-list-uploads  :value {:uploads []}}])]
+        (is (true? (:valid? (checker/check chk nil hist {}))))))
+
+    (testing "rejects reading an aborted race assembly or leaking in-progress uploads"
+      (let [aborted-visible (mk-history
+                             [{:process 0 :type :invoke :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "aborted-sha"}}
+                              {:process 0 :type :ok     :f :race-abort-complete :value {:key "mp-0" :expected-sha256 "aborted-sha" :outcome :aborted}}
+                              {:process 1 :type :ok     :f :get-object          :value {:key "mp-0" :found? true :sha256 "aborted-sha"}}
+                              {:process 1 :type :ok     :f :final-list-uploads  :value {:uploads []}}])
+            leaked-mpu (mk-history
+                        [{:process 0 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "ok-sha"}}
+                         {:process 0 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "ok-sha"}}
+                         {:process 1 :type :ok     :f :final-get          :value {:key "mp-0" :found? true :sha256 "ok-sha"}}
+                         {:process 1 :type :ok     :f :final-list-uploads :value {:uploads [{:key "mp-0" :upload-id "leaked-uid-1"}]}}])]
+        (is (false? (:valid? (checker/check chk nil aborted-visible {}))))
+        (let [res (checker/check chk nil leaked-mpu {})]
+          (is (false? (:valid? res)))
+          (is (= :leaked-in-progress-multipart-uploads (-> res :errors first :type))))))))
+
+(deftest rolling-upgrade-and-filtered-register-checker-test
+  (let [reg-chk (rcheck/filtered-register-checker (rcheck/linearizable-register-checker))
+        upg-chk (rcheck/rolling-upgrade-checker)]
+    (testing "filtered register + rolling-upgrade checkers validate mixed register + multipart + OLD->NEW->OLD waves"
+      (let [hist (mk-history
+                  [{:process 0 :type :invoke :f :write :value 1}
+                   {:process 0 :type :ok     :f :write :value 1}
+                   {:process :nemesis :type :info :f :rolling-upgrade-wave
+                    :value {:direction "OLD->NEW" :upgraded-nodes ["n1" "n2" "n3"] :failed-nodes [] :completed? true}}
+                   {:process 1 :type :invoke :f :complete-multipart :value {:key "mp-0" :expected-sha256 "mp-sha"}}
+                   {:process 1 :type :ok     :f :complete-multipart :value {:key "mp-0" :expected-sha256 "mp-sha"}}
+                   {:process :nemesis :type :info :f :rolling-rollback-wave
+                    :value {:direction "NEW->OLD" :upgraded-nodes ["n1" "n2" "n3"] :failed-nodes [] :completed? true}}
+                   {:process 0 :type :invoke :f :read  :value nil}
+                   {:process 0 :type :ok     :f :read  :value 1}])]
+        (is (true? (:valid? (checker/check reg-chk nil hist {}))))
+        (is (true? (:valid? (checker/check upg-chk nil hist {}))))))
+
+    (testing "rolling-upgrade checker returns :unknown when binaries unconfigured and false on swap error"
+      (let [unconf (mk-history
+                    [{:process :nemesis :type :info :f :rolling-upgrade-wave
+                      :value {:unconfigured? true}}])
+            failed (mk-history
+                    [{:process :nemesis :type :info :f :rolling-upgrade-wave
+                      :value {:failed-nodes [{:node "n2" :error "exit 1"}] :completed? false}}])]
+        (is (= :unknown (:valid? (checker/check upg-chk nil unconf {}))))
+        (is (false? (:valid? (checker/check upg-chk nil failed {}))))))))

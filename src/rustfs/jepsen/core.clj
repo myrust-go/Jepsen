@@ -7,12 +7,14 @@
             [jepsen.cli :as cli]
             [jepsen.generator :as gen]
             [jepsen.nemesis :as nemesis]
+            [jepsen.nemesis.combined :as nc]
             [jepsen.os :as os]
             [jepsen.os.debian :as debian]
             [jepsen.tests :as tests]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as rwork]))
 
@@ -26,13 +28,22 @@
          (map keyword)
          set)))
 
+(defn parse-csv-hosts
+  [s]
+  (if (or (nil? s) (str/blank? s))
+    []
+    (->> (str/split s #",")
+         (map str/trim)
+         (remove str/blank?)
+         vec)))
+
 (def cli-opts
   [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 19 enterprise + 7 scanner + 2 composite workloads)."
+   ["-w" "--workload NAME" "Workload to execute (6 core + 19 enterprise + 7 scanner + 2 composite workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -48,16 +59,44 @@
     :validate [#{:core :enterprise :scanner :composite :all}
                "Must be one of: core, enterprise, scanner, composite, all."]]
 
-   [nil "--faults LIST" "Comma-separated nemesis faults (partition,kill,pause,packet,drive,clock,none)."
-    :default #{:partition :kill :pause :packet}
+   [nil "--faults LIST" "Comma-separated nemesis faults (partition,kill,pause,packet,drive,slow-drive,flakey-drive,clock,none)."
+    :default #{:partition :kill :pause :packet :drive}
     :parse-fn parse-csv-keywords
     :validate [#(every? rnem/supported-faults %)
-               "Use partition,kill,pause,packet,drive,clock or none."]]
+               "Use partition,kill,pause,packet,drive,slow-drive,flakey-drive,clock or none."]]
+
+   [nil "--sse-mode MODE" "Server-side encryption mode for core & composite workloads (none, sse-s3, sse-c, sse-kms)."
+    :default :none
+    :parse-fn #(keyword (str/lower-case (str/trim %)))
+    :validate [s3/supported-sse-modes
+               "Must be one of: none, sse-s3, sse-c, sse-kms."]]
+
+   [nil "--kms-key-id KEY_ID" "Optional KMS key ID or ARN (enables sse-kms when set)."
+    :default nil]
 
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
 
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
+    :default nil]
+
+   [nil "--upgrade-from-binary PATH" "Baseline (OLD) Linux rustfs binary path for the rolling-upgrade workload."
+    :default nil]
+
+   [nil "--upgrade-to-binary PATH" "Target (NEW) Linux rustfs binary path for the rolling-upgrade workload."
+    :default nil]
+
+   [nil "--peer-endpoint URL" "Peer cluster S3/Admin endpoint (e.g. http://site-b-n1:9000) for site/bucket replication."
+    :default nil]
+
+   [nil "--peer-nodes LIST" "Optional comma-separated SSH hosts to auto-bootstrap as peer cluster on 2site topology."
+    :default []
+    :parse-fn parse-csv-hosts]
+
+   [nil "--tier-endpoint URL" "Remote S3 cold-tier endpoint (e.g. http://cold-tier:9000) for tiering & restore workloads."
+    :default nil]
+
+   [nil "--tier-node HOST" "Optional SSH host to auto-bootstrap as remote S3 cold-tier node on 2site topology."
     :default nil]
 
    [nil "--host-template FMT" "Hostname template for auto-populated topology nodes."
@@ -120,7 +159,10 @@
                      :nodes nodes
                      :db db-impl)
         workload ((get rwork/workloads (:workload opts')) opts')
-        nem-pkg (rnem/build-nemesis-package opts')
+        base-nem-pkg (rnem/build-nemesis-package opts')
+        nem-pkg (if-let [w-nem (:nemesis-package workload)]
+                  (nc/compose-packages [base-nem-pkg w-nem])
+                  base-nem-pkg)
         full-nemesis (if (:final-generator nem-pkg)
                        (nemesis/compose
                         {(nemesis/fs (:nemesis nem-pkg)) (:nemesis nem-pkg)
@@ -168,7 +210,7 @@
   "Matrix of workloads for `lein run test-all` selected by `--suite`."
   [opts]
   (let [selected (case (:suite opts :core)
-                   :core (keys rwork/core-workloads)
+                   :core (sort (keys rwork/core-workloads))
                    :enterprise (sort (keys rwork/enterprise-workloads))
                    :scanner (sort (keys rwork/scanner-workloads))
                    :composite (sort (keys rwork/composite-workloads))

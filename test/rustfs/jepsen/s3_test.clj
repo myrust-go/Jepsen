@@ -1,6 +1,9 @@
 (ns rustfs.jepsen.s3-test
-  (:require [clojure.test :refer [deftest is testing]]
-            [rustfs.jepsen.s3 :as s3]))
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [rustfs.jepsen.admin :as admin]
+            [rustfs.jepsen.s3 :as s3])
+  (:import [java.time Instant]))
 
 (deftest error-classification-test
   (testing "404 and NoSuchKey map to :not-found"
@@ -35,3 +38,41 @@
       (is (= 1024 (alength tail)))
       (is (= (s3/sha256-hex-chunks [part tail])
              (s3/sha256-hex (byte-array (concat (seq part) (seq tail)))))))))
+
+(deftest admin-sigv4-query-encoding-and-custom-headers-test
+  (testing "canonical-query-string RFC 3986 encodes keys/values and sorts without double-encoding"
+    (is (= "a=hello%20world&b=x%2Fy%2Bz&c=already%20encoded"
+           (admin/canonical-query-string "b=x/y+z&c=already%20encoded&a=hello world"))))
+
+  (testing "sign-sigv4-headers signs all custom headers sorted lexicographically"
+    (let [sig (admin/sign-sigv4-headers {:method "POST"
+                                         :uri "http://127.0.0.1:9000/rustfs/admin/v3/pools/decommission?pool=0&by-id=true"
+                                         :headers {"Content-Type" "application/json"
+                                                   "X-RustFS-Trace" "trace-1"}
+                                         :access-key "ak"
+                                         :secret-key "sk"
+                                         :instant (Instant/parse "2026-11-28T04:00:00Z")})]
+      (is (str/includes? (get sig "Authorization")
+                         "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-rustfs-trace")))))
+
+(deftest sse-spec-and-three-part-bytes-test
+  (testing "sse-spec normalizes none, sse-s3, sse-c, and sse-kms options"
+    (is (= {:mode :none} (s3/sse-spec {})))
+    (is (= {:mode :sse-s3} (s3/sse-spec {:sse-mode :sse-s3})))
+    (is (= {:mode :sse-kms :kms-key-id "key-123"}
+           (s3/sse-spec {:sse-mode :none :kms-key-id "key-123"})))
+    (let [ssec (s3/sse-spec {:sse-mode :sse-c})]
+      (is (= :sse-c (:mode ssec)))
+      (is (= "AES256" (get-in ssec [:ssec :algorithm])))
+      (is (= 32 (alength ^bytes (get-in ssec [:ssec :key-bytes]))))
+      (is (not (str/blank? (get-in ssec [:ssec :key-b64]))))
+      (is (not (str/blank? (get-in ssec [:ssec :md5-b64])))))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported S3 SSE mode"
+                          (s3/sse-spec {:sse-mode :bogus}))))
+
+  (testing "3-part multipart bytes produce distinct deterministic payloads per part number"
+    (let [p1 (s3/multipart-part-bytes 42 1 4096)
+          p2 (s3/multipart-part-bytes 42 2 4096)
+          p3 (s3/multipart-part-bytes 42 3 2048)]
+      (is (not= (s3/sha256-hex p1) (s3/sha256-hex p2)))
+      (is (= 2048 (alength p3))))))
