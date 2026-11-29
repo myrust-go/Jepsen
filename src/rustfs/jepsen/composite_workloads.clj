@@ -28,7 +28,15 @@
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
-  (:import [java.time Instant]))
+  (:import [java.time Instant]
+           [java.util.concurrent ConcurrentHashMap]))
+
+(defn- key-lock
+  "Return a per-key stripe lock so operations on distinct keys run 100%
+  concurrently across client threads while keeping per-key bookkeeping exact."
+  [^ConcurrentHashMap lock-map k]
+  (.computeIfAbsent lock-map (str k) (reify java.util.function.Function
+                                       (apply [_ _] (Object.)))))
 
 (defn- write-err
   [op ^Throwable e]
@@ -54,14 +62,20 @@
   (let [p1 (s3/multipart-part-bytes seed 1 s3/s3-min-part-size)
         p2 (s3/multipart-part-bytes seed 2 65536)
         sha (s3/sha256-hex-chunks [p1 p2])
-        uid (s3/create-multipart! conn bucket key)]
+        uid (s3/create-multipart! conn bucket key)
+        complete-attempted? (atom false)]
     (try
       (let [r1 (s3/upload-part! conn bucket key uid 1 p1)
             r2 (s3/upload-part! conn bucket key uid 2 p2)]
+        (reset! complete-attempted? true)
         (s3/complete-multipart! conn bucket key uid [r1 r2])
         {:key key :sha256 sha})
       (catch Throwable e
-        (try (s3/abort-multipart! conn bucket key uid) (catch Throwable _))
+        (let [cls (:class (s3/classify-exception e))]
+          ;; Only abort if CompleteMultipartUpload was not attempted or definitely rejected.
+          (when (or (not @complete-attempted?)
+                    (#{:definite-fail :precondition :not-found} cls))
+            (try (s3/abort-multipart! conn bucket key uid) (catch Throwable _))))
         (throw e)))))
 
 (defn- seed-pool0-and-expand!
@@ -158,7 +172,8 @@
 
           (swap! state assoc :expanded? true)
           (finally
-            (s3/close-client! conn)))))))
+            (s3/close-client! conn)
+            (admin/close-http-client! http)))))))
 
 (defn- record-indeterminate-write
   [state key sha256]
@@ -175,7 +190,7 @@
         {:found? false}
         (throw e)))))
 
-(defrecord ExpansionCompositeClient [conn http endpoint base-bucket mode state lock-obj]
+(defrecord ExpansionCompositeClient [conn http endpoint base-bucket mode state lock-map]
   client/Client
   (open! [this test node]
     (let [ep (topo/endpoint-url node (:s3-port test))]
@@ -196,7 +211,7 @@
         :crud-put
         (let [{:keys [key body]} (:value op)
               cand-sha (s3/sha256-hex body)]
-          (locking lock-obj
+          (locking (key-lock lock-map [:crud key])
             (try
               (let [{:keys [sha256]} (s3/put-object! conn (:crud bkts) key body)]
                 (swap! state (fn [s]
@@ -214,7 +229,7 @@
 
         :crud-delete
         (let [{:keys [key]} (:value op)]
-          (locking lock-obj
+          (locking (key-lock lock-map [:crud key])
             (try
               (s3/delete-object! conn (:crud bkts) key)
               (swap! state (fn [s]
@@ -232,7 +247,7 @@
 
         :crud-copy
         (let [{:keys [src-key dst-key]} (:value op)]
-          (locking lock-obj
+          (locking (key-lock lock-map [:crud dst-key])
             (if-let [src-sha (and (not (contains? (:maybe-deleted @state) src-key))
                                   (get-in @state [:crud src-key]))]
               (try
@@ -252,30 +267,31 @@
               (assoc op :type :fail :error :source-absent))))
 
         :cas-update
+        ;; Never hold a client lock across S3 Get + conditional Put so concurrent
+        ;; threads genuinely contend on If-Match CAS during pool movement!
         (let [{:keys [body]} (:value op)
               cand-sha (s3/sha256-hex body)]
-          (locking lock-obj
-            (try
-              (let [{:keys [etag]} (s3/get-object! conn (:crud bkts) "cas-hot")
-                    {:keys [sha256]} (s3/put-object! conn (:crud bkts) "cas-hot" body
-                                                     :if-match (str "\"" etag "\""))]
-                (swap! state (fn [s]
-                               (-> s
-                                   (assoc-in [:crud "cas-hot"] sha256)
-                                   (assoc-in [:maybe-crud "cas-hot"] #{sha256}))))
-                (assoc op :type :ok :value {:key "cas-hot" :sha256 sha256}))
-              (catch Throwable e
-                (let [res (write-err op e)]
-                  (when (= :info (:type res))
-                    (swap! state update-in [:maybe-crud "cas-hot"] (fnil conj #{}) cand-sha))
-                  res)))))
+          (try
+            (let [{:keys [etag]} (s3/get-object! conn (:crud bkts) "cas-hot")
+                  {:keys [sha256]} (s3/put-object! conn (:crud bkts) "cas-hot" body
+                                                   :if-match (str "\"" etag "\""))]
+              (swap! state (fn [s]
+                             (-> s
+                                 (assoc-in [:crud "cas-hot"] sha256)
+                                 (update-in [:maybe-crud "cas-hot"] (fnil conj #{}) sha256))))
+              (assoc op :type :ok :value {:key "cas-hot" :sha256 sha256}))
+            (catch Throwable e
+              (let [res (write-err op e)]
+                (when (= :info (:type res))
+                  (swap! state update-in [:maybe-crud "cas-hot"] (fnil conj #{}) cand-sha))
+                res))))
 
         :multipart-put
         (let [{:keys [key seed]} (:value op)
               p1 (s3/multipart-part-bytes seed 1 s3/s3-min-part-size)
               p2 (s3/multipart-part-bytes seed 2 65536)
               cand-sha (s3/sha256-hex-chunks [p1 p2])]
-          (locking lock-obj
+          (locking (key-lock lock-map [:crud key])
             (try
               (let [{:keys [sha256]} (do-multipart-upload! conn (:crud bkts) key seed)]
                 (swap! state (fn [s]
@@ -334,7 +350,7 @@
         :tag-put-and-retag
         (let [{:keys [key body tags]} (:value op)
               cand-sha (s3/sha256-hex body)]
-          (locking lock-obj
+          (locking (key-lock lock-map [:tag key])
             (try
               (let [{:keys [sha256]} (s3/put-object! conn (:tag bkts) key body)]
                 (s3/put-object-tagging! conn (:tag bkts) key tags)
@@ -479,7 +495,9 @@
             (read-err op e))))))
 
   (teardown! [_ _test])
-  (close! [_ _test] (s3/close-client! conn)))
+  (close! [_ _test]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
 
 (defn- check-movement-snapshot [test v]
   (let [movement (admin/movement-state (:mode v) (:movement-id v)
@@ -519,12 +537,17 @@
                                         (false? (get-in % [:value :worm-delete-blocked?]))) ok)
             active-probes (filter #(and (= :admin-movement-probe (:f %))
                                         (= :active (get-in % [:value :movement-state]))) ok)
-            window (when (seq active-probes) [(:index (first active-probes)) (:index (last active-probes))])
-            io-in-window? (when-let [[start end] window]
-                            (some #(and (#{:crud-put :crud-delete :crud-copy :cas-update :multipart-put
-                                           :versioned-put :worm-verify-and-put :tag-put-and-retag} (:f %))
-                                        (< start (:index %) end)) ok))
             snapshots (filter #(= :composite-final-verify (:f %)) ok)
+            first-final-idx (if (seq snapshots) (apply min (map :index snapshots)) Long/MAX_VALUE)
+            io-op? #(#{:crud-put :crud-delete :crud-copy :cas-update :multipart-put
+                       :versioned-put :worm-verify-and-put :tag-put-and-retag} (:f %))
+            io-in-window? (when (seq active-probes)
+                            (let [start (:index (first active-probes))
+                                  end (:index (last active-probes))]
+                              (if (< start end)
+                                (some #(and (io-op? %) (< start (:index %) end)) ok)
+                                ;; Single active probe: require at least one concurrent S3 mutation before final verify
+                                (some #(and (io-op? %) (< (:index %) first-final-idx)) ok))))
             by-endpoint (into {} (map (fn [{:keys [value]}] [(:endpoint value) (check-movement-snapshot test value)])) snapshots)
             expected (set (map #(topo/endpoint-url % (:s3-port test)) (:nodes test)))
             missing (set/difference expected (set (keys by-endpoint)))
@@ -545,7 +568,7 @@
   [mode opts]
   (let [seq-n (atom 0)
         mp-n (atom 2000)
-        lock-obj (Object.)
+        lock-map (ConcurrentHashMap.)
         state (atom {:expanded? false
                      :crud {}
                      :deleted #{}
@@ -553,7 +576,7 @@
                      :worm {}
                      :tags {}})]
     {:expand-from-single-pool? true
-     :client (ExpansionCompositeClient. nil nil nil (:bucket opts) mode state lock-obj)
+     :client (ExpansionCompositeClient. nil nil nil (:bucket opts) mode state lock-map)
      :generator
      (gen/mix
       [(fn [_ _]

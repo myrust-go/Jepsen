@@ -1,18 +1,50 @@
 (ns rustfs.jepsen.checker
   "Consistency, linearizability, serializability, versioning, multipart
-  atomicity, and listing convergence checkers for RustFS Jepsen runs.
+  atomicity, listing convergence, crash recovery, bitrot healing, batch delete,
+  distributed-lock/cache coherence, and bucket-lifecycle checkers for RustFS.
 
   Reuses official Jepsen verification engines:
     - Knossos for per-object S3 register + CAS linearizability
     - Elle (`elle.list-append/check`) for transactional anomaly detection
       (G0, G1a, G1b, G1c, G-single, G2-item)"
-  (:require [elle.list-append :as elle-list]
+  (:require [clojure.set :as set]
+            [elle.list-append :as elle-list]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
             [knossos.linear :as linear]
             [knossos.model :as model]
-            [knossos.search :as search])
+            [knossos.search :as search]
+            [rustfs.jepsen.s3 :as s3])
   (:import [knossos.model Model]))
+
+;; ---------------------------------------------------------------------------
+;; Shared Payload Corruption & Interval Helpers
+;; ---------------------------------------------------------------------------
+
+(defn corrupt-payload?
+  "True if an observed value represents an HTTP 200 corrupt/truncated/malformed
+  S3 payload sentinel emitted by strict client parsing."
+  [v]
+  (and (map? v) (contains? v :corrupt-body)))
+
+(defn- find-corrupt-ops
+  [history]
+  (vec
+   (for [op history
+         :when (= :ok (:type op))
+         :let [v (:value op)
+               corrupt-val (cond
+                             (corrupt-payload? v) v
+                             (and (sequential? v)
+                                  (some #(and (sequential? %) (corrupt-payload? (nth % 2 nil))) v))
+                             (first (filter #(and (sequential? %) (corrupt-payload? (nth % 2 nil))) v))
+                             :else nil)]
+         :when corrupt-val]
+     {:index (:index op)
+      :process (:process op)
+      :f (:f op)
+      :register-key (:register-key op)
+      :corrupt corrupt-val})))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Knossos Linearizable S3 Register + Delete + Conditional CAS Model
@@ -50,10 +82,10 @@
   (S3Register. nil))
 
 (defn- analyze-register
-  [history]
+  [history time-limit-ms]
   (let [analysis (linear/start-analysis (s3-register-model) history)]
     (try
-      (-> (search/run analysis {:time-limit 5000})
+      (-> (search/run analysis {:time-limit (long time-limit-ms)})
           (assoc :analyzer :linear)
           (update :final-paths #(vec (take 10 %)))
           (update :configs #(vec (take 10 %))))
@@ -62,20 +94,28 @@
         (search/results analysis 1000 nil)))))
 
 (defn linearizable-register-checker
-  "Checks each S3 key independently with bounded Knossos search time per key."
+  "Checks each S3 key independently with bounded Knossos search time per key,
+  and immediately rejects any HTTP 200 corrupt/truncated payload."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [client-history (h/filter #(not= :nemesis (:process %)) history)
+    (check [_ test history _opts]
+      (let [corrupt (find-corrupt-ops history)
+            time-limit-ms (long (or (:knossos-time-limit-ms test) 5000))
+            client-history (h/filter #(not= :nemesis (:process %)) history)
             keys (into #{} (map #(get % :register-key "jepsen-register")) client-history)
             results (into (sorted-map)
                           (map (fn [key]
                                  [key (analyze-register
                                        (h/filter #(= key (get % :register-key "jepsen-register"))
-                                                 client-history))]))
-                          keys)]
-        {:valid? (if (seq results) (checker/merge-valid (map :valid? (vals results))) :unknown)
-         :keys results}))))
+                                                 client-history)
+                                       time-limit-ms)]))
+                          keys)
+            knossos-valid (if (seq results)
+                            (checker/merge-valid (map :valid? (vals results)))
+                            :unknown)]
+        (cond-> {:valid? (if (seq corrupt) false knossos-valid)
+                 :keys results}
+          (seq corrupt) (assoc :corrupt-payloads corrupt))))))
 
 (defn operation-stats-checker
   "Report missing successful operations as inconclusive coverage."
@@ -123,18 +163,48 @@
          :errors (mapv #(select-keys % [:index :f :error]) (take 8 errors))}))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. Elle List-Append Consistency Checker
+;; 2. Elle List-Append Consistency Checker + Anti-Vacuous Coverage Checker
 ;; ---------------------------------------------------------------------------
 
 (defn elle-append-checker
-  "Wraps `elle.list-append/check` targeting strict serializability."
+  "Wraps `elle.list-append/check` targeting strict serializability, and fails
+  immediately on any HTTP 200 corrupt payload sentinel."
   ([] (elle-append-checker {}))
   ([elle-opts]
    (reify checker/Checker
      (check [_ _test history _opts]
-       (elle-list/check
-        (merge {:consistency-models [:strict-serializable]} elle-opts)
-        history)))))
+       (let [corrupt (find-corrupt-ops history)]
+         (if (seq corrupt)
+           {:valid? false
+            :cause :corrupt-http-200-payload
+            :corrupt-payloads (vec (take 8 corrupt))}
+           (elle-list/check
+            (merge {:consistency-models [:strict-serializable]} elle-opts)
+            history)))))))
+
+(defn append-coverage-checker
+  "Prevent vacuous passes in `append` where reads and appends share `:f :txn`.
+  Requires at least one successful `:append` and one successful `:r` micro-op."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [corrupt (find-corrupt-ops history)
+            ok-mops (for [op history
+                          :when (and (= :ok (:type op)) (= :txn (:f op)))
+                          mop (:value op)
+                          :when (sequential? mop)]
+                      mop)
+            ok-reads (count (filter #(= :r (first %)) ok-mops))
+            ok-appends (count (filter #(= :append (first %)) ok-mops))
+            non-empty-reads (count (filter #(and (= :r (first %)) (seq (nth % 2 nil))) ok-mops))]
+        {:valid? (cond
+                   (seq corrupt) false
+                   (and (pos? ok-reads) (pos? ok-appends)) true
+                   :else :unknown)
+         :ok-reads ok-reads
+         :ok-appends ok-appends
+         :non-empty-reads non-empty-reads
+         :corrupt-payloads (vec (take 8 corrupt))}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. S3 Bucket Versioning Durability & Non-Resurrection Checker
@@ -160,7 +230,8 @@
 
                       (:ok :info)
                       (let [inv (get open process)
-                            k (or (:key value) (get-in inv [:value :key]))]
+                            merged-val (merge (:value inv) value)
+                            k (:key merged-val)]
                         [(cond-> completed
                            (some? k)
                            (conj {:key k
@@ -168,7 +239,7 @@
                                   :type type
                                   :start (:start inv index)
                                   :end index
-                                  :value (merge (:value inv) value)}))
+                                  :value merged-val}))
                          (dissoc open process)])
 
                       :fail
@@ -188,6 +259,20 @@
                     :value (:value inv)})]
     (group-by :key (concat completed dangling))))
 
+(defn- paired-ok-ops
+  "Return `:ok` ops matching `f-set`, each annotated with `:start` invocation index."
+  [history f-set]
+  (second
+   (reduce (fn [[open acc] {:keys [f process type index] :as op}]
+             (if-not (contains? f-set f)
+               [open acc]
+               (case type
+                 :invoke [(assoc open process index) acc]
+                 :ok [(dissoc open process) (conj acc (assoc op :start (get open process index)))]
+                 [(dissoc open process) acc])))
+           [{} []]
+           history)))
+
 (defn- terminal-candidates
   "Given all `:ok` and `:info` mutation intervals for one key, return
   `{:acked acked-intervals, :candidates terminal-intervals}` where any interval
@@ -201,28 +286,43 @@
     {:acked acked
      :candidates candidates}))
 
+(defn- candidate-sha256
+  "Extract or compute exact SHA-256 from a mutation interval's `:value` (so even
+  `:info` puts with `:body` retain exact SHA-256 verification)."
+  [{:keys [value]}]
+  (or (:sha256 value)
+      (when-let [b (:body value)]
+        (s3/sha256-hex b))))
+
 (defn versioned-checker
   "Verifies S3 versioning guarantees across a Jepsen history:
     1. Every acknowledged PUT or delete marker has a unique, non-empty VersionId.
     2. Reading by an acknowledged VersionId never returns :not-found unless that
-       exact [key VersionId] was explicitly deleted. A delete marker hides the
-       current object and does not destroy older versions.
+       exact [key VersionId] was explicitly deleted, and never resurrects after
+       an explicit :delete-version completed before the read started.
     3. Reading by VersionId always matches the exact SHA-256 recorded on PUT.
-    4. Final ListObjectVersions includes every acknowledged version and delete marker.
-    5. A final GetObject (no VersionId) agrees with the last completed current state:
-       a delete marker yields NotFound, and a later acknowledged PUT is readable."
+    4. Final ListObjectVersions includes every live acknowledged version and
+       delete marker, excludes explicitly deleted versions, has zero duplicates,
+       enforces a single `isLatest=true` per key when present, and agrees across nodes.
+    5. Final GetObject (no VersionId) agrees with the terminal real-time state
+       including SHA-256 computed for `:info` puts, and agrees across nodes.
+    6. Rejects vacuous histories with zero acknowledged writes as `:unknown`."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             puts (filter #(= :put-version (:f %)) ok-ops)
             markers (filter #(= :delete-marker (:f %)) ok-ops)
-            del-versions (->> ok-ops
-                              (filter #(= :delete-version (:f %)))
-                              (keep (fn [op]
-                                      (let [{:keys [key version-id]} (:value op)]
-                                        (when (and key version-id) [key version-id]))))
-                              set)
+            del-version-ack-idx
+            (reduce (fn [acc op]
+                      (let [{:keys [key version-id]} (:value op)]
+                        (if (and key version-id)
+                          (update acc [key version-id]
+                                  #(if % (min % (:index op)) (:index op)))
+                          acc)))
+                    {}
+                    (filter #(= :delete-version (:f %)) ok-ops))
+            del-versions (set (keys del-version-ack-idx))
             known-versions (reduce (fn [acc op]
                                      (let [{:keys [key version-id sha256]} (:value op)]
                                        (assoc acc [key version-id] sha256)))
@@ -262,12 +362,18 @@
                 :key key :version-id version-id :delete-marker? delete-marker?}))
 
             get-version-errors
-            (for [op (filter #(= :get-version (:f %)) ok-ops)
+            (for [op (paired-ok-ops history #{:get-version})
                   :let [{:keys [key version-id sha256 found?]} (:value op)
                         expected-sha (get known-versions [key version-id])
-                        deleted? (contains? del-versions [key version-id])]
+                        del-idx (get del-version-ack-idx [key version-id])
+                        deleted-before-read? (and del-idx (< del-idx (:start op)))
+                        deleted? (some? del-idx)]
                   :when expected-sha
                   :let [err (cond
+                              (and found? deleted-before-read?)
+                              {:type :resurrected-deleted-version
+                               :key key :version-id version-id}
+
                               (and (not found?) (not deleted?))
                               {:type :lost-acknowledged-version
                                :key key :version-id version-id}
@@ -278,26 +384,41 @@
                                :expected expected-sha :actual sha256})]]
               err)
 
-            by-key-intervals (mutation-intervals history #{:put-version :delete-marker})
+            ;; Include :delete-version in per-key current-state reasoning because
+            ;; deleting the latest delete-marker can legally restore an older version,
+            ;; and deleting the latest version can reveal a prior version or absence.
+            by-key-intervals (mutation-intervals history #{:put-version :delete-marker :delete-version})
+            all-known-shas-by-key
+            (reduce (fn [acc [[k _] sha]]
+                      (if sha (update acc k (fnil conj #{}) sha) acc))
+                    {}
+                    known-versions)
 
+            final-gets (filter #(= :final-get-current (:f %)) ok-ops)
             current-errors
-            (for [op ok-ops
-                  :when (= :final-get-current (:f op))
+            (for [op final-gets
                   :let [{:keys [key found? sha256]} (:value op)
-                        {:keys [acked candidates]} (terminal-candidates (get by-key-intervals key))
+                        key-intervals (get by-key-intervals key)
+                        has-del-ver? (some #(= :delete-version (:f %)) key-intervals)
+                        {:keys [acked candidates]} (terminal-candidates key-intervals)
                         put-cands (filter #(= :put-version (:f %)) candidates)
-                        info-put? (some #(= :info (:type %)) put-cands)
-                        valid-shas (set (keep #(get-in % [:value :sha256]) put-cands))
+                        cands-with-sha (keep candidate-sha256 put-cands)
+                        unknown-info-put? (some #(and (= :info (:type %)) (nil? (candidate-sha256 %))) put-cands)
+                        valid-shas (cond-> (set cands-with-sha)
+                                     has-del-ver? (into (get all-known-shas-by-key key #{})))
                         can-be-absent? (or (empty? acked)
+                                           has-del-ver?
                                            (some #(= :delete-marker (:f %)) candidates))
+                        can-be-present? (or (seq put-cands)
+                                            (and has-del-ver? (seq (get all-known-shas-by-key key))))
                         err (if found?
                               (cond
-                                (empty? put-cands)
+                                (not can-be-present?)
                                 (if (seq acked)
                                   {:type :visible-after-delete-marker :key key :sha256 sha256}
                                   {:type :phantom-current-object :key key :sha256 sha256})
 
-                                (and (not info-put?) (not (contains? valid-shas sha256)))
+                                (and (not unknown-info-put?) (not (contains? valid-shas sha256)))
                                 {:type :current-payload-corruption
                                  :key key
                                  :expected valid-shas
@@ -308,14 +429,41 @@
                                  :candidates (mapv #(select-keys % [:f :type]) put-cands)}))]]
               err)
 
+            cross-node-current-errors
+            (for [[k ops] (group-by #(get-in % [:value :key]) final-gets)
+                  :let [obs (set (map #(select-keys (:value %) [:found? :sha256 :version-id]) ops))]
+                  :when (> (count obs) 1)]
+              {:type :cross-node-current-version-divergence :key k :observations (vec obs)})
+
             final-lists (filter #(= :final-list-versions (:f %)) ok-ops)
             final-list-errors
             (for [op final-lists
-                  :let [listed-versions (set (map (juxt :key :version-id)
-                                                  (get-in op [:value :versions])))
-                        listed-markers (set (map (juxt :key :version-id)
-                                                 (get-in op [:value :delete-markers])))]
+                  :let [raw-versions (or (get-in op [:value :versions]) [])
+                        raw-markers (or (get-in op [:value :delete-markers]) [])
+                        ver-counts (frequencies (map (juxt :key :version-id) raw-versions))
+                        marker-counts (frequencies (map (juxt :key :version-id) raw-markers))
+                        listed-versions (set (keys ver-counts))
+                        listed-markers (set (keys marker-counts))
+                        all-entries (concat raw-versions raw-markers)
+                        has-latest-flag? (some #(contains? % :latest?) all-entries)
+                        dup-entries (concat
+                                     (for [[[k vid] n] ver-counts :when (> n 1)]
+                                       {:type :duplicate-version-in-listing :key k :version-id vid :count n})
+                                     (for [[[k vid] n] marker-counts :when (> n 1)]
+                                       {:type :duplicate-delete-marker-in-listing :key k :version-id vid :count n}))
+                        latest-errors (when has-latest-flag?
+                                        (for [[k entries] (group-by :key all-entries)
+                                              :let [latest-n (count (filter :latest? entries))]
+                                              :when (not= 1 latest-n)]
+                                          {:type :invalid-is-latest-count :key k :latest-count latest-n}))
+                        resurrected-in-list (for [[k vid] del-versions
+                                                  :when (or (contains? listed-versions [k vid])
+                                                            (contains? listed-markers [k vid]))]
+                                              {:type :deleted-version-in-final-listing :key k :version-id vid})]
                   err (concat
+                       dup-entries
+                       latest-errors
+                       resurrected-in-list
                        (for [[[k vid] _] known-versions
                              :when (and (not (contains? del-versions [k vid]))
                                         (not (contains? listed-versions [k vid])))]
@@ -323,23 +471,38 @@
                           :key k :version-id vid})
                        (for [[k vid] known-markers
                              :when (and (not (blank-version-id? vid))
+                                        (not (contains? del-versions [k vid]))
                                         (not (contains? listed-markers [k vid])))]
                          {:type :delete-marker-missing-from-final-listing
                           :key k :version-id vid}))]
               err)
 
+            cross-node-list-errors
+            (when (> (count final-lists) 1)
+              (let [sets (mapv (fn [op]
+                                 {:versions (set (map (juxt :key :version-id) (get-in op [:value :versions])))
+                                  :markers (set (map (juxt :key :version-id) (get-in op [:value :delete-markers])))})
+                               final-lists)]
+                (when-not (apply = sets)
+                  [{:type :cross-node-version-list-divergence :snapshots (count sets)}])))
+
             errors (vec (concat duplicate-vid-errors
                                 missing-vid-errors
                                 (remove nil? get-version-errors)
                                 (remove nil? current-errors)
-                                final-list-errors))
-            needs-listing? (or (seq known-versions) (seq known-markers))]
+                                cross-node-current-errors
+                                final-list-errors
+                                cross-node-list-errors))
+            has-writes? (or (seq known-versions) (seq known-markers))]
         {:valid? (cond
                    (seq errors) false
-                   (and needs-listing? (empty? final-lists)) :unknown
+                   (not has-writes?) :unknown
+                   (empty? final-lists) :unknown
                    :else true)
          :acknowledged-versions (count known-versions)
          :acknowledged-delete-markers (count known-markers)
+         :deleted-versions (count del-versions)
+         :final-list-checks (count final-lists)
          :errors errors}))))
 
 (defn conditional-write-checker
@@ -370,17 +533,18 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- multipart-operations
-  "Return successful reads and possible writes with their invocation indexes."
+  "Return successful reads, possible completes, and aborted uploads with their invocation indexes."
   [history]
   (let [[completed open]
         (reduce (fn [[completed open] {:keys [f process type index] :as op}]
-                  (if-not (#{:complete-multipart :get-object :final-get} f)
+                  (if-not (#{:complete-multipart :abort-multipart :get-object :final-get} f)
                     [completed open]
                     (case type
                       :invoke [completed (assoc open process (assoc op :start index))]
                       (:ok :info :fail)
                       [(cond-> completed
-                         (or (= :ok type) (and (= :info type) (= :complete-multipart f)))
+                         (or (= :ok type)
+                             (and (= :info type) (= :complete-multipart f)))
                          (conj (assoc op :start (get-in open [process :start] index))))
                        (dissoc open process)])))
                 [[] {}]
@@ -389,58 +553,84 @@
 
 (defn multipart-checker
   "Verifies that reads expose only complete assemblies submitted for the same
-  key. After healing, every key with an acknowledged complete must be read and
-  show an assembly that could be current under the real-time order of writes."
+  key, never expose an explicitly aborted upload, never return stale assemblies
+  superseded before the read began, and agree across all nodes post-heal."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [ops (multipart-operations history)
             completes (group-by :key (for [{:keys [f type index start value]} ops
-                                            :when (= :complete-multipart f)]
-                                        {:key (:key value)
-                                         :sha256 (:expected-sha256 value)
-                                         :start start
-                                         :ack (when (= :ok type) index)}))
+                                           :when (= :complete-multipart f)]
+                                       {:key (:key value)
+                                        :sha256 (:expected-sha256 value)
+                                        :start start
+                                        :ack (when (= :ok type) index)}))
+            aborted-shas (reduce (fn [acc {:keys [f value]}]
+                                   (if (and (= :abort-multipart f) (:expected-sha256 value))
+                                     (update acc (:key value) (fnil conj #{}) (:expected-sha256 value))
+                                     acc))
+                                 {}
+                                 ops)
             by-assembly (into {} (for [[key uploads] completes]
                                    [key (group-by :sha256 uploads)]))
-            ;; Completions can arrive in a different order from the writes at
-            ;; the server. An acknowledged write rules out earlier assemblies
-            ;; only when it started after those writes finished.
             ack-bounds (into {} (for [[key uploads] completes
                                       :let [acked (filter :ack uploads)]
                                       :when (seq acked)]
-                                  [key {:first-ack (apply min (map :ack acked))
+                                  [key {:acked acked
+                                        :first-ack (apply min (map :ack acked))
                                         :last-start (apply max (map :start acked))}]))
             reads (filter #(#{:get-object :final-get} (:f %)) ops)
             final-gets (filter #(= :final-get (:f %)) reads)
             final-keys (set (map #(get-in % [:value :key]) final-gets))
             missing-keys (vec (sort (remove final-keys (keys ack-bounds))))
-            errors
-            (vec (for [{:keys [f index value start]} reads
-                       :let [{:keys [key found? sha256]} value
-                             {:keys [first-ack last-start]} (get ack-bounds key)
-                             cutoff (when (= :final-get f) last-start)
-                             visible? (fn [{:keys [start ack]}]
-                                        (and (< start index)
-                                             (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
-                             error (cond
-                                     (and first-ack (< first-ack start) (not found?))
-                                     :lost-completed-multipart
+            read-errors
+            (for [{:keys [f index value start]} reads
+                  :let [{:keys [key found? sha256]} value
+                        {:keys [acked first-ack last-start]} (get ack-bounds key)
+                        ;; Real-time freshness bound: even for mid-run :get-object,
+                        ;; any acknowledged complete finishing strictly before this
+                        ;; read started rules out assemblies that finished earlier.
+                        prior-acked (filter #(< (:ack %) start) acked)
+                        cutoff (if (= :final-get f)
+                                 last-start
+                                 (when (seq prior-acked)
+                                   (apply max (map :start prior-acked))))
+                        visible? (fn [{:keys [start ack]}]
+                                   (and (< start index)
+                                        (or (nil? cutoff) (nil? ack) (>= ack cutoff))))
+                        aborted-hit? (and found?
+                                          (contains? (get aborted-shas key) sha256)
+                                          (not-any? visible? (get-in by-assembly [key sha256])))
+                        error (cond
+                                (and first-ack (< first-ack start) (not found?))
+                                :lost-completed-multipart
 
-                                     (and found? (not-any? visible? (get-in by-assembly [key sha256])))
-                                     (if cutoff
-                                       :stale-or-corrupt-final-multipart
-                                       :partial-or-corrupt-multipart-read))]
-                       :when error]
-                   {:type error :key key :index index
-                    :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
-                                            (get completes key))
-                    :actual-sha256 sha256}))]
+                                aborted-hit?
+                                :aborted-multipart-visible
+
+                                (and found? (not-any? visible? (get-in by-assembly [key sha256])))
+                                (cond
+                                  (= :final-get f) :stale-or-corrupt-final-multipart
+                                  (and cutoff (some #(< (:start %) index) (get-in by-assembly [key sha256])))
+                                  :stale-multipart-read
+                                  :else :partial-or-corrupt-multipart-read))]
+                  :when error]
+              {:type error :key key :index index
+               :expected-sha256s (into #{} (comp (filter visible?) (map :sha256))
+                                       (get completes key))
+               :actual-sha256 sha256})
+            cross-node-errors
+            (for [[k ops'] (group-by #(get-in % [:value :key]) final-gets)
+                  :let [obs (set (map #(select-keys (:value %) [:found? :sha256]) ops'))]
+                  :when (> (count obs) 1)]
+              {:type :cross-node-multipart-divergence :key k :observations (vec obs)})
+            errors (vec (concat read-errors cross-node-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or (empty? ack-bounds) (seq missing-keys)) :unknown
                    :else true)
          :completed-keys (count ack-bounds)
+         :aborted-uploads (reduce + 0 (map count (vals aborted-shas)))
          :final-gets (count final-gets)
          :missing-final-gets missing-keys
          :errors errors}))))
@@ -449,71 +639,499 @@
 ;; 5. Read-After-Write & ListObjectsV2 Convergence Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- track-put-fates
+  "Track per-key PUT reachability with an in-flight reference counter so one
+  concurrent `:fail` PUT never masks another still-in-flight PUT on the same key."
+  [history]
+  (reduce (fn [acc {:keys [f type value]}]
+            (if-not (and (= :put f) (some? (:key value)))
+              acc
+              (let [k (:key value)
+                    cur (get acc k {:possible? false :inflight 0 :rejected? false})]
+                (assoc acc k
+                       (case type
+                         :invoke (update cur :inflight inc)
+                         (:ok :info) (-> cur
+                                         (assoc :possible? true)
+                                         (update :inflight #(max 0 (dec %))))
+                         :fail (-> cur
+                                   (assoc :rejected? true)
+                                   (update :inflight #(max 0 (dec %))))
+                         cur)))))
+          {}
+          history))
+
 (defn list-consistency-checker
-  "Verifies S3 ListObjectsV2 completeness and zero-phantom invariants:
-    1. Every acknowledged live key (PUT and never deleted) MUST appear in the
-       final post-heal ListObjectsV2 result.
-    2. Every key returned in ListObjectsV2 MUST have been written (no phantom keys).
-    3. Every key acknowledged deleted (and never re-PUT) MUST NOT appear in the
-       final post-heal ListObjectsV2 result.
-    4. Each listed key appears once across the final paginated response."
+  "Verifies S3 ListObjectsV2 completeness, cross-node convergence, and zero-phantom invariants:
+    1. Every acknowledged live key MUST appear in every final post-heal ListObjectsV2 result.
+    2. Every key returned in ListObjectsV2 MUST have been written (no phantom or definite-failed keys).
+    3. Every key acknowledged deleted (and never re-PUT) MUST NOT appear in final ListObjectsV2.
+    4. Each listed key appears once across the final paginated response.
+    5. All cluster nodes return the exact same final key set post-heal.
+    6. Zero tracked mutations yields `:unknown` (never vacuous `true`)."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [;; :ok/:info puts may be visible. An unmatched :invoke may have
-            ;; committed. A :fail put is a definite rejection and must not
-            ;; become visible unless a different attempt of that key did.
-            write-fate (reduce (fn [acc op]
-                                 (if-not (and (= :put (:f op))
-                                              (some? (get-in op [:value :key])))
-                                   acc
-                                   (let [k (get-in op [:value :key])
-                                         st (get acc k :absent)]
-                                     (case (:type op)
-                                       :invoke (if (= st :possible) acc (assoc acc k :inflight))
-                                       (:ok :info) (assoc acc k :possible)
-                                       :fail (if (= st :possible) acc (assoc acc k :rejected))
-                                       acc))))
-                               {}
-                               history)
-            ;; Track per-key real-time concurrency intervals `[invoke, completion]`
-            ;; so overlapping concurrent PUT + DELETE operations never produce
-            ;; completion-order false positives ([J-04]).
+      (let [write-fates (track-put-fates history)
             by-key-intervals (mutation-intervals history #{:put :delete})
             final-lists (filter #(and (= :ok (:type %)) (= :final-list (:f %))) history)
-            errors
-            (vec
-             (for [op final-lists
-                   :let [listed-counts (frequencies (map :key (:value op)))
-                         listed-keys (set (keys listed-counts))
-                         duplicates (for [[k n] listed-counts :when (> n 1)]
-                                      {:type :duplicate-listed-key :key k :count n})
-                         missing (for [[k intervals] by-key-intervals
-                                       :let [{:keys [acked candidates]} (terminal-candidates intervals)
-                                             can-be-absent? (or (empty? acked)
-                                                                (some #(= :delete (:f %)) candidates))]
-                                       :when (and (not can-be-absent?)
-                                                  (not (contains? listed-keys k)))]
-                                   {:type :missing-committed-key :key k})
-                         resurrected (for [k listed-keys
-                                           :let [intervals (get by-key-intervals k)
-                                                 {:keys [acked candidates]} (terminal-candidates intervals)
-                                                 can-be-present? (some #(= :put (:f %)) candidates)]
-                                           :when (and (seq acked) (not can-be-present?))]
-                                       {:type :deleted-key-resurrected :key k})
-                         phantoms (for [k listed-keys
-                                        :let [fate (get write-fate k :absent)]
-                                        :when (not (#{:possible :inflight} fate))]
-                                    {:type (if (= fate :rejected)
-                                             :definite-failed-write-visible
-                                             :phantom-key)
-                                     :key k})]
-                   err (concat missing resurrected phantoms duplicates)]
-               err))]
+            per-list-errors
+            (for [op final-lists
+                  :let [listed-counts (frequencies (map :key (:value op)))
+                        listed-keys (set (keys listed-counts))
+                        duplicates (for [[k n] listed-counts :when (> n 1)]
+                                     {:type :duplicate-listed-key :key k :count n})
+                        missing (for [[k intervals] by-key-intervals
+                                      :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                            can-be-absent? (or (empty? acked)
+                                                               (some #(= :delete (:f %)) candidates))]
+                                      :when (and (not can-be-absent?)
+                                                 (not (contains? listed-keys k)))]
+                                  {:type :missing-committed-key :key k})
+                        resurrected (for [k listed-keys
+                                          :let [intervals (get by-key-intervals k)
+                                                {:keys [acked candidates]} (terminal-candidates intervals)
+                                                can-be-present? (some #(= :put (:f %)) candidates)]
+                                          :when (and (seq acked) (not can-be-present?))]
+                                      {:type :deleted-key-resurrected :key k})
+                        phantoms (for [k listed-keys
+                                       :let [{:keys [possible? inflight rejected?]} (get write-fates k)]
+                                       :when (not (or possible? (pos? (or inflight 0))))]
+                                   {:type (if rejected?
+                                            :definite-failed-write-visible
+                                            :phantom-key)
+                                    :key k})]
+                  err (concat missing resurrected phantoms duplicates)]
+              err)
+            cross-node-errors
+            (when (> (count final-lists) 1)
+              (let [sets (mapv #(set (map :key (:value %))) final-lists)]
+                (when-not (apply = sets)
+                  [{:type :cross-node-list-divergence
+                    :node-counts (mapv count sets)}])))
+            errors (vec (concat per-list-errors cross-node-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (empty? final-lists) :unknown
+                   (or (empty? final-lists) (empty? by-key-intervals)) :unknown
                    :else true)
          :tracked-keys (count by-key-intervals)
          :final-list-checks (count final-lists)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Crash-Recovery / Power-Loss Durability Barrier Checker
+;; ---------------------------------------------------------------------------
+
+(defn crash-recovery-checker
+  "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
+  metadata/tags) survive simultaneous full-cluster power-loss kills with bit-exact
+  SHA-256, exact ETag, zero phantom keys, and full cross-node agreement."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            by-key (mutation-intervals history #{:durable-put :durable-delete})
+            crashes (filter #(and (= :nemesis (:process %))
+                                  (#{:crash-all :kill} (:f %)))
+                            history)
+            verifies (filter #(= :crash-final-verify (:f %)) ok-ops)
+            errors
+            (vec
+             (concat
+              (for [op verifies
+                    :let [{:keys [endpoint objects listed-keys duplicate-in-list?]} (:value op)
+                          listed-set (set listed-keys)]
+                    err (concat
+                         (when duplicate-in-list?
+                           [{:type :duplicate-key-after-crash :endpoint endpoint}])
+                         (for [[k intervals] by-key
+                               :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                     put-cands (filter #(= :durable-put (:f %)) candidates)
+                                     valid-shas (set (keep candidate-sha256 put-cands))
+                                     can-be-absent? (or (empty? acked)
+                                                        (some #(= :durable-delete (:f %)) candidates))
+                                     obs (get objects k)
+                                     found? (boolean (:found? obs))]
+                               :let [e (cond
+                                         (and (not found?) (not can-be-absent?))
+                                         {:type :acknowledged-write-lost-after-crash
+                                          :endpoint endpoint :key k :expected-shas valid-shas}
+
+                                         (and found? (empty? put-cands) (seq acked))
+                                         {:type :deleted-key-resurrected-after-crash
+                                          :endpoint endpoint :key k}
+
+                                         (and found? (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                         {:type :payload-corrupted-after-crash
+                                          :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)}
+
+                                         (and (not can-be-absent?) (not (contains? listed-set k)))
+                                         {:type :committed-key-missing-from-list-after-crash
+                                          :endpoint endpoint :key k})]
+                               :when e]
+                           e))]
+                err)
+              (when (> (count verifies) 1)
+                (let [obs-sets (mapv #(get-in % [:value :objects]) verifies)]
+                  (when-not (apply = obs-sets)
+                    [{:type :cross-node-divergence-after-crash
+                      :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? by-key) (empty? verifies)) :unknown
+                   :else true)
+         :tracked-keys (count by-key)
+         :crash-events (count crashes)
+         :verified-endpoints (count verifies)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Active Bitrot, Tail-Truncation & Range-Read Parity Reconstruction Checker
+;; ---------------------------------------------------------------------------
+
+(defn bitrot-heal-checker
+  "Verifies non-inline EC-striped objects survive on-disk bit-flips, 1-byte tail
+  truncations, and `xl.meta` corruption:
+    1. Every full `GetObject` and byte-`Range` GET returns bit-exact SHA-256 (zero silent corruption).
+    2. Actual on-disk corruption was injected on physical `part.*` or `xl.meta` files.
+    3. Deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode: 2`) succeeded and
+       physically restored corrupted shards on disk (verified via on-disk checksums)."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            puts (reduce (fn [acc op]
+                           (let [{:keys [key sha256 size]} (:value op)]
+                             (if (and key sha256)
+                               (assoc acc key {:sha256 sha256 :size size})
+                               acc)))
+                         {}
+                         (filter #(= :ec-put (:f %)) ok-ops))
+            range-errors
+            (for [op (filter #(= :ec-range-get (:f %)) ok-ops)
+                  :let [{:keys [key expected-sha256 actual-sha256 found? start end]} (:value op)]
+                  :when (and expected-sha256 (or (not found?) (not= expected-sha256 actual-sha256)))]
+              {:type (if found? :range-read-bitrot-corruption :range-read-lost-object)
+               :key key :range [start end] :expected expected-sha256 :actual actual-sha256})
+            full-errors
+            (for [op (filter #(= :ec-get (:f %)) ok-ops)
+                  :let [{:keys [key actual-sha256 found?]} (:value op)
+                        exp (get-in puts [key :sha256])]
+                  :when (and exp (or (not found?) (not= exp actual-sha256)))]
+              {:type (if found? :full-read-bitrot-corruption :full-read-lost-object)
+               :key key :expected exp :actual actual-sha256})
+            final-op (last (filter #(= :bitrot-final-verify (:f %)) ok-ops))
+            fv (:value final-op)
+            final-errors
+            (when fv
+              (concat
+               (when (pos? (or (:payload-mismatches fv) 0))
+                 [{:type :post-heal-payload-corruption :mismatches (:payload-mismatches fv)}])
+               (when (pos? (or (:range-mismatches fv) 0))
+                 [{:type :post-heal-range-corruption :mismatches (:range-mismatches fv)}])
+               (when (false? (:physical-shards-healed? fv))
+                 [{:type :on-disk-shards-not-physically-healed :details (:unhealed-files fv)}])))
+            errors (vec (concat range-errors full-errors final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? puts)
+                       (nil? final-op)
+                       (not (:corruption-injected? fv))
+                       (not (:heal-succeeded? fv))) :unknown
+                   :else true)
+         :tracked-non-inline-objects (count puts)
+         :corruption-injected? (boolean (:corruption-injected? fv))
+         :heal-succeeded? (boolean (:heal-succeeded? fv))
+         :physical-shards-healed? (:physical-shards-healed? fv)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 8. Batch DeleteObjects Atomicity & Mixed WORM Protection Checker
+;; ---------------------------------------------------------------------------
+
+(defn batch-delete-checker
+  "Verifies S3 batch `DeleteObjects` under faults:
+    1. Every key reported in `:deleted` of a batch response (and not subsequently re-PUT)
+       MUST be absent post-heal (zero delete resurrection).
+    2. Every WORM-locked key included in a mixed `DeleteObjects` batch MUST NOT appear in
+       `:deleted` and MUST remain readable with exact SHA-256 post-heal.
+    3. Every live non-deleted key MUST survive with exact SHA-256 and appear in `ListObjectsV2`."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            worm-keys (reduce (fn [acc op]
+                                (let [{:keys [key sha256 version-id]} (:value op)]
+                                  (assoc acc key {:sha256 sha256 :version-id version-id})))
+                              {}
+                              (filter #(= :batch-put-worm (:f %)) ok-ops))
+            batches (filter #(= :batch-delete (:f %)) ok-ops)
+            ;; Expand batch-delete responses into per-key intervals alongside :batch-put
+            expanded-events
+            (mapcat (fn [{:keys [f type value] :as op}]
+                      (if (and (= :batch-delete f) (#{:ok :info} type))
+                        (let [ks (if (= :ok type)
+                                   (map :key (:deleted value))
+                                   (:requested-keys value))]
+                          (for [k ks]
+                            (assoc op :f :delete :value {:key k})))
+                        [(if (= :batch-put f) (assoc op :f :put) op)]))
+                    history)
+            by-key (mutation-intervals expanded-events #{:put :delete})
+            worm-deleted-in-batch
+            (for [op batches
+                  d (get-in op [:value :deleted])
+                  :when (contains? worm-keys (:key d))]
+              {:type :worm-object-deleted-in-batch :key (:key d) :index (:index op)})
+            verifies (filter #(= :batch-final-verify (:f %)) ok-ops)
+            final-errors
+            (for [op verifies
+                  :let [{:keys [endpoint listed-keys worm-checks]} (:value op)
+                        listed-set (set listed-keys)]
+                  err (concat
+                       (for [[k intervals] by-key
+                             :when (not (contains? worm-keys k))
+                             :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                   can-be-absent? (or (empty? acked) (some #(= :delete (:f %)) candidates))
+                                   can-be-present? (some #(= :put (:f %)) candidates)]
+                             :let [e (cond
+                                       (and (not can-be-absent?) (not (contains? listed-set k)))
+                                       {:type :batch-live-key-lost :endpoint endpoint :key k}
+
+                                       (and (seq acked) (not can-be-present?) (contains? listed-set k))
+                                       {:type :batch-deleted-key-resurrected :endpoint endpoint :key k})]
+                             :when e]
+                         e)
+                       (for [[k {:keys [sha256]}] worm-keys
+                             :let [obs (get worm-checks k)]
+                             :when (or (not (:found? obs)) (not= sha256 (:sha256 obs)))]
+                         {:type :batch-worm-object-lost-or-corrupt
+                          :endpoint endpoint :key k :expected sha256 :actual obs}))]
+              err)
+            errors (vec (concat worm-deleted-in-batch final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? batches) (empty? verifies)) :unknown
+                   :else true)
+         :batches-executed (count batches)
+         :worm-protected-keys (count worm-keys)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 9. Distributed Lock Hygiene & Object Data Cache Coherence Checker
+;; ---------------------------------------------------------------------------
+
+(defn dlock-cache-coherence-checker
+  "Verifies:
+    1. Every `HeadObject` vs `GetObject` vs `Range GET` observation on the same object
+       agrees on ETag, Content-Length, and SHA-256 (zero stale cache vs metadata skew).
+    2. After post-heal quiescence, all nodes serve the exact same latest value for every
+       overwritten key (zero stale node-local object cache).
+    3. Post-heal `/rustfs/admin/v3/top/locks` reports zero leaked/orphaned locks for the
+       test bucket after partition/kill recovery."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            by-key (mutation-intervals history #{:coherence-put :coherence-copy :coherence-delete})
+            ;; Check per-op Head vs Get vs Range consistency
+            triple-errors
+            (for [op (filter #(= :coherence-read (:f %)) ok-ops)
+                  :let [{:keys [key found? head-etag get-etag head-len get-len range-ok?]} (:value op)]
+                  :when found?
+                  :let [e (cond
+                            (and head-etag get-etag (not= head-etag get-etag))
+                            {:type :head-get-etag-mismatch :key key :head head-etag :get get-etag}
+
+                            (and head-len get-len (not= head-len get-len))
+                            {:type :head-get-length-mismatch :key key :head head-len :get get-len}
+
+                            (false? range-ok?)
+                            {:type :range-get-content-mismatch :key key})]
+                  :when e]
+              e)
+            verifies (filter #(= :coherence-final-verify (:f %)) ok-ops)
+            final-errors
+            (concat
+             (for [op verifies
+                   :let [{:keys [endpoint objects leaked-locks]} (:value op)]
+                   err (concat
+                        (when (seq leaked-locks)
+                          [{:type :orphaned-distributed-locks-after-heal
+                            :endpoint endpoint :locks leaked-locks}])
+                        (for [[k intervals] by-key
+                              :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                    write-cands (filter #(#{:coherence-put :coherence-copy} (:f %)) candidates)
+                                    valid-shas (set (keep candidate-sha256 write-cands))
+                                    can-be-absent? (or (empty? acked)
+                                                       (some #(= :coherence-delete (:f %)) candidates))
+                                    obs (get objects k)
+                                    found? (boolean (:found? obs))]
+                              :let [e (cond
+                                        (and (not found?) (not can-be-absent?))
+                                        {:type :coherence-key-lost :endpoint endpoint :key k}
+
+                                        (and found? (empty? write-cands) (seq acked))
+                                        {:type :stale-cached-deleted-key :endpoint endpoint :key k}
+
+                                        (and found? (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                        {:type :stale-cached-overwrite-value
+                                         :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)})]
+                              :when e]
+                          e))]
+               err)
+             (when (> (count verifies) 1)
+               (let [obs (mapv #(get-in % [:value :objects]) verifies)]
+                 (when-not (apply = obs)
+                   [{:type :cross-node-cache-divergence
+                     :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
+            errors (vec (concat triple-errors final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? by-key) (empty? verifies)) :unknown
+                   :else true)
+         :tracked-keys (count by-key)
+         :verified-endpoints (count verifies)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 10. Bucket Lifecycle (Create / Delete / Non-Empty Guard / Non-Resurrection) Checker
+;; ---------------------------------------------------------------------------
+
+(defn bucket-lifecycle-checker
+  "Verifies distributed bucket metadata consistency across partitions & crashes (`#9647`):
+    1. Deleting a non-empty bucket MUST be rejected (`BucketNotEmpty`), never succeed.
+    2. A bucket acknowledged deleted (and never recreated) MUST NOT resurrect on any node post-heal.
+    3. A bucket deleted and recreated MUST NOT resurrect pre-deletion objects from stale drives.
+    4. All nodes agree on the final `ListBuckets` view for test buckets."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            non-empty-breaches
+            (for [op (filter #(= :delete-non-empty-bucket (:f %)) ok-ops)]
+              {:type :non-empty-bucket-deleted :bucket (get-in op [:value :bucket]) :index (:index op)})
+            bucket-history (map (fn [op]
+                                  (if (and (map? (:value op)) (:bucket (:value op)) (nil? (:key (:value op))))
+                                    (assoc-in op [:value :key] (:bucket (:value op)))
+                                    op))
+                                history)
+            by-bucket (mutation-intervals bucket-history #{:create-bucket :delete-bucket})
+            recreated-buckets
+            (set (for [op (filter #(= :recreate-bucket (:f %)) ok-ops)]
+                   (get-in op [:value :bucket])))
+            verifies (filter #(= :bucket-final-verify (:f %)) ok-ops)
+            final-errors
+            (concat
+             (for [op verifies
+                   :let [{:keys [endpoint buckets stale-objects-in-recreated]} (:value op)
+                         bset (set buckets)]
+                   err (concat
+                        (for [[b keys] stale-objects-in-recreated
+                              :when (seq keys)]
+                          {:type :old-objects-resurrected-after-bucket-recreate
+                           :endpoint endpoint :bucket b :keys keys})
+                        (for [[b intervals] by-bucket
+                              :when (not (contains? recreated-buckets b))
+                              :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                    can-be-absent? (or (empty? acked) (some #(= :delete-bucket (:f %)) candidates))
+                                    can-be-present? (some #(= :create-bucket (:f %)) candidates)]
+                              :let [e (cond
+                                        (and (not can-be-absent?) (not (contains? bset b)))
+                                        {:type :created-bucket-lost :endpoint endpoint :bucket b}
+
+                                        (and (seq acked) (not can-be-present?) (contains? bset b))
+                                        {:type :deleted-bucket-resurrected :endpoint endpoint :bucket b})]
+                              :when e]
+                          e))]
+               err)
+             (when (> (count verifies) 1)
+               (let [bsets (mapv #(set (get-in % [:value :buckets])) verifies)]
+                 (when-not (apply = bsets)
+                   [{:type :cross-node-bucket-list-divergence
+                     :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
+            errors (vec (concat non-empty-breaches final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (and (empty? by-bucket) (empty? recreated-buckets))
+                       (empty? verifies)) :unknown
+                   :else true)
+         :tracked-buckets (count by-bucket)
+         :recreated-buckets (count recreated-buckets)
+         :verified-endpoints (count verifies)
+         :errors errors}))))
+
+;; ---------------------------------------------------------------------------
+;; 11. HDD Slow-Disk Gray-Failure, Tail-Latency & Scanner Backpressure Checker
+;; ---------------------------------------------------------------------------
+
+(defn- percentile
+  [xs p]
+  (when (seq xs)
+    (let [s (vec (sort xs))
+          idx (min (dec (count s))
+                   (max 0 (int (Math/floor (* p (dec (count s)))))))]
+      (nth s idx))))
+
+(defn hdd-slow-disk-checker
+  "Verifies cluster resilience under a degraded/sub-healthy slow HDD (`:slow-disk`):
+    1. Zero lost acknowledged writes & zero silent payload corruption on all nodes post-heal.
+    2. All nodes agree on final object states (no stale shards left unhealed from the slow drive).
+    3. Cluster maintains forward progress (successful reads and writes complete even during
+       degraded single-drive slow-disk windows — catching head-of-line slow-disk deadlocks).
+    4. Scanner concurrency recovers after slow-disk clears (never permanently pinned at 1)."
+  []
+  (reify checker/Checker
+    (check [_ _test history _opts]
+      (let [ok-ops (filter #(= :ok (:type %)) history)
+            by-key (mutation-intervals history #{:hdd-put})
+            reads (filter #(= :hdd-get (:f %)) ok-ops)
+            puts (filter #(= :hdd-put (:f %)) ok-ops)
+            read-lats (keep #(get-in % [:value :latency-ms]) reads)
+            put-lats (keep #(get-in % [:value :latency-ms]) puts)
+            mid-read-errors
+            (for [op reads
+                  :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)]
+                  :when (and found? (seq valid-shas) (not (contains? valid-shas actual-sha256)))]
+              {:type :hdd-mid-run-corrupt-read :key key :expected valid-shas :actual actual-sha256})
+            verifies (filter #(= :hdd-final-verify (:f %)) ok-ops)
+            final-errors
+            (concat
+             (for [op verifies
+                   :let [{:keys [endpoint objects scanner-concurrency-limit]} (:value op)]
+                   err (concat
+                        (when (and (number? scanner-concurrency-limit) (== 1 scanner-concurrency-limit))
+                          [{:type :scanner-concurrency-stuck-at-one-after-slow-disk :endpoint endpoint}])
+                        (for [[k intervals] by-key
+                              :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                                    valid-shas (set (keep candidate-sha256 candidates))
+                                    obs (get objects k)
+                                    found? (boolean (:found? obs))]
+                              :when (seq acked)
+                              :let [e (cond
+                                        (not found?)
+                                        {:type :hdd-slow-disk-lost-acknowledged-write :endpoint endpoint :key k}
+
+                                        (and (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                        {:type :hdd-slow-disk-corrupt-or-stale-value
+                                         :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)})]
+                              :when e]
+                          e))]
+               err)
+             (when (> (count verifies) 1)
+               (let [obs (mapv #(get-in % [:value :objects]) verifies)]
+                 (when-not (apply = obs)
+                   [{:type :hdd-cross-node-divergence
+                     :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
+            errors (vec (concat mid-read-errors final-errors))]
+        {:valid? (cond
+                   (seq errors) false
+                   (or (empty? puts) (empty? reads) (empty? verifies)) :unknown
+                   :else true)
+         :tracked-keys (count by-key)
+         :ok-puts (count puts)
+         :ok-reads (count reads)
+         :put-latency-ms {:p50 (percentile put-lats 0.50) :p95 (percentile put-lats 0.95) :p99 (percentile put-lats 0.99)}
+         :read-latency-ms {:p50 (percentile read-lats 0.50) :p95 (percentile read-lats 0.95) :p99 (percentile read-lats 0.99)}
+         :verified-endpoints (count verifies)
          :errors errors}))))

@@ -64,21 +64,24 @@ for i in $(seq 1 "${TOTAL_NODES}"); do
 done
 
 echo "==> Configuring SSH, packages, /etc/hosts, and ${DRIVES_PER_NODE}x5GiB loop disks per VM..."
+APT_MIRROR="${APT_MIRROR:-}"
 for i in $(seq 1 "${TOTAL_NODES}"); do
   vm="${PREFIX}${i}"
-  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" <<'EOS'
+  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" "${PREFIX}" "${APT_MIRROR}" <<'EOS'
 set -euo pipefail
 DRIVES="$1"
 PUBKEY="$2"
 HOSTS="$3"
+VM_PREFIX_ARG="$4"
+MIRROR_ARG="$5"
 
 export DEBIAN_FRONTEND=noninteractive
-if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
-  sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources || true
+if [[ -n "${MIRROR_ARG}" && -f /etc/apt/sources.list.d/debian.sources ]]; then
+  sed -i "s|http://deb.debian.org|${MIRROR_ARG}|g" /etc/apt/sources.list.d/debian.sources || true
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates curl iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip wget e2fsprogs >/dev/null
+  ca-certificates curl iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip util-linux wget e2fsprogs >/dev/null
 
 id -u jepsen >/dev/null 2>&1 || useradd -m -s /bin/bash jepsen
 echo "jepsen ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/jepsen
@@ -96,7 +99,7 @@ chown -R jepsen:jepsen /home/jepsen/.ssh
 mkdir -p /run/sshd
 systemctl enable --now ssh >/dev/null 2>&1 || /usr/sbin/sshd
 
-grep -v "rfs-n" /etc/hosts > /tmp/hosts.clean || true
+grep -Fv "${VM_PREFIX_ARG}" /etc/hosts > /tmp/hosts.clean || true
 printf '%s\n' "${HOSTS}" >> /tmp/hosts.clean
 cp /tmp/hosts.clean /etc/hosts
 
@@ -109,6 +112,7 @@ root soft nofile 65536
 root hard nofile 65536
 EOF
 
+sed -i '/\/var\/lib\/rustfs-loop\/disk/d' /etc/fstab
 for d in $(seq 1 "${DRIVES}"); do
   mnt="/var/lib/rustfs/data${d}"
   img="/var/lib/rustfs-loop/disk${d}.img"
@@ -120,6 +124,7 @@ for d in $(seq 1 "${DRIVES}"); do
   mkfs.ext4 -q -F "${img}"
   mkdir -p "${mnt}"
   mount -o loop,noatime "${img}" "${mnt}"
+  printf '%s %s ext4 loop,noatime,nofail 0 0\n' "${img}" "${mnt}" >> /etc/fstab
 done
 EOS
 done

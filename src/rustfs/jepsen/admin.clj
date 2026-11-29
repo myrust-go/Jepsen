@@ -93,9 +93,13 @@
 
 (defn sign-sigv4-headers
   "Compute AWS SigV4 authentication headers (`x-amz-date`, `x-amz-content-sha256`,
-  and `Authorization`) for an HTTP request."
-  [{:keys [method uri body access-key secret-key region service instant]
-    :or {method "GET" body "" region "us-east-1" service "s3"}}]
+  and `Authorization`) for an HTTP request.
+
+  Includes `host`, `x-amz-content-sha256`, `x-amz-date`, plus any caller-provided
+  `x-amz-*` headers (e.g., `x-amz-security-token`) and `content-type` in sorted
+  canonical header order so AWS SigV4 matches RustFS server verification."
+  [{:keys [method uri body headers access-key secret-key region service instant]
+    :or {method "GET" body "" headers {} region "us-east-1" service "s3"}}]
   (let [^URI u (if (instance? URI uri) uri (URI/create (str uri)))
         ^ZonedDateTime zdt (.atZone ^Instant (or instant (Instant/now)) ZoneOffset/UTC)
         amz-date (.format amz-date-fmt zdt)
@@ -107,10 +111,21 @@
         host (host-header u)
         canonical-uri (let [p (.getRawPath u)] (if (str/blank? p) "/" p))
         canonical-query (canonical-query-string (.getRawQuery u))
-        canonical-headers (str "host:" host "\n"
-                               "x-amz-content-sha256:" payload-hash "\n"
-                               "x-amz-date:" amz-date "\n")
-        signed-headers "host;x-amz-content-sha256;x-amz-date"
+        extra-signed (into {}
+                           (for [[k v] headers
+                                 :let [lk (str/lower-case (name k))]
+                                 :when (and (some? v)
+                                            (or (str/starts-with? lk "x-amz-")
+                                                (= lk "content-type"))
+                                            (not (#{"x-amz-date" "x-amz-content-sha256"} lk)))]
+                             [lk (str/trim (str v))]))
+        header-map (into (sorted-map)
+                         (merge {"host" host
+                                 "x-amz-content-sha256" payload-hash
+                                 "x-amz-date" amz-date}
+                                extra-signed))
+        canonical-headers (apply str (map (fn [[k v]] (str k ":" v "\n")) header-map))
+        signed-headers (str/join ";" (keys header-map))
         canonical-req (str (str/upper-case method) "\n"
                            canonical-uri "\n"
                            canonical-query "\n"
@@ -137,30 +152,46 @@
       (.connectTimeout (Duration/ofMillis (or timeout-ms 5000)))
       (.build)))
 
+(defn close-http-client!
+  "Close a `java.net.http.HttpClient` when running on JDK 21+ (`AutoCloseable`),
+  safely no-oping on JDK 17."
+  [http]
+  (when (instance? java.lang.AutoCloseable http)
+    (try (.close ^java.lang.AutoCloseable http) (catch Throwable _))))
+
+(defn- body-publisher
+  [body]
+  (cond
+    (nil? body) (HttpRequest$BodyPublishers/noBody)
+    (bytes? body) (if (zero? (alength ^bytes body))
+                    (HttpRequest$BodyPublishers/noBody)
+                    (HttpRequest$BodyPublishers/ofByteArray ^bytes body))
+    (str/blank? (str body)) (HttpRequest$BodyPublishers/noBody)
+    :else (HttpRequest$BodyPublishers/ofString (str body) StandardCharsets/UTF_8)))
+
 (defn admin-request!
-  "Issue a SigV4-authenticated HTTP request to a RustFS Admin v3 / STS / S3
-  Tables REST endpoint. Returns {:status int :body string :headers map}."
+  "Issue a SigV4-authenticated HTTP request to a RustFS Admin v3/v4, STS, or
+  Iceberg Table Catalog REST endpoint. Returns {:status int :body string :headers map}."
   [{:keys [^HttpClient http endpoint method path body headers access-key secret-key region service timeout-ms]
     :or {method "GET" body "" headers {} region "us-east-1" service "s3" timeout-ms 5000}}]
   (let [url (str (str/replace endpoint #"/$" "") path)
         uri (URI/create url)
+        norm-headers (into {} (map (fn [[k v]] [(str/lower-case (name k)) (str v)])) headers)
         sig-headers (if (and (not (str/blank? access-key))
                              (not (str/blank? secret-key)))
                       (sign-sigv4-headers {:method method
                                            :uri uri
                                            :body body
+                                           :headers norm-headers
                                            :access-key access-key
                                            :secret-key secret-key
                                            :region region
                                            :service service})
                       {})
-        merged-headers (merge sig-headers headers)
+        merged-headers (merge norm-headers sig-headers)
         b (-> (HttpRequest/newBuilder uri)
               (.timeout (Duration/ofMillis timeout-ms))
-              (.method (str/upper-case method)
-                       (if (str/blank? body)
-                         (HttpRequest$BodyPublishers/noBody)
-                         (HttpRequest$BodyPublishers/ofString body StandardCharsets/UTF_8))))
+              (.method (str/upper-case method) (body-publisher body)))
         _ (doseq [[k v] merged-headers]
             (.header b (str k) (str v)))
         resp (.send http (.build b) (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
@@ -169,36 +200,308 @@
      :headers (into {} (map (fn [[k v]] [(str/lower-case k) (vec v)])
                             (.map (.headers resp))))}))
 
-;; Canonical RustFS Admin v3 API endpoint routes
+;; Canonical RustFS Admin v3/v4 & Iceberg Table Catalog routes
+;; Cross-verified against `rustfs/src/admin/route_registration_test.rs`.
 (def paths
   {:info                    "/rustfs/admin/v3/info"
+   :storage-info            "/rustfs/admin/v3/storageinfo"
+   :health-info             "/rustfs/admin/v3/healthinfo"
    :pools-list              "/rustfs/admin/v3/pools/list"
    :pools-status            "/rustfs/admin/v3/pools/status"
    :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
    :pool-cancel             "/rustfs/admin/v3/pools/cancel"
    :pool-clear              "/rustfs/admin/v3/pools/clear"
-   :site-repl-status        "/rustfs/admin/v3/site-replication-info"
-   :site-repl-info          "/rustfs/admin/v3/site-replication-info"
+   :site-repl-status        "/rustfs/admin/v3/site-replication/status"
+   :site-repl-info          "/rustfs/admin/v3/site-replication/info"
    :pool-decommission       "/rustfs/admin/v3/decommission/status"
    :pool-status             "/rustfs/admin/v3/decommission/status"
    :rebalance-start         "/rustfs/admin/v3/rebalance/start"
    :rebalance-stop          "/rustfs/admin/v3/rebalance/stop"
    :rebalance-status        "/rustfs/admin/v3/rebalance/status"
    :tier                    "/rustfs/admin/v3/tier"
+   :tier-stats              "/rustfs/admin/v3/tier-stats"
    :quota                   "/rustfs/admin/v3/get-bucket-quota"
-   :audit-targets           "/rustfs/admin/v3/arn"
-   :oidc-config             "/rustfs/admin/v3/info"
+   :set-bucket-quota        "/rustfs/admin/v3/set-bucket-quota"
+   :audit-targets           "/rustfs/admin/v3/audit/target/list"
+   :notification-arns       "/rustfs/admin/v3/target/arns"
+   :notification-targets    "/rustfs/admin/v3/target/list"
+   :oidc-config             "/rustfs/admin/v3/oidc/config"
+   :oidc-providers          "/rustfs/admin/v3/oidc/providers"
+   :oidc-validate           "/rustfs/admin/v3/oidc/validate"
    :on-demand-migration     "/rustfs/admin/v3/on-demand-migration"
-   :s3-tables-buckets       "/buckets"
+   :set-remote-target       "/rustfs/admin/v3/set-remote-target"
+   :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
+   :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
+   :replication-metrics     "/rustfs/admin/v3/replicationmetrics"
+   :replication-mrf         "/rustfs/admin/v3/replication/mrf"
+   :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
+   :s3-tables-config        "/iceberg/v1/config"
+   :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v3/scanner/status"
+   :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
    :data-usage              "/rustfs/admin/v3/datausageinfo"
-   :heal                    "/rustfs/admin/v3/heal"
-   :mrf-status              "/rustfs/admin/v3/heal"
+   :heal                    "/rustfs/admin/v3/heal/"
+   :background-heal-status  "/rustfs/admin/v3/background-heal/status"
+   :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
+   :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
    :delete-recovery         "/rustfs/admin/v3/scanner/status"
-   :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"})
+   :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
+   :top-locks               "/rustfs/admin/v3/top/locks"
+   :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
+   :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
+
+(defn- encode-segment [s]
+  (URLEncoder/encode ^String (str s) StandardCharsets/UTF_8))
 
 (defn migration-status-path [bucket]
-  (str (:on-demand-migration paths) "/" (URLEncoder/encode ^String bucket StandardCharsets/UTF_8) "/status"))
+  (str (:on-demand-migration paths) "/" (encode-segment bucket) "/status"))
+
+(defn heal-bucket-path
+  "Build `POST /rustfs/admin/v3/heal/{bucket}` (with optional prefix)."
+  ([bucket]
+   (str "/rustfs/admin/v3/heal/" (encode-segment bucket)))
+  ([bucket prefix]
+   (if (str/blank? prefix)
+     (heal-bucket-path bucket)
+     (str "/rustfs/admin/v3/heal/" (encode-segment bucket) "/" prefix))))
+
+(defn quota-bucket-path [bucket]
+  (str "/rustfs/admin/v3/quota/" (encode-segment bucket)))
+
+(defn quota-stats-path [bucket]
+  (str "/rustfs/admin/v3/quota-stats/" (encode-segment bucket)))
+
+(defn quota-check-path [bucket]
+  (str "/rustfs/admin/v3/quota-check/" (encode-segment bucket)))
+
+(defn get-bucket-quota-path [bucket]
+  (str (:quota paths) "?bucket=" (encode-segment bucket)))
+
+(defn table-bucket-path [warehouse]
+  (str (:s3-tables-buckets paths) "/" (encode-segment warehouse)))
+
+(defn trigger-bucket-heal!
+  "Trigger `POST /rustfs/admin/v3/heal/{bucket}` with deep bitrot scan (`scanMode: 2`)
+  or normal scan (`scanMode: 1`)."
+  [{:keys [http endpoint bucket prefix scan-mode recursive? dry-run? access-key secret-key timeout-ms]
+    :or {scan-mode 2 recursive? true dry-run? false timeout-ms 30000}}]
+  (let [body (format "{\"recursive\":%s,\"dryRun\":%s,\"remove\":false,\"recreate\":false,\"scanMode\":%d,\"updateParity\":false,\"nolock\":false}"
+                     (boolean recursive?) (boolean dry-run?) (long scan-mode))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (heal-bucket-path bucket prefix)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn set-bucket-quota!
+  "Configure a bucket quota via `PUT /rustfs/admin/v3/quota/{bucket}`."
+  [{:keys [http endpoint bucket quota-bytes quota-type access-key secret-key timeout-ms]
+    :or {quota-type "hard" timeout-ms 10000}}]
+  (let [body (format "{\"quota\":%d,\"quota_type\":\"%s\"}" (long quota-bytes) (name quota-type))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (quota-bucket-path bucket)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-bucket-quota-stats!
+  "Read bucket quota usage statistics via `GET /rustfs/admin/v3/quota-stats/{bucket}`."
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (quota-stats-path bucket)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn get-top-locks!
+  "Inspect active distributed locks via `GET /rustfs/admin/v3/top/locks`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:top-locks paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn get-object-data-cache-stats!
+  "Inspect object data cache telemetry via `GET /rustfs/admin/v3/object-data-cache/stats`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:object-data-cache-stats paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn validate-oidc-token!
+  "Submit a JWT token to `POST /rustfs/admin/v3/oidc/validate` to verify fail-closed validation."
+  [{:keys [http endpoint token provider-id access-key secret-key timeout-ms]
+    :or {provider-id "default" timeout-ms 5000}}]
+  (let [body (format "{\"provider_id\":\"%s\",\"token\":\"%s\"}" provider-id token)]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (:oidc-validate paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn- json-escape
+  [s]
+  (-> (str s)
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")))
+
+(defn notification-target-path
+  [target-type target-name]
+  (str "/rustfs/admin/v3/target/" (encode-segment target-type) "/" (encode-segment target-name)))
+
+(defn set-webhook-notification-target!
+  "Register or update a RustFS `notify_webhook` target via
+  `PUT /rustfs/admin/v3/target/notify_webhook/{target_name}`."
+  [{:keys [http endpoint target-name webhook-url queue-limit access-key secret-key timeout-ms]
+    :or {target-name "jepsen" queue-limit 10000 timeout-ms 10000}}]
+  (let [body (format "{\"key_values\":[{\"key\":\"enable\",\"value\":\"on\"},{\"key\":\"endpoint\",\"value\":\"%s\"},{\"key\":\"queue_limit\",\"value\":\"%d\"}]}"
+                     (json-escape webhook-url) (long queue-limit))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (notification-target-path "notify_webhook" target-name)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn remove-webhook-notification-target!
+  [{:keys [http endpoint target-name access-key secret-key timeout-ms]
+    :or {target-name "jepsen" timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "DELETE"
+                   :path (notification-target-path "notify_webhook" target-name)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn list-notification-arns!
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:notification-arns paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn set-remote-replication-target!
+  "Register a bucket replication target via `PUT /rustfs/admin/v3/set-remote-target?bucket=<src>`."
+  [{:keys [http endpoint source-bucket target-bucket target-endpoint target-access-key target-secret-key
+           region sync? access-key secret-key timeout-ms]
+    :or {region "us-east-1" sync? false timeout-ms 10000}}]
+  (let [body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
+                          "\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},"
+                          "\"type\":\"replication\",\"region\":\"%s\",\"path\":\"auto\",\"api\":\"s3v4\","
+                          "\"secure\":false,\"replicationSync\":%s}")
+                     (json-escape source-bucket)
+                     (json-escape target-bucket)
+                     (json-escape target-endpoint)
+                     (json-escape target-access-key)
+                     (json-escape target-secret-key)
+                     (json-escape region)
+                     (boolean sync?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (str (:set-remote-target paths) "?bucket=" (encode-segment source-bucket))
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-replication-metrics!
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (str (:replication-metrics paths) "?bucket=" (encode-segment bucket))
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn add-s3-tier!
+  "Register a remote S3 cold storage tier via `PUT /rustfs/admin/v3/tier`."
+  [{:keys [http endpoint tier-name target-endpoint target-bucket prefix target-access-key target-secret-key
+           region access-key secret-key timeout-ms]
+    :or {prefix "cold/" region "us-east-1" timeout-ms 10000}}]
+  (let [body (format (str "{\"type\":\"s3\",\"s3\":{\"name\":\"%s\",\"endpoint\":\"%s\","
+                          "\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"bucket\":\"%s\","
+                          "\"prefix\":\"%s\",\"region\":\"%s\"}}")
+                     (json-escape tier-name)
+                     (json-escape target-endpoint)
+                     (json-escape target-access-key)
+                     (json-escape target-secret-key)
+                     (json-escape target-bucket)
+                     (json-escape prefix)
+                     (json-escape region))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:tier paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn trigger-ilm-transition-run!
+  "Trigger synchronous or asynchronous ILM transition execution via
+  `POST /rustfs/admin/v3/ilm/transition/run?bucket=<bucket>&tier=<tier>&async=false`."
+  [{:keys [http endpoint bucket prefix tier async? access-key secret-key timeout-ms]
+    :or {async? false timeout-ms 30000}}]
+  (let [qs (->> (cond-> [(str "bucket=" (encode-segment bucket))
+                         (str "async=" (boolean async?))]
+                  (seq prefix) (conj (str "prefix=" (encode-segment prefix)))
+                  (seq tier) (conj (str "tier=" (encode-segment tier))))
+                (str/join "&"))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (str (:ilm-transition-run paths) "?" qs)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-storage-info!
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:storage-info paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
 
 (defn pool-entries [document]
   (cond

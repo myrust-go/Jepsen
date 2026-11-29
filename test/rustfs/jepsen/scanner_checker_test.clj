@@ -269,3 +269,31 @@
       (let [[result _] (scanner-result :scanner-delete-recovery :scanner-delete-verify
                                        {:status 200 :body "{}"} {:deleted #{"acknowledged-key"}})]
         (is (= expected (:valid? result)))))))
+
+(deftest scanner-live-telemetry-extraction-test
+  (testing "S1 extracts real failover, cycle mismatch, retryable recovery, and partial-dirs metrics"
+    (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":5,\"last_cycle_end_unix_secs\":20,"
+                    "\"last_cycle_result\":\"completed\",\"partial_cycles_directories\":1},"
+                    "\"cycle_recovery\":{\"state\":\"healthy\",\"retryable\":true,\"retry_count\":0},"
+                    "\"data_movement_pause\":{\"paused\":false}}")
+          [result sample] (scanner-result :scanner-checkpoint-failover :scanner-checkpoint-verify
+                                          {:status 200 :body body}
+                                          {:baseline {"n1" {:last-cycle-end 10}}
+                                           :observed-leaders #{["n1" 1] ["n2" 2]}})]
+      (is (true? (:valid? result)))
+      (is (true? (:checkpoint-resumed-after-failover? sample)))
+      (is (zero? (:unresolved-cycle-mismatch sample)))
+      (is (false? (:follower-permanently-paused? sample)))
+      (is (true? (:resumed-after-max-dirs? sample)))))
+
+  (testing "S7 detects pinned scanner concurrency (=1) and offline disks from live telemetry"
+    (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":2,\"last_cycle_end_unix_secs\":10,"
+                    "\"current_set_scan_concurrency_limit\":1},"
+                    "\"backend\":{\"offlineDisks\":1},"
+                    "\"data_movement_pause\":{\"paused\":false}}")]
+      (with-redefs [s3/list-objects! (constantly [])]
+        (let [[result _] (scanner-result :scanner-pool-fence :scanner-pool-fence-verify
+                                         {:status 200 :body body} {:baseline {"n1" {:last-cycle-end 5}}})]
+          (is (false? (:valid? result)))
+          (is (some #(= :scanner-concurrency-pinned-at-one (:type %)) (:errors result)))
+          (is (some #(= :online-drive-stuck-faulty-until-restart (:type %)) (:errors result))))))))

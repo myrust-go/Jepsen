@@ -8,22 +8,37 @@
 
 | Workload | Consistency Engine | Operations | Verified Properties |
 |---|---|---|---|
-| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability and successful conditional writes and conflicts |
-| `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability — catches G0, G1a (aborted read), G1b, G1c, G-single, and G2-item anomalies |
-| `versioned` | Custom durability checker | S3 versioned `PutObject`, `GetObject(VersionId)`, delete marker, `ListObjectVersions` | Unique non-empty `VersionId`, versions survive delete markers, SHA-256 payload integrity, final listing completeness, current object hidden by a delete marker |
-| `multipart` | Custom atomicity checker | `CreateMultipartUpload`, `UploadPart` (5 MiB non-final parts), `CompleteMultipartUpload`, `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (no partial part exposure) and exact post-heal SHA-256 integrity |
-| `list` | Custom convergence checker | Concurrent `PutObject`, `DeleteObject`, post-heal `ListObjectsV2` | Every committed live key present, zero resurrected deleted keys, zero phantom keys |
+| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, and conditional writes/conflicts |
+| `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) with anti-vacuous append coverage & strict payload parsing |
+| `versioned` | Custom durability checker | Versioned `PutObject`, `GetObject(VersionId)`, delete marker, `DeleteObject(VersionId)`, `ListObjectVersions` | Unique non-empty `VersionId`, zero lost/resurrected versions, single `isLatest`, SHA-256 integrity, cross-node listing convergence |
+| `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (aborted uploads never visible), mid-run real-time freshness, exact cross-node post-heal SHA-256 |
+| `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
+
+Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
+- `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`:crash-all`)
+- `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
+- `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
+- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
+- `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
+- `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
 
 ## Nemesis Fault Matrix
 
-Powered by `jepsen.nemesis.combined` plus a RustFS drive-fault nemesis:
+Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemeses (13 total):
 
 - `partition`: Random halves, majorities ring, and isolated single node via `iptables`.
-- `kill`: `SIGKILL` and restart of `rustfs` processes via `start-stop-daemon` (bypassing systemd `Restart=always`).
+- `asymmetric-partition`: One-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the S3/RPC port.
+- `kill`: `SIGKILL` and restart of `rustfs` processes via `start-stop-daemon` (configurable `--kill-targets`).
+- `crash-all`: Simultaneous full-cluster `SIGKILL` power-loss simulation + restart of all active nodes.
 - `pause`: `SIGSTOP` / `SIGCONT` process stalls simulating long GC / kernel I/O freezes.
-- `packet`: `tc netem` latency jitter (100ms ± 40ms) and 15% packet loss.
-- `drive`: Deny new path access to one drive for the unprivileged RustFS process, then restore the directory's previous permissions.
+- `packet`: `tc netem` latency jitter (100ms ± 40ms), 15% loss, 20% reorder (with 50ms delay), 5% duplicate, and 2% corruption.
+- `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.
+- `drive-ro`: Read-only drive (`chmod 0555`) inducing quorum write-asymmetry while the drive still serves stale reads.
+- `slow-disk`: Degraded HDD gray-failure throttling on a single drive via Linux `cgroup v2 io.max` (`--slow-disk-mbps`, `--slow-disk-iops`) or drive-local direct-IO saturation fallback.
+- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + deep heal (`POST /rustfs/admin/v3/heal/{bucket}`).
+- `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
 - `clock`: Wall-clock skew bumps (enabled on independent Linux VMs / bare-metal nodes; omitted in shared-kernel Docker).
+- `clock-jump`: Large forward wall-clock jump (`--clock-jump-days`, default +45d, independent VMs only) targeting WORM COMPLIANCE retention and ILM expiration.
 
 ## Official Topologies
 

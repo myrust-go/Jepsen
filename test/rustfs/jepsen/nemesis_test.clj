@@ -112,3 +112,114 @@
       (c/su (rdb/start-node! test "n1"))
       (is (= rdb/daemon-user (first @launch)))
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
+
+(deftest new-storage-and-network-chaos-nemeses-test
+  (testing "supported-faults includes all 13 fault injectors"
+    (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :disk-full
+             :crash-all :asymmetric-partition :clock :clock-jump}
+           rnem/supported-faults)))
+
+  (testing "readonly-drive nemesis sets chmod 0555, verifies read-only, and restores original mode"
+    (let [test {:nodes ["n1"] :topology :3x2}
+          dir "/var/lib/rustfs/data1"
+          commands (atom [])
+          ro (rnem/readonly-drive-fault-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] (f t node))
+                    c/exec (fn [& args]
+                             (swap! commands conj [c/*sudo* (vec args)])
+                             (when (= :stat (first args)) "755"))]
+        (is (= {:node "n1" :dir dir}
+               (:value (nemesis/invoke! ro test {:f :readonly-drive}))))
+        (is (= [["n1" dir]]
+               (:value (nemesis/invoke! ro test {:f :restore-readonly-drive}))))
+        (is (= [["root" [:stat :-c "%a" dir]]
+                ["root" [:chmod "0555" dir]]
+                [rdb/daemon-user [:test :-x dir]]
+                [rdb/daemon-user [:test :! :-w dir]]
+                ["root" [:chmod "755" dir]]]
+               @commands)))))
+
+  (testing "crash-all nemesis kills and restarts all active cluster nodes simultaneously"
+    (let [events (atom [])
+          fake-db (reify db/Kill
+                    (kill! [_ _ node] (swap! events conj [:kill node]) :killed)
+                    (start! [_ _ node] (swap! events conj [:start node]) :started))
+          test {:nodes ["n1" "n2" "n3" "n4" "n5" "n6"]
+                :topology :3x2
+                :pools 2
+                :active-pools-atom (atom 1)
+                :db fake-db}
+          crash (rnem/crash-all-nemesis)]
+      (with-redefs [c/on-nodes (fn [t nodes f] (into {} (map (fn [n] [n (f t n)]) nodes)))]
+        (nemesis/invoke! crash test {:f :crash-all})
+        (nemesis/invoke! crash test {:f :restart-all})
+        ;; Only Pool 0 active nodes (n1..n3) are targeted before expansion!
+        (is (= [[:kill "n1"] [:kill "n2"] [:kill "n3"]
+                [:start "n1"] [:start "n2"] [:start "n3"]]
+               @events)))))
+
+  (testing "db/Kill and db/Pause skip inactive Pool 1 nodes prior to live expansion"
+    (let [test {:nodes ["n1" "n2" "n3" "n4" "n5" "n6"]
+                :topology :3x2
+                :pools 2
+                :active-pools-atom (atom 1)}
+          d (rdb/db)]
+      (is (= :inactive-pool-node (db/start! d test "n4")))
+      (is (= :inactive-pool-node (db/kill! d test "n5")))
+      (is (= :inactive-pool-node (db/pause! d test "n6")))
+      (is (= :inactive-pool-node (db/resume! d test "n6")))))
+
+  (testing "asymmetric-partition-plan builds valid one-way and bridge cuts"
+    (let [one-way (rnem/asymmetric-partition-plan ["n1" "n2" "n3"] :one-way 9000)
+          bridge (rnem/asymmetric-partition-plan ["n1" "n2" "n3"] :bridge 9000)]
+      (is (= :one-way (:mode one-way)))
+      (is (= [{:on "n2" :from "n1" :port 9000}] (:drops one-way)))
+      (is (= :bridge (:mode bridge)))
+      (is (= "n2" (:bridge bridge)))
+      (is (= [{:on "n1" :from "n3" :port 9000}
+              {:on "n3" :from "n1" :port 9000}]
+             (:drops bridge)))))
+
+  (testing "disk-full nemesis creates and cleans up balloon files"
+    (let [test {:nodes ["n1"] :topology :3x2 :enospc-max-mb 1024}
+          removed (atom [])
+          df (rnem/disk-full-fault-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [& args]
+                             (if (= :rm (first args))
+                               (do (swap! removed conj (last args)) "")
+                               "filled 1024"))]
+        (let [res (nemesis/invoke! df test {:f :fill-disk})]
+          (is (= "filled 1024" (get-in res [:value :status]))))
+        (nemesis/invoke! df test {:f :clear-disk-full})
+        (is (= ["/var/lib/rustfs/data1/.jepsen-enospc-balloon"] @removed)))))
+
+  (testing "slow-disk HDD nemesis throttles via cgroup-v2 or io-stress and restores cleanly"
+    (let [test {:nodes ["n1"] :topology :3x2 :slow-disk-mbps 4 :slow-disk-iops 40}
+          scripts (atom [])
+          sd (rnem/slow-disk-fault-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [_ _ script]
+                             (swap! scripts conj script)
+                             (if (= 1 (count @scripts)) "cgroup-v2 7:0" ""))]
+        (let [res (nemesis/invoke! sd test {:f :slow-disk})]
+          (is (= "cgroup-v2" (get-in res [:value :mode])))
+          (is (= "7:0" (get-in res [:value :maj-min]))))
+        (is (= [["n1" "/var/lib/rustfs/data1"]]
+               (:value (nemesis/invoke! sd test {:f :restore-slow-disk}))))
+        (is (clojure.string/includes? (second @scripts) "7:0 rbps=max wbps=max riops=max wiops=max")))))
+
+  (testing "clock-jump nemesis jumps one VM forward by +N days and restores cleanly"
+    (let [test {:nodes ["n1"] :topology :3x2 :clock-jump-days 45}
+          cmds (atom [])
+          cj (rnem/clock-jump-nemesis)]
+      (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [& args] (swap! cmds conj (vec args)) "")]
+        (is (= {:node "n1" :days 45}
+               (:value (nemesis/invoke! cj test {:f :jump-clock}))))
+        (is (= ["n1"] (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))
+        (is (= [:date :-s "+45 days"] (first @cmds)))
+        (is (clojure.string/includes? (last (second @cmds)) "-45 days"))))))
