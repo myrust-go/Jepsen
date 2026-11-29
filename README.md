@@ -20,7 +20,14 @@ Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
 - `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
 - `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
 - `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
-- `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
+- `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery. The workload induces the slow drive itself; the checker is `:unknown` if that fault never happened
+
+`--suite gap` adds the workloads for rustfs/rustfs behaviors the original names did not close. Issue numbers and the cases that stay `:unknown` are in [docs/coverage-matrix.md](docs/coverage-matrix.md). On Docker, `3x2` and `4x4` can run the gap suite except `ec0-fail-closed` (needs `1x1`) and `ec1-heal` (needs `3x1`). `rolling-upgrade` and `mixed-version-replication` stay `:unknown` unless `--alt-binary` points at a second Linux rustfs, for example 1.0.3 next to the default 1.0.7. Open bugs (`#9713`, `#9730`, `#9586`, `#9518`, `#8822`, `#9270`, `#9670`, `#9631`) keep their assertions and are expected to fail on 1.0.7.
+
+```bash
+docker exec -it rustfs-jepsen-control \
+  ./scripts/run-suite.sh 3x2 gap
+```
 
 ## Nemesis Fault Matrix
 
@@ -39,6 +46,7 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 - `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
 - `clock`: Wall-clock skew bumps (enabled on independent Linux VMs / bare-metal nodes; omitted in shared-kernel Docker).
 - `clock-jump`: Large forward wall-clock jump (`--clock-jump-days`, default +45d, independent VMs only) targeting WORM COMPLIANCE retention and ILM expiration.
+- `graceful-stop`: `SIGTERM` one node, then restart. Peers that still meet write quorum must not stall on the namespace lock (`#9586`). The `availability` workload also performs this stop itself.
 
 ## Official Topologies
 
@@ -47,6 +55,8 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 | `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...4}` |
 | `3x2` | 3 × 2 | 6 | 3 | 3 | 4 | `http://n{1...3}:9000/var/lib/rustfs/data{1...2}` |
 | `4x2` | 4 × 2 | 8 | 4 | 4 | 5 | `http://n{1...4}:9000/var/lib/rustfs/data{1...2}` |
+| `3x1` | 3 × 1 | 3 | 1 | 2 | 2 | `http://n{1...3}:9000/var/lib/rustfs/data{1...1}` |
+| `1x1` | 1 × 1 | 1 | 0 | 1 | 1 | `http://n{1...1}:9000/var/lib/rustfs/data{1...1}` |
 
 The DB harness always exports a shared `RUSTFS_RPC_SECRET` (`--rpc-secret`, default `jepsen-rpc-secret`). RustFS will not derive internode RPC authentication when either root credential is still the public default `rustfsadmin`, which is what this suite uses. It sets `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true` only when every data directory on a node has the same `st_dev` (the Docker one-volume-per-node layout). Separate disks keep RustFS's physical-disk independence check on.
 

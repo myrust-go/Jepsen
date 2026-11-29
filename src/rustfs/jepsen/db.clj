@@ -21,6 +21,8 @@
 (def daemon-user "rustfs-jepsen")
 (def runtime-dir "/run/rustfs-jepsen")
 (def pid-file (str runtime-dir "/rustfs.pid"))
+(def sidecar-binary "/usr/local/bin/rustfs-sidecar")
+(def sidecar-pidfile (str runtime-dir "/sidecar.pid"))
 (def access-key-file (str runtime-dir "/access-key"))
 (def secret-key-file (str runtime-dir "/secret-key"))
 (def log-file "/var/log/rustfs/rustfs.log")
@@ -141,6 +143,17 @@
                (topo/node-name node))
     true))
 
+(defn extra-env
+  "Optional string environment merged into the rustfs process.
+  `:rustfs-extra-env` may be a map or an atom of a map so a workload can
+  restart nodes with additional settings (for example an OIDC issuer)."
+  [test]
+  (let [v (:rustfs-extra-env test)]
+    (cond
+      (instance? clojure.lang.IDeref v) (or @v {})
+      (map? v) v
+      :else {})))
+
 (defn- normalize-env-map
   "Normalize an environment map so keys are keywords and non-nil values are
   strings. Entries with `nil` values are preserved as `:remove` tombstones so
@@ -198,6 +211,7 @@
     (-> base-env
         (apply-env-layer (:workload-db-env test))
         (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+        (apply-env-layer (extra-env test))
         (apply-env-layer (:rustfs-env test)))))
 
 (defn start-node!

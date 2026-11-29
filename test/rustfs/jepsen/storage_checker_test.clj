@@ -21,6 +21,7 @@
   (let [chk (rcheck/crash-recovery-checker)
         put-ok [{:process 0 :type :invoke :f :durable-put :value {:key "crash-k-1" :seed 1 :size 4096}}
                 {:process 0 :type :ok     :f :durable-put :value {:key "crash-k-1" :sha256 "sha1"}}]
+        crash {:process 0 :type :ok :f :induce-crash-all :value {:crashed? true}}
         verify-n1 {:process 0 :type :ok :f :crash-final-verify
                    :value {:endpoint "http://n1:9000"
                            :listed-keys ["crash-k-1"]
@@ -28,10 +29,11 @@
                            :objects {"crash-k-1" {:found? true :sha256 "sha1"}}}}
         verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")]
     (testing "accepts full cross-node survival after power-loss crashes"
-      (is (true? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
-    (testing "returns :unknown on empty or unverified histories"
+      (is (true? (:valid? (checker/check chk nil (mk-history (concat put-ok [crash verify-n1 verify-n2])) {})))))
+    (testing "returns :unknown on empty or unverified histories, and when no crash happened"
       (is (= :unknown (:valid? (checker/check chk nil (mk-history put-ok) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [verify-n1]) {})))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history [verify-n1]) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
     (testing "rejects lost acknowledged write, corruption, and cross-node divergence"
       (let [lost (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? false})
             corrupt (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? true :sha256 "bad"})]
@@ -145,16 +147,18 @@
              {:process 0 :type :ok     :f :hdd-put :value {:key "hdd-k-0" :sha256 "s1" :latency-ms 42.5}}]
         read-ok {:process 1 :type :ok :f :hdd-get
                  :value {:key "hdd-k-0" :found? true :actual-sha256 "s1" :valid-shas #{"s1"} :latency-ms 18.0}}
+        slow {:process 0 :type :ok :f :induce-slow-disk :value {:induced? true}}
         final-ok {:process 0 :type :ok :f :hdd-final-verify
                   :value {:endpoint "http://n1:9000"
                           :objects {"hdd-k-0" {:found? true :sha256 "s1"}}
                           :scanner-concurrency-limit 4}}]
     (testing "accepts zero-loss HDD slow-disk run with recovered scanner concurrency"
-      (let [res (checker/check chk nil (mk-history (concat put [read-ok final-ok])) {})]
+        (let [res (checker/check chk nil (mk-history (concat put [slow read-ok final-ok])) {})]
         (is (true? (:valid? res)))
         (is (= 42.5 (get-in res [:put-latency-ms :p50])))))
-    (testing "returns :unknown if reads or puts or final verifies are absent"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put [final-ok])) {})))))
+    (testing "returns :unknown if reads or puts or final verifies are absent, or slow-disk never happened"
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put [slow final-ok])) {}))))
+      (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put [read-ok final-ok])) {})))))
     (testing "rejects lost write, mid-run corrupt read, pinned scanner concurrency, and node divergence"
       (is (= :hdd-slow-disk-lost-acknowledged-write
              (-> (checker/check chk nil (mk-history (concat put [read-ok (assoc-in final-ok [:value :objects "hdd-k-0"] {:found? false})])) {})

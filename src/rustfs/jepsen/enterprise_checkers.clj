@@ -707,26 +707,43 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [checks (ok-ops history :quota-check)
+            releases (ok-ops history :quota-release)
+            bursts (ok-ops history :quota-concurrency)
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?]} (:value op)
-                         err (cond
-                               (and (number? used-bytes) (number? limit-bytes) (> used-bytes limit-bytes))
-                               {:type :quota-limit-exceeded :bucket bucket :mode mode :used used-bytes :limit limit-bytes}
+             (concat
+              (for [op (concat checks releases)
+                    :when (not (get-in op [:value :unconfigured?]))
+                    :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?
+                                  put-ok? live-bytes payload-bytes]} (:value op)
+                          err (cond
+                                (and (number? used-bytes) (number? limit-bytes) (> used-bytes limit-bytes))
+                                {:type :quota-limit-exceeded :bucket bucket :mode mode :used used-bytes :limit limit-bytes}
 
-                               (pos? (or leaked-bytes 0))
-                               {:type :quota-byte-leak :bucket bucket :leaked leaked-bytes}
+                                (pos? (or leaked-bytes 0))
+                                {:type :quota-byte-leak :bucket bucket :leaked leaked-bytes}
 
-                               (true? worm-evicted?)
-                               {:type :fifo-evicted-worm-object :bucket bucket})]
-                   :when err]
-               err))]
+                                (true? worm-evicted?)
+                                {:type :fifo-evicted-worm-object :bucket bucket}
+
+                                (and (false? put-ok?)
+                                     (number? live-bytes) (number? limit-bytes) (number? payload-bytes)
+                                     (<= (+ live-bytes payload-bytes) limit-bytes))
+                                {:type :quota-delete-did-not-free-bytes
+                                 :bucket bucket :live live-bytes :limit limit-bytes})]
+                    :when err]
+                err)
+              (for [op bursts
+                    :when (true? (get-in op [:value :systematic-lock-timeout?]))]
+                {:type :quota-lock-serializes-puts
+                 :attempts (get-in op [:value :attempts])
+                 :timeouts (get-in op [:value :timeouts])})))]
         {:valid? (cond
                    (seq errors) false
                    (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (empty? releases) :unknown
                    :else true)
+         :release-observed? (boolean (seq releases))
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------

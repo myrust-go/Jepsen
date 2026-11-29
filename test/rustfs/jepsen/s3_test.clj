@@ -28,6 +28,7 @@
     (is (= :indeterminate (s3/classify-http-status 503 "SlowDown")))
     (is (= :indeterminate (s3/classify-http-status 500 "InternalError")))
     (is (= :indeterminate (s3/classify-http-status 408 "RequestTimeout")))
+    (is (= :not-modified (s3/classify-http-status 304 "NotModified")))
     (is (= :indeterminate (s3/classify-http-status nil nil)))))
 
 (deftest helpers-test

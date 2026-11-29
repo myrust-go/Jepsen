@@ -34,6 +34,7 @@
             CompletedPart
             CopyObjectRequest
             CreateBucketRequest
+            MetadataDirective
             CreateMultipartUploadRequest
             Delete
             DeleteBucketLifecycleRequest
@@ -102,6 +103,7 @@
             Tag
             Tagging
             Transition
+            UploadPartCopyRequest
             UploadPartRequest
             VersioningConfiguration]))
 
@@ -207,6 +209,10 @@
         (= error-code "NoSuchVersion")
         (= error-code "NoSuchUpload"))
     :not-found
+
+    (or (= status 304)
+        (= error-code "NotModified"))
+    :not-modified
 
     (or (= status 412)
         (= status 409)
@@ -330,10 +336,36 @@
          (.build))))
   :ok)
 
+(defn- metadata-map
+  [metadata]
+  (when (seq metadata)
+    (let [m (java.util.HashMap.)]
+      (doseq [[k v] metadata]
+        (.put m (str k) (str v)))
+      m)))
+
+(defn put-bucket-versioning!
+  "Set bucket versioning to `:enabled` or `:suspended`."
+  [^S3Client client bucket status]
+  (let [sdk-status (case status
+                     :enabled BucketVersioningStatus/ENABLED
+                     :suspended BucketVersioningStatus/SUSPENDED
+                     (throw (ex-info "Versioning status must be :enabled or :suspended." {:status status})))]
+    (.putBucketVersioning
+     client
+     (-> (PutBucketVersioningRequest/builder)
+         (.bucket bucket)
+         (.versioningConfiguration
+          (-> (VersioningConfiguration/builder)
+              (.status sdk-status)
+              (.build)))
+         (.build)))
+    status))
+
 (defn put-object!
   "Put UTF-8 string or byte-array `body` at `bucket`/`key` with optional
-  `if-match` or `if-none-match` conditional headers."
-  [^S3Client client bucket key body & {:keys [if-match if-none-match]}]
+  `if-match` or `if-none-match` conditional headers and user metadata."
+  [^S3Client client bucket key body & {:keys [if-match if-none-match metadata]}]
   (let [bytes (if (bytes? body)
                 body
                 (.getBytes (str body) StandardCharsets/UTF_8))
@@ -342,19 +374,30 @@
               (.key key))
         _ (when if-match (.ifMatch b if-match))
         _ (when if-none-match (.ifNoneMatch b if-none-match))
+        _ (when-let [md (metadata-map metadata)] (.metadata b md))
         resp (.putObject client (.build b) (RequestBody/fromBytes bytes))]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :sha256 (sha256-hex bytes)}))
 
+(defn- response-metadata
+  [resp]
+  (if-let [md (.metadata resp)]
+    (into {} (map (fn [[k v]] [(str k) (str v)])) md)
+    {}))
+
 (defn get-object!
-  "Read object at `bucket`/`key` (optionally specific `version-id`).
-  Returns payload bytes, SHA-256, ETag, version ID and storage class."
-  [^S3Client client bucket key & {:keys [version-id]}]
+  "Read object at `bucket`/`key` (optionally specific `version-id`, `if-match`,
+  or `if-none-match`). Returns payload bytes, SHA-256, ETag, version ID,
+  storage class, and user metadata. A matching If-None-Match raises; callers
+  that want a 304 outcome should use `get-object-conditional!`."
+  [^S3Client client bucket key & {:keys [version-id if-match if-none-match]}]
   (let [b (-> (GetObjectRequest/builder)
               (.bucket bucket)
               (.key key))
         _ (when version-id (.versionId b version-id))
+        _ (when if-match (.ifMatch b if-match))
+        _ (when if-none-match (.ifNoneMatch b if-none-match))
         resp-bytes (.getObjectAsBytes client (.build b))
         raw (.asByteArray resp-bytes)
         resp (.response resp-bytes)]
@@ -363,7 +406,26 @@
      :etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)
      :storage-class (.storageClassAsString resp)
+     :metadata (response-metadata resp)
      :sha256 (sha256-hex raw)}))
+
+(defn get-object-conditional!
+  "Like `get-object!`, but a 304 Not Modified is an observation, not a throw.
+  Returns `{:not-modified? true :status 304 :etag ...}` or the object map with
+  `:status 200`."
+  [^S3Client client bucket key & {:keys [version-id if-match if-none-match]}]
+  (try
+    (assoc (get-object! client bucket key
+                        :version-id version-id
+                        :if-match if-match
+                        :if-none-match if-none-match)
+           :status 200
+           :not-modified? false)
+    (catch Throwable e
+      (let [{:keys [class status] :as classified} (classify-exception e)]
+        (if (= class :not-modified)
+          {:not-modified? true :status (or status 304) :etag nil :metadata {} :sha256 nil}
+          (throw (ex-info "conditional get failed" classified e)))))))
 
 (defn delete-object!
   "Delete `bucket`/`key` (optionally specific `version-id`)."
@@ -519,18 +581,38 @@
      :last-modified (some-> (.lastModified resp) (.toEpochMilli))}))
 
 (defn copy-object!
-  "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`."
-  [^S3Client client src-bucket src-key dst-bucket dst-key]
-  (let [resp (.copyObject
+  "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`.
+  Optional `:metadata` is written with `MetadataDirective/REPLACE`.
+  `:if-match` is the source object's ETag (`x-amz-copy-source-if-match`)."
+  [^S3Client client src-bucket src-key dst-bucket dst-key & {:keys [metadata if-match]}]
+  (let [b (-> (CopyObjectRequest/builder)
+              (.sourceBucket src-bucket)
+              (.sourceKey src-key)
+              (.destinationBucket dst-bucket)
+              (.destinationKey dst-key))
+        _ (when if-match (.copySourceIfMatch b if-match))
+        _ (when-let [md (metadata-map metadata)]
+            (.metadataDirective b MetadataDirective/REPLACE)
+            (.metadata b md))
+        resp (.copyObject client (.build b))]
+    {:etag (some-> (.copyObjectResult resp) (.eTag) normalize-etag)
+     :version-id (.versionId resp)}))
+
+(defn upload-part-copy!
+  "Server-side UploadPartCopy of `src-bucket/src-key` into part `part-number`."
+  [^S3Client client src-bucket src-key dst-bucket dst-key upload-id part-number]
+  (let [resp (.uploadPartCopy
               client
-              (-> (CopyObjectRequest/builder)
+              (-> (UploadPartCopyRequest/builder)
                   (.sourceBucket src-bucket)
                   (.sourceKey src-key)
                   (.destinationBucket dst-bucket)
                   (.destinationKey dst-key)
+                  (.uploadId upload-id)
+                  (.partNumber (int part-number))
                   (.build)))]
-    {:etag (some-> (.copyObjectResult resp) (.eTag) normalize-etag)
-     :version-id (.versionId resp)}))
+    {:part-number part-number
+     :etag (some-> (.copyPartResult resp) (.eTag))}))
 
 (defn put-object-retention!
   "Apply WORM Object Lock retention (`:compliance` or `:governance`) until `retain-until-instant`."
@@ -928,23 +1010,28 @@
   "Configure S3 Bucket Replication on `src-bucket` replicating objects matching
   `prefix` / optional `tags` (and delete markers) to destination `target-arn`.
   Supports optional `:existing-object-replication?`, `:tags`, `:replica-modifications?`,
-  and `:delete-marker-replication?` (defaults to `true`)."
+  and `:delete-marker-replication?` (defaults to `true`).
+  `:delete-marker-status` `:disabled` is the keyword form used by replication-guards."
   [^S3Client client src-bucket target-arn
    & {:keys [rule-id prefix tags priority role
-             delete-marker-replication? existing-object-replication? replica-modifications?]
+             delete-marker-replication? delete-marker-status
+             existing-object-replication? replica-modifications?]
       :or {rule-id "jepsen-repl" prefix "prod/" priority 1
            role "arn:aws:iam::000000000000:role/rustfs-replication"
            delete-marker-replication? true
            existing-object-replication? false
            replica-modifications? false}}]
-  (let [rb (-> (ReplicationRule/builder)
+  (let [replicate-deletes? (if (some? delete-marker-status)
+                             (not= delete-marker-status :disabled)
+                             delete-marker-replication?)
+        rb (-> (ReplicationRule/builder)
                (.id rule-id)
                (.priority (int priority))
                (.status ReplicationRuleStatus/ENABLED)
                (.filter (build-replication-filter {:prefix prefix :tags tags}))
                (.deleteMarkerReplication
                 (-> (DeleteMarkerReplication/builder)
-                    (.status (if delete-marker-replication?
+                    (.status (if replicate-deletes?
                                DeleteMarkerReplicationStatus/ENABLED
                                DeleteMarkerReplicationStatus/DISABLED))
                     (.build)))

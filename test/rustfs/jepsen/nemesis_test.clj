@@ -114,10 +114,10 @@
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
-  (testing "supported-faults includes all 16 fault injectors"
+  (testing "supported-faults includes every fault injector"
     (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
              :disk-full :crash-all :asymmetric-partition :site-wan-partition :site-wan-clog
-             :clock :clock-jump}
+             :clock :clock-jump :graceful-stop}
            rnem/supported-faults)))
 
   (testing "readonly-drive nemesis sets chmod 0555, verifies read-only, and restores original mode"

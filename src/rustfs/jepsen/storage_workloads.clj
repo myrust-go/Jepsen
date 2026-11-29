@@ -14,9 +14,12 @@
   (:require [clojure.string :as str]
             [jepsen.client :as client]
             [jepsen.control :as c]
+            [jepsen.db :as db]
             [jepsen.generator :as gen]
+            [jepsen.nemesis :as nemesis]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
@@ -66,8 +69,21 @@
         (s3/ensure-bucket! c bucket :versioned? false)
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ _test op]
+  (invoke! [_ test op]
     (case (:f op)
+      :induce-crash-all
+      ;; The workload owns the power-loss barrier. A run that never crashes
+      ;; must not be scored as crash recovery, even when `--faults` omits it.
+      (try
+        (let [nodes (rdb/active-cluster-nodes test)]
+          (c/on-nodes test nodes (fn [t n] (db/kill! (:db t) t n)))
+          (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))
+          (doseq [n nodes]
+            (rdb/wait-ready! test n))
+          (assoc op :type :ok :value {:crashed? true :nodes (mapv topo/node-name nodes)}))
+        (catch Throwable e
+          (assoc op :type :info :error [:induce-crash-all (.getMessage e)])))
+
       :durable-put
       (let [{:keys [key seed size]} (:value op)
             payload (s3/deterministic-payload-bytes seed size)
@@ -130,7 +146,9 @@
                   {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})]
     {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
      :generator (gen/mix [put-gen put-gen put-gen del-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :induce-crash-all})
+                       (gen/each-node (gen/once {:type :invoke :f :crash-final-verify})))
      :checker (rcheck/crash-recovery-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -697,6 +715,23 @@
 
   (invoke! [_ test op]
     (case (:f op)
+      :induce-slow-disk
+      (try
+        (let [nem (or (:slow-nem @state) (rnem/slow-disk-fault-nemesis))
+              res (nemesis/invoke! nem test {:type :info :f :slow-disk})]
+          (swap! state assoc :slow-nem nem)
+          (assoc op :type :ok :value (merge {:induced? true} (when (map? (:value res)) (:value res)))))
+        (catch Throwable e
+          (assoc op :type :info :error [:induce-slow-disk (.getMessage e)])))
+
+      :restore-slow-disk
+      (try
+        (when-let [nem (:slow-nem @state)]
+          (nemesis/invoke! nem test {:type :info :f :restore-slow-disk}))
+        (assoc op :type :ok :value {:restored? true})
+        (catch Throwable e
+          (assoc op :type :info :error [:restore-slow-disk (.getMessage e)])))
+
       :hdd-put
       (let [{:keys [key seed size]} (:value op)
             payload (s3/deterministic-payload-bytes seed size)
@@ -798,8 +833,11 @@
                   {:type :invoke :f :hdd-get :value {:key (str "hdd-k-" (rand-int key-count))}})
         probe-gen (fn [_ _] {:type :invoke :f :hdd-scanner-probe})]
     {:client (HddSlowDiskClient. nil nil nil (:bucket opts) state)
+     :warmup-generator (gen/once {:type :invoke :f :induce-slow-disk})
      :generator (gen/mix [put-gen put-gen get-gen get-gen probe-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :hdd-final-verify}))
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :restore-slow-disk})
+                       (gen/each-node (gen/once {:type :invoke :f :hdd-final-verify})))
      :checker (rcheck/hdd-slow-disk-checker)}))
 
 (def storage-workloads

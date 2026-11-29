@@ -29,13 +29,19 @@
     (.isBoolean node) (.asBoolean node)
     (.isNumber node) (bigdec (.asNumber node))))
 
-(defn response-json
-  "Decode JSON evidence from a successful Admin HTTP response."
-  [{:keys [status body]}]
-  (when (and (number? status) (<= 200 status 299) (string? body))
+(defn parse-json
+  "Decode a JSON object/array string. Returns nil when the body is not JSON."
+  [body]
+  (when (and (string? body) (not (str/blank? body)))
     (try
       (json-value (.parse json-parser ^String body))
       (catch RuntimeException _ nil))))
+
+(defn response-json
+  "Decode JSON evidence from a successful Admin HTTP response."
+  [{:keys [status body]}]
+  (when (and (number? status) (<= 200 status 299))
+    (parse-json body)))
 
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
@@ -145,6 +151,51 @@
     {"x-amz-date" amz-date
      "x-amz-content-sha256" payload-hash
      "Authorization" auth-header}))
+
+(defn sign-s3-post-policy
+  "Hex HMAC-SHA256 of a base64 POST policy, using the SigV4 signing key.
+  This is the `x-amz-signature` field of a browser Presigned POST."
+  [secret-key date-stamp region policy-b64]
+  (hex-bytes (hmac-sha256 (sigv4-derive-key-bytes secret-key date-stamp region "s3")
+                          (str policy-b64))))
+
+(defn presign-get-url
+  "Build a path-style SigV4 query-string presigned URL.
+  `method` is GET or PUT. `instant` is the `X-Amz-Date` instant; skew it to
+  exercise date checks."
+  [{:keys [endpoint bucket key access-key secret-key region expires-sec instant method]
+    :or {region "us-east-1" expires-sec 900 method "GET"}}]
+  (let [^URI base (URI/create (str (str/replace endpoint #"/$" "")
+                                   "/" bucket "/"
+                                   (URLEncoder/encode (str key) StandardCharsets/UTF_8)))
+        ^ZonedDateTime zdt (.atZone ^Instant (or instant (Instant/now)) ZoneOffset/UTC)
+        amz-date (.format amz-date-fmt zdt)
+        date-stamp (.format date-stamp-fmt zdt)
+        scope (str date-stamp "/" region "/s3/aws4_request")
+        credential (str access-key "/" scope)
+        host (host-header base)
+        params [["X-Amz-Algorithm" "AWS4-HMAC-SHA256"]
+                ["X-Amz-Credential" credential]
+                ["X-Amz-Date" amz-date]
+                ["X-Amz-Expires" (str (long expires-sec))]
+                ["X-Amz-SignedHeaders" "host"]]
+        encode (fn [s] (-> (URLEncoder/encode (str s) StandardCharsets/UTF_8)
+                           (str/replace "+" "%20")
+                           (str/replace "*" "%2A")
+                           (str/replace "%7E" "~")))
+        canonical-query (->> params
+                             (map (fn [[k v]] [(encode k) (encode v)]))
+                             (sort-by first)
+                             (map (fn [[k v]] (str k "=" v)))
+                             (str/join "&"))
+        canonical-uri (let [p (.getRawPath base)] (if (str/blank? p) "/" p))
+        canonical-req (str (str/upper-case method) "\n" canonical-uri "\n" canonical-query
+                           "\nhost:" host "\n\nhost\nUNSIGNED-PAYLOAD")
+        string-to-sign (str "AWS4-HMAC-SHA256\n" amz-date "\n" scope "\n"
+                            (sha256-hex (.getBytes canonical-req StandardCharsets/UTF_8)))
+        signature (hex-bytes (hmac-sha256 (sigv4-derive-key-bytes secret-key date-stamp region "s3")
+                                          string-to-sign))]
+    (str (.getScheme base) "://" host canonical-uri "?" canonical-query "&X-Amz-Signature=" signature)))
 
 (defn make-http-client
   [timeout-ms]
@@ -419,10 +470,13 @@
 (defn set-remote-replication-target!
   "Register a bucket replication target via `PUT /rustfs/admin/v3/set-remote-target?bucket=<src>`."
   [{:keys [http endpoint source-bucket target-bucket target-endpoint target-access-key target-secret-key
-           region sync? access-key secret-key timeout-ms]
+           target-session-token region sync? access-key secret-key timeout-ms]
     :or {region "us-east-1" sync? false timeout-ms 10000}}]
-  (let [body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
-                          "\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},"
+  (let [token-field (if (and target-session-token (not (str/blank? (str target-session-token))))
+                      (str ",\"sessionToken\":\"" (json-escape target-session-token) "\"")
+                      "")
+        body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
+                          "\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"%s},"
                           "\"type\":\"replication\",\"region\":\"%s\",\"path\":\"auto\",\"api\":\"s3v4\","
                           "\"secure\":false,\"replicationSync\":%s}")
                      (json-escape source-bucket)
@@ -430,6 +484,7 @@
                      (json-escape target-endpoint)
                      (json-escape target-access-key)
                      (json-escape target-secret-key)
+                     token-field
                      (json-escape region)
                      (boolean sync?))]
     (admin-request! {:http http

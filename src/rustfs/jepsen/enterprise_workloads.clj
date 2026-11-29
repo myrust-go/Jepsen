@@ -439,6 +439,74 @@
             (catch Throwable e
               (write-err op e))))
 
+        :quota-concurrency
+        ;; Quiet-window burst. A reservation lock that serializes every PUT on
+        ;; the bucket surfaces as systematic namespace_lock_timeout / 503
+        ;; (#9690), which a single-threaded generator will not show.
+        (try
+          (let [attempts 8
+                payload "quota-burst"
+                outcomes (mapv (fn [i]
+                                 (let [c (node-client test node)
+                                       k (str "q-burst-" i "-" (System/nanoTime))]
+                                   (try
+                                     (s3/put-object! c bucket k payload)
+                                     {:ok? true}
+                                     (catch Throwable e
+                                       (let [{:keys [status code message]} (s3/classify-exception e)
+                                             text (str code " " message)]
+                                         {:ok? false
+                                          :lock-timeout? (or (= status 503)
+                                                             (str/includes? text "namespace_lock_timeout")
+                                                             (str/includes? text "SlowDown"))}))
+                                     (finally (s3/close-client! c)))))
+                               (range attempts))
+                timeouts (count (filter :lock-timeout? outcomes))]
+            (assoc op :type :ok
+                   :value {:attempts attempts
+                           :timeouts timeouts
+                           :ok (count (filter :ok? outcomes))
+                           :systematic-lock-timeout? (and (>= attempts 4)
+                                                          (>= timeouts (quot attempts 2)))}))
+          (catch Throwable e
+            (read-err op e)))
+
+        :quota-release
+        (try
+          (let [payload "freed"
+                payload-bytes (count payload)
+                listed (s3/list-objects! conn bucket)
+                _ (doseq [obj listed]
+                    (try (s3/delete-object! conn bucket (:key obj)) (catch Throwable _)))
+                stats-resp (admin/get-bucket-quota-stats! {:http http
+                                                           :endpoint endpoint
+                                                           :bucket bucket
+                                                           :access-key (:access-key test)
+                                                           :secret-key (:secret-key test)})
+                doc (admin/response-json stats-resp)
+                limit-bytes (long (or (get doc "quota_limit") (:quota-limit-bytes @state) 0))
+                reported (when (number? (get doc "current_usage")) (long (get doc "current_usage")))
+                live (reduce + 0 (map #(long (or (:size %) 0)) (s3/list-objects! conn bucket)))
+                put-result (try
+                             (s3/put-object! conn bucket "q-after-delete" payload)
+                             {:ok? true}
+                             (catch Throwable e
+                               {:ok? false :code (:code (s3/classify-exception e))}))]
+            (if (and (number? reported) (pos? limit-bytes))
+              (assoc op :type :ok
+                     :value {:bucket bucket
+                             :mode :hard
+                             :limit-bytes limit-bytes
+                             :live-bytes live
+                             :reported-used-bytes reported
+                             :leaked-bytes (max 0 (- reported live))
+                             :payload-bytes payload-bytes
+                             :put-ok? (:ok? put-result)
+                             :put-code (:code put-result)})
+              (assoc op :type :ok :value {:unconfigured? true :reason :quota-stats-unavailable})))
+          (catch Throwable e
+            (read-err op e)))
+
         :quota-check
         (try
           (let [stats-resp (admin/get-bucket-quota-stats! {:http http
@@ -461,7 +529,9 @@
                                :reported-used-bytes (long used-bytes)
                                :limit-bytes (long limit-bytes)
                                :actual-live-bytes actual-live-bytes
-                               :leaked-bytes 0
+                               ;; Reported usage that survives after the bytes are gone
+                               ;; is the #9425 ledger leak. Do not hard-code zero.
+                               :leaked-bytes (max 0 (- (long used-bytes) actual-live-bytes))
                                :worm-evicted? false}))
               (assoc op :type :ok :value {:unconfigured? true
                                           :admin-status (:status stats-resp)
@@ -1022,19 +1092,26 @@
 (defn quota-workload [opts]
   (let [n (atom 0)
         bucket (:bucket opts "jepsen")]
-    (mk-enterprise-workload
-     :quota opts
-     (gen/mix [(fn [_ _]
-                 (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "q-" (mod i 12)) :body (apply str (repeat 512 "Q"))}}))
-               (fn [_ _]
-                 {:type :invoke :f :copy :value {:src-key "q-0" :dst-key (str "q-copy-" (rand-int 4))}})
-               (fn [_ _]
-                 {:type :invoke :f :delete-plain :value {:key (str "q-" (rand-int 12))}})
-               (fn [_ _]
-                 {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
-     (echeck/quota-checker)
-     :final-op :quota-check)))
+    ;; The limit sample alone does not show that deletes return bytes (#9425)
+    ;; or that a loose quota still accepts concurrent PUTs (#9690).
+    (-> (mk-enterprise-workload
+         :quota opts
+         (gen/mix [(fn [_ _]
+                     (let [i (swap! n inc)]
+                       {:type :invoke :f :put :value {:key (str "q-" (mod i 12)) :body (apply str (repeat 512 "Q"))}}))
+                   (fn [_ _]
+                     {:type :invoke :f :copy :value {:src-key "q-0" :dst-key (str "q-copy-" (rand-int 4))}})
+                   (fn [_ _]
+                     {:type :invoke :f :delete-plain :value {:key (str "q-" (rand-int 12))}})
+                   (fn [_ _]
+                     {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
+         (echeck/quota-checker)
+         :final-op :quota-check)
+        (assoc :final-generator
+               (gen/phases
+                (gen/once {:type :invoke :f :quota-concurrency})
+                (gen/once {:type :invoke :f :quota-release})
+                (gen/once {:type :invoke :f :quota-check}))))))
 
 (defn on-demand-migration-workload [opts]
   (assoc (mk-enterprise-workload

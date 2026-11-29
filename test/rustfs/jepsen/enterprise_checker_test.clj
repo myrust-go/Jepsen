@@ -18,7 +18,8 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 41 (count workloads/workloads)))
+  (is (= 61 (count workloads/workloads)))
+  (is (= 20 (count workloads/gap-workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
@@ -370,7 +371,8 @@
 
   (testing "#18 quota rejects over-limit HARD bucket and FIFO WORM eviction"
     (let [chk (ec/quota-checker)
-          good (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
+          good (mk-history [{:process 0 :type :ok :f :quota-release :value {:bucket "b" :mode :hard :live-bytes 0 :limit-bytes 1000 :payload-bytes 8 :leaked-bytes 0 :put-ok? true}}
+                            {:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
           over (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 1200 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}])
           worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))

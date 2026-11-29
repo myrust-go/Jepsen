@@ -731,8 +731,13 @@
     (check [_ _test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:durable-put :durable-delete})
-            crashes (filter #(and (= :nemesis (:process %))
-                                  (#{:crash-all :kill} (:f %)))
+            ;; A durability result is only about crash recovery when a
+            ;; full-cluster crash actually happened. Single-node `:kill` and a
+            ;; healthy run must not be reported as a passing crash test.
+            crashes (filter #(or (and (= :nemesis (:process %))
+                                      (= :crash-all (:f %)))
+                                 (and (= :ok (:type %))
+                                      (= :induce-crash-all (:f %))))
                             history)
             verifies (filter #(= :crash-final-verify (:f %)) ok-ops)
             errors
@@ -778,10 +783,11 @@
                       :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? by-key) (empty? verifies)) :unknown
+                   (or (empty? by-key) (empty? verifies) (empty? crashes)) :unknown
                    :else true)
          :tracked-keys (count by-key)
          :crash-events (count crashes)
+         :crash-exercised? (pos? (count crashes))
          :verified-endpoints (count verifies)
          :errors errors}))))
 
@@ -1094,6 +1100,11 @@
                   :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)]
                   :when (and found? (seq valid-shas) (not (contains? valid-shas actual-sha256)))]
               {:type :hdd-mid-run-corrupt-read :key key :expected valid-shas :actual actual-sha256})
+            slow-faults (filter #(or (and (= :nemesis (:process %))
+                                          (= :slow-disk (:f %)))
+                                     (and (= :ok (:type %))
+                                          (= :induce-slow-disk (:f %))))
+                                 history)
             verifies (filter #(= :hdd-final-verify (:f %)) ok-ops)
             final-errors
             (concat
@@ -1126,9 +1137,10 @@
             errors (vec (concat mid-read-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? puts) (empty? reads) (empty? verifies)) :unknown
+                   (or (empty? puts) (empty? reads) (empty? verifies) (empty? slow-faults)) :unknown
                    :else true)
          :tracked-keys (count by-key)
+         :slow-disk-exercised? (pos? (count slow-faults))
          :ok-puts (count puts)
          :ok-reads (count reads)
          :put-latency-ms {:p50 (percentile put-lats 0.50) :p95 (percentile put-lats 0.95) :p99 (percentile put-lats 0.99)}

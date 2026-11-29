@@ -8,7 +8,7 @@
     - :packet               -> tc netem delay, loss, reorder, duplicate, and corruption
     - :clock                -> clock skew bumps (VM / bare-metal nodes only)
 
-  Plus 11 RustFS-specific storage & network chaos nemeses:
+  Plus RustFS-specific storage and network chaos nemeses:
     - :drive                -> deny drive traversal (`chmod 0000`) and restore original mode
     - :drive-ro             -> read-only drive (`chmod 0555`) inducing write-asymmetry & stale reads
     - :slow-disk            -> HDD / gray-failure single-drive throttle (`cgroup v2 io.max` or direct-IO queue saturation)
@@ -19,7 +19,8 @@
     - :asymmetric-partition -> one-way TCP drops & non-transitive bridge partitions on S3/RPC port
     - :site-wan-partition   -> cross-site iptables isolation between Site A and Site B (`:dual-3x2`)
     - :site-wan-clog        -> cross-site WAN netem delay/jitter/loss between Site A and Site B (`:dual-3x2`)
-    - :clock-jump           -> large forward wall-clock jump (+45d default, `:single` or `:cluster` scope, VMs only)"
+    - :clock-jump           -> large forward wall-clock jump (+45d default, `:single` or `:cluster` scope, VMs only)
+    - :graceful-stop        -> SIGTERM one node, then restart (#9586)"
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -48,7 +49,8 @@
     :site-wan-partition
     :site-wan-clog
     :clock
-    :clock-jump})
+    :clock-jump
+    :graceful-stop})
 
 (def ^:private asym-chain "JEPSEN_ASYM")
 (def ^:private site-wan-chain "JEPSEN_SITE_WAN")
@@ -561,6 +563,61 @@
               :start #{:crash-all}
               :stop #{:restart-all}
               :color "#991B1B"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 5b. Graceful process stop (`:graceful-stop`, SIGTERM then restart)
+;; ---------------------------------------------------------------------------
+
+(defn graceful-stop-nemesis
+  "SIGTERM one active node and leave it down until `:restart-graceful`.
+  Unlike `:kill`, this is the path behind #9586: peers that still meet write
+  quorum must not stall for the namespace lock timeout."
+  []
+  (let [stopped (atom nil)]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:graceful-stop :restart-graceful})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :graceful-stop
+          (let [node (rand-nth (target-active-nodes test))]
+            (c/on-nodes test [node]
+                        (fn [_ _]
+                          (c/su
+                           (c/exec :start-stop-daemon :--stop :--oknodo :--pidfile rdb/pid-file
+                                   :--exec rdb/binary-path :--signal :TERM))))
+            (reset! stopped node)
+            (assoc op :value {:node node :signal :TERM}))
+
+          :restart-graceful
+          (let [node (or @stopped (first (target-active-nodes test)))]
+            (c/on-nodes test [node] (fn [t n] (db/start! (:db t) t n)))
+            (reset! stopped nil)
+            (assoc op :value {:node node :restarted? true}))))
+
+      (teardown! [_ test]
+        (when-let [node @stopped]
+          (try
+            (c/on-nodes test [node] (fn [t n] (db/start! (:db t) t n)))
+            (catch Throwable e
+              (warn e "Best-effort restart after graceful-stop failed")))
+          (reset! stopped nil))))))
+
+(defn graceful-stop-package
+  [{:keys [interval]}]
+  {:nemesis (graceful-stop-nemesis)
+   :generator (->> (cycle [{:type :info :f :graceful-stop}
+                           {:type :info :f :restart-graceful}])
+                   (gen/stagger interval))
+   :final-generator (gen/once {:type :info :f :restart-graceful})
+   :perf #{{:name "graceful-stop"
+            :start #{:graceful-stop}
+            :stop #{:restart-graceful}
+            :color "#0F766E"}}})
 
 ;; ---------------------------------------------------------------------------
 ;; 6. Asymmetric One-Way & Non-Transitive Bridge Partition (`:asymmetric-partition`)
@@ -1099,6 +1156,7 @@
        (:silent-bitrot faults) (conj (silent-bitrot-fault-package config))
        (:disk-full faults) (conj (disk-full-fault-package config))
        (:crash-all faults) (conj (crash-all-package config))
+       (:graceful-stop faults) (conj (graceful-stop-package config))
        (:asymmetric-partition faults) (conj (asymmetric-partition-package config))
        (:site-wan-partition faults) (conj (site-wan-partition-package config))
        (:site-wan-clog faults) (conj (site-wan-clog-package config))

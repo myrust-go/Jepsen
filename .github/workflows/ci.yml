@@ -57,3 +57,5 @@ jobs:
           docker compose -f docker/docker-compose.3x2.yml config -q
           docker compose -f docker/docker-compose.4x2.yml config -q
           docker compose -f docker/docker-compose.dual-3x2.yml config -q
+          docker compose -f docker/docker-compose.3x1.yml config -q
+          docker compose -f docker/docker-compose.1x1.yml config -q

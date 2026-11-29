@@ -13,6 +13,7 @@
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
             [rustfs.jepsen.enterprise-workloads :as ework]
+            [rustfs.jepsen.gap-workloads :as gwork]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-workloads :as swork]
@@ -603,5 +604,8 @@
 
 (def composite-workloads cwork/composite-workloads)
 
+(def gap-workloads gwork/gap-workloads)
+
 (def workloads
-  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads))
+  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads
+         composite-workloads gap-workloads))

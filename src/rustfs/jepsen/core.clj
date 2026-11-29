@@ -51,12 +51,12 @@
     :expansion-rebalance-all-features})
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2, 3x1, 1x1)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite = 41 workloads)."
+   ["-w" "--workload NAME" "Workload to execute. Includes core, storage, enterprise, scanner, composite, and gap suites."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -66,11 +66,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, gap, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :gap :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, gap, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -165,6 +165,14 @@
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
     :default nil]
 
+   [nil "--alt-binary PATH" "Second Linux rustfs binary for rolling-upgrade and mixed-version-replication (for example 1.0.3 beside 1.0.7)."
+    :default nil]
+
+   [nil "--list-object-count N" "Objects seeded by list-pressure. 622000 is the #9395 scale; the default is a smaller live sample."
+    :default 2000
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
    [nil "--host-template FMT" "Hostname template for auto-populated topology nodes."
     :default "n%d"]
 
@@ -238,7 +246,8 @@
                      :active-pools-atom active-pools-atom
                      :dynamic-env-atom dynamic-env-atom
                      :nodes nodes
-                     :db db-impl)
+                     :db db-impl
+                     :rustfs-extra-env (atom {}))
         workload ((get rwork/workloads (:workload opts')) opts')
         nem-pkg (rnem/build-nemesis-package opts')
         full-nemesis (if (:final-generator nem-pkg)
@@ -301,6 +310,7 @@
                    :scanner (sort (keys rwork/scanner-workloads))
                    :scanner-full (sort (keys rwork/scanner-full-workloads))
                    :composite (sort (keys rwork/composite-workloads))
+                   :gap (sort (keys rwork/gap-workloads))
                    :all (sort (keys rwork/workloads)))]
     (for [w selected]
       (rustfs-test (assoc opts :workload w)))))
