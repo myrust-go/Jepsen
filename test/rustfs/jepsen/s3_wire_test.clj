@@ -181,4 +181,77 @@
           (is (= 200 (:status resp)))
           (is (str/starts-with? (str @seen-auth) "AWS4-HMAC-SHA256 ")))
         (finally
+          (.stop srv 0)))))
+
+  (testing "SigV4 signs x-amz-security-token & content-type and supports byte[] bodies"
+    (let [fixed-instant (Instant/parse "2026-11-28T04:00:00Z")
+          sig (admin/sign-sigv4-headers {:method "POST"
+                                         :uri "http://127.0.0.1:9000/rustfs/admin/v3/heal/test-bucket"
+                                         :body (.getBytes "{\"scanMode\":2}" StandardCharsets/UTF_8)
+                                         :headers {"Content-Type" "application/json"
+                                                   "X-Amz-Security-Token" "tok-123"}
+                                         :access-key "rustfsadmin"
+                                         :secret-key "rustfsadmin"
+                                         :instant fixed-instant})]
+      (is (str/includes? (get sig "Authorization")
+                         "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token,")))
+    (let [srv (HttpServer/create (InetSocketAddress. "127.0.0.1" 0) 0)
+          captured (atom nil)]
+      (.createContext srv "/"
+                      (reify HttpHandler
+                        (handle [_ exch]
+                          (let [body-str (String. (.readAllBytes (.getRequestBody exch)) StandardCharsets/UTF_8)]
+                            (reset! captured {:method (.getRequestMethod exch)
+                                              :path (.getRawPath (.getRequestURI exch))
+                                              :body body-str
+                                              :auth (.getFirst (.getRequestHeaders exch) "Authorization")})
+                            (xml-response! exch 200 "{}")))))
+      (.start srv)
+      (try
+        (let [http (admin/make-http-client 2000)
+              ep (str "http://127.0.0.1:" (.getPort (.getAddress srv)))]
+          (try
+            (let [resp (admin/trigger-bucket-heal! {:http http :endpoint ep :bucket "jepsen"
+                                                    :access-key "ak" :secret-key "sk"})]
+              (is (= 200 (:status resp)))
+              (is (= "POST" (:method @captured)))
+              (is (= "/rustfs/admin/v3/heal/jepsen" (:path @captured)))
+              (is (str/includes? (:body @captured) "\"scanMode\":2"))
+              (is (str/includes? (:auth @captured) "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date")))
+            ;; Also verify byte[] body does not throw ClassCastException
+            (let [resp (admin/admin-request! {:http http :endpoint ep :method "PUT"
+                                              :path "/rustfs/admin/v3/quota/jepsen"
+                                              :body (.getBytes "{\"quota\":4096}" StandardCharsets/UTF_8)
+                                              :access-key "ak" :secret-key "sk"})]
+              (is (= 200 (:status resp)))
+              (is (= "{\"quota\":4096}" (:body @captured))))
+            ;; Verify webhook, replication target, tier, and ILM transition Admin v3 wire calls
+            (admin/set-webhook-notification-target!
+             {:http http :endpoint ep :target-name "jepsen" :webhook-url "http://control:9999/webhook"
+              :access-key "ak" :secret-key "sk"})
+            (is (= "PUT" (:method @captured)))
+            (is (= "/rustfs/admin/v3/target/notify_webhook/jepsen" (:path @captured)))
+            (is (str/includes? (:body @captured) "http://control:9999/webhook"))
+            (admin/set-remote-replication-target!
+             {:http http :endpoint ep :source-bucket "src" :target-bucket "dst"
+              :target-endpoint "http://n1:9000" :target-access-key "ak" :target-secret-key "sk"
+              :access-key "ak" :secret-key "sk"})
+            (is (= "PUT" (:method @captured)))
+            (is (= "/rustfs/admin/v3/set-remote-target" (:path @captured)))
+            (is (str/includes? (:body @captured) "\"targetbucket\":\"dst\""))
+            (admin/add-s3-tier!
+             {:http http :endpoint ep :tier-name "JEPSEN-COLD" :target-endpoint "http://n1:9000"
+              :target-bucket "cold-bkt" :target-access-key "ak" :target-secret-key "sk"
+              :access-key "ak" :secret-key "sk"})
+            (is (= "PUT" (:method @captured)))
+            (is (= "/rustfs/admin/v3/tier" (:path @captured)))
+            (is (str/includes? (:body @captured) "\"name\":\"JEPSEN-COLD\""))
+            (admin/trigger-ilm-transition-run!
+             {:http http :endpoint ep :bucket "jepsen" :prefix "cold-" :tier "JEPSEN-COLD"
+              :access-key "ak" :secret-key "sk"})
+            (is (= "POST" (:method @captured)))
+            (is (= "/rustfs/admin/v3/ilm/transition/run" (:path @captured)))
+            (finally
+              (admin/close-http-client! http))))
+        (finally
           (.stop srv 0))))))

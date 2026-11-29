@@ -25,15 +25,25 @@ The official RustFS Linux `.deb`/`.rpm` systemd unit configures `Restart=always`
 
 `rustfs.jepsen.db` therefore installs the verified static `rustfs` binary directly and manages it with `start-stop-daemon`.
 
-## Drive Access Faults
+## Storage & Network Chaos Faults
 
-RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user. The `drive` nemesis removes permissions from one drive directory and checks that this user cannot traverse it. Recovery restores the directory's original mode. Files that were already open can still be used until their descriptors close.
+RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user:
+
+- **`drive`**: Removes permissions (`chmod 0000`) from one drive directory and verifies the daemon user cannot traverse it, restoring the original mode on heal/teardown.
+- **`drive-ro`**: Switches one drive directory to read-only (`chmod 0555`), inducing write-asymmetry where that drive continues serving potentially stale reads while rejecting writes with `EACCES`.
+- **`slow-disk`**: Simulates a degraded/sub-healthy HDD (gray failure) on a single drive via Linux `cgroup v2 io.max` (`MAJ:MIN` bandwidth/IOPS cap configurable via `--slow-disk-mbps` / `--slow-disk-iops`), with a bounded drive-local direct-IO/fsync saturation fallback when cgroup v2 `io` delegation is unavailable.
+- **`bitrot`**: Corrupts physical `part.*` shards (1-byte bit-flip + 1-byte tail truncation) and `xl.meta` on one drive within parity tolerance, then invokes `POST /rustfs/admin/v3/heal/{bucket}` (`scanMode: 2`). Non-inline payloads exceed RustFS's `128 KiB/shard` (`16 KiB/shard` versioned) inline threshold so real `part.*` shards exist on disk.
+- **`disk-full`**: Exhausts free space on a single dedicated drive mount via a bounded removable balloon file (`.jepsen-enospc-balloon`, capped by `--enospc-max-mb`), exercising `DiskError::DiskFull` and `ENOSPC` `DeleteObject` (`#9461`).
+- **`crash-all`**: Simultaneously `SIGKILL`s all active cluster nodes in parallel and restarts them to validate `fsync` durability barriers and post-reboot recovery.
+- **`asymmetric-partition`**: Injects one-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the RustFS S3/RPC port using an isolated `JEPSEN_ASYM` iptables chain (never touching SSH).
+- **`packet`**: Applies `tc netem` delay, loss, reorder (paired with delay), duplicate, and corruption behaviors.
+- **`clock-jump`** (independent VMs only): Jumps one cluster node's wall clock forward by `--clock-jump-days` (default `+45 days`), exceeding 30-day WORM COMPLIANCE retention and 1-day ILM expiration thresholds, then restores it cleanly.
 
 ## Clock Skew Testing (VMs Only)
 
 Docker containers share the host Linux kernel clock (`CAP_SYS_TIME` in one container shifts time for all containers and the host).
-- **Docker default**: `--faults partition,kill,pause,packet,drive`
-- **Independent VMs (UTM, QEMU/KVM, cloud EC2/GCE instances)**: verify `sudo date -s '+30 seconds'` on `n1` does not shift `n2`, then pass `--faults partition,kill,pause,packet,drive,clock`.
+- **Docker default**: `--faults partition,kill,pause,packet,drive,drive-ro,asymmetric-partition`
+- **Independent VMs (UTM, QEMU/KVM, cloud EC2/GCE instances)**: verify `sudo date -s '+30 seconds'` on `n1` does not shift `n2`, then pass `--faults partition,kill,pause,packet,drive,drive-ro,bitrot,disk-full,crash-all,asymmetric-partition,clock`.
 
 ## Interpreting `results.edn`
 

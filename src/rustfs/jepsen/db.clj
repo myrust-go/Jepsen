@@ -129,14 +129,17 @@
 
 (defn active-cluster-nodes
   [test]
-  (let [per-pool (:nodes (get topo/topologies (:topology test)))
-        cnt (* per-pool (active-pool-count test))]
-    (vec (take cnt (:nodes test)))))
+  (if-let [spec (get topo/topologies (:topology test))]
+    (let [cnt (* (:nodes spec) (active-pool-count test))]
+      (vec (take cnt (:nodes test))))
+    (vec (:nodes test))))
 
 (defn node-in-active-pools?
   [test node]
-  (contains? (set (map topo/node-name (active-cluster-nodes test)))
-             (topo/node-name node)))
+  (if (and (:topology test) (seq (:nodes test)))
+    (contains? (set (map topo/node-name (active-cluster-nodes test)))
+               (topo/node-name node))
+    true))
 
 (defn start-node!
   [test node]
@@ -185,7 +188,11 @@
   ;; Jepsen calls teardown before the service user has necessarily been created.
   (when (cu/exists? pid-file)
     (signal-node! :--retry "KILL/5")
-    (c/exec :rm :-f pid-file)))
+    (c/exec :rm :-f pid-file))
+  ;; Guard against orphaned rustfs processes whose pidfile was removed or stale.
+  (try
+    (c/exec :pkill :-KILL :-u daemon-user :-x "rustfs" (c/lit "||") :true)
+    (catch Throwable _)))
 
 (defn wait-ready!
   [test node]
@@ -260,6 +267,8 @@
          (doseq [i (range 1 (inc drives))]
            (let [dir (topo/data-dir i)]
              (try (c/exec :chmod "0755" dir) (catch Throwable _))
+             (try (c/exec :rm :-f (str dir "/.jepsen-enospc-balloon")) (catch Throwable _))
+             (try (c/exec :rm :-f (str dir "/.jepsen-slow-disk-load") (str dir "/.jepsen-slow-disk.pid")) (catch Throwable _))
              (try (c/exec :find dir :-mindepth 1 :-delete) (catch Throwable _)))))))
 
     db/LogFiles
@@ -270,18 +279,35 @@
     (start! [_ test node]
       ;; The nemesis worker must remain free to heal overlapping faults.
       ;; Setup and the post-heal readiness barrier verify the S3 API.
-      (c/su (start-node! test node))
-      :started)
+      ;; Never start inactive Pool 1 nodes before live pool expansion.
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su (start-node! test node))
+          :started)
+        :inactive-pool-node))
 
     (kill! [_ test node]
-      (c/su (stop-node! test node))
-      :killed)
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su (stop-node! test node))
+          :killed)
+        :inactive-pool-node))
 
     db/Pause
-    (pause! [_ _test node]
-      (signal-node! :--signal :STOP)
-      :paused)
+    (pause! [_ test node]
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su
+           (when (cu/exists? pid-file)
+             (signal-node! :--signal :STOP)))
+          :paused)
+        :inactive-pool-node))
 
-    (resume! [_ _test node]
-      (signal-node! :--signal :CONT)
-      :resumed)))
+    (resume! [_ test node]
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su
+           (when (cu/exists? pid-file)
+             (signal-node! :--signal :CONT)))
+          :resumed)
+        :inactive-pool-node))))

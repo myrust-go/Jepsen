@@ -43,3 +43,21 @@
       (is (= 1024 (alength tail)))
       (is (= (s3/sha256-hex-chunks [part tail])
              (s3/sha256-hex (byte-array (concat (seq part) (seq tail)))))))))
+
+(deftest strict-edn-and-deterministic-payload-test
+  (testing "parse-strict-edn distinguishes valid values from empty 200 bodies and malformed EDN"
+    (is (= {:ok? true :value 42} (s3/parse-strict-edn "42")))
+    (is (= {:ok? true :value [1 2 3]} (s3/parse-strict-edn "[1 2 3]")))
+    (is (false? (:ok? (s3/parse-strict-edn ""))))
+    (is (= :empty-200-body (:reason (s3/parse-strict-edn ""))))
+    (is (false? (:ok? (s3/parse-strict-edn "nil"))))
+    (is (false? (:ok? (s3/parse-strict-edn "{corrupt"))))
+    (is (= :malformed-edn (:reason (s3/parse-strict-edn "{corrupt")))))
+
+  (testing "deterministic-payload-bytes produces reproducible non-uniform payloads"
+    (let [a (s3/deterministic-payload-bytes 11 16384)
+          b (s3/deterministic-payload-bytes 11 16384)
+          c (s3/deterministic-payload-bytes 12 16384)]
+      (is (= 16384 (alength a)))
+      (is (= (s3/sha256-hex a) (s3/sha256-hex b)))
+      (is (not= (s3/sha256-hex a) (s3/sha256-hex c))))))

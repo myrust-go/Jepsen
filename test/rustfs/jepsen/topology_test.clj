@@ -48,3 +48,13 @@
     (is (false? (rdb/should-bypass-disk-check? ["2049" "2050"])))
     (is (false? (rdb/should-bypass-disk-check? ["2049"])))
     (is (false? (rdb/should-bypass-disk-check? [])))))
+
+(deftest non-inline-object-threshold-matches-ecstore-storageclass-test
+  ;; Matches crates/ecstore/src/config/storageclass.rs:
+  ;; unversioned = 128 KiB/shard * data_shards; versioned = 16 KiB/shard * data_shards.
+  (is (> (topo/non-inline-object-bytes :4x4 false) (* 12 128 1024)))
+  (is (> (topo/non-inline-object-bytes :4x4 true) (* 12 16 1024)))
+  (is (> (topo/non-inline-object-bytes :3x2 false) (* 3 128 1024)))
+  (is (> (topo/non-inline-object-bytes :3x2 true) (* 3 16 1024)))
+  (is (> (topo/non-inline-object-bytes :4x2 false) (* 4 128 1024)))
+  (is (> (topo/non-inline-object-bytes :4x2 true) (* 4 16 1024))))

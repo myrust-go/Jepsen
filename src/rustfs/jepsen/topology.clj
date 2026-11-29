@@ -17,6 +17,13 @@
   "Default 5-node list injected by Jepsen CLI when -n is omitted."
   ["n1" "n2" "n3" "n4" "n5"])
 
+(def default-inline-block-bytes
+  "Default RustFS per-shard inline data budget (`crates/ecstore/src/config/storageclass.rs`).
+  Unversioned objects inline up to `128 KiB * data_shards`; versioned objects inline
+  up to `(128 KiB / 8) * data_shards` = `16 KiB * data_shards` inside `xl.meta`
+  without writing `part.*` shard files on disk."
+  (* 128 1024))
+
 (defn default-parity-count
   "Exact RustFS default parity shard count for an erasure set of `drive-count` drives."
   [drive-count]
@@ -45,6 +52,8 @@
      :read-quorum read-q
      :write-quorum write-q
      :lock-quorum (inc (quot nodes 2))
+     :max-tolerable-drive-faults parity
+     :max-tolerable-node-faults (quot (- total write-q) drives-per-node)
      :survives-one-node-loss? (>= (- total drives-per-node) write-q)
      :summary summary}))
 
@@ -55,6 +64,23 @@
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
    :4x2 (topology-spec :4x2 4 2
                        "4x2 (8 drives, EC:4, R=4, W=5): tolerates 1 full node loss (6 drives >= W=5); 2-2 split (4 drives) rejects writes.")})
+
+(defn non-inline-object-bytes
+  "Minimum object payload size (in bytes) guaranteed to bypass RustFS `xl.meta`
+  inline storage and produce physical Reed-Solomon `part.*` shard files on disk
+  for `topology` and `versioned?`.
+
+  Matches `StorageClassConfig::should_inline` in `crates/ecstore/src/config/storageclass.rs`."
+  ([topology]
+   (non-inline-object-bytes topology false))
+  ([topology versioned?]
+   (let [spec (or (get topologies topology)
+                  (throw (ex-info "Unknown RustFS topology."
+                                  {:topology topology :known (keys topologies)})))
+         per-shard (if versioned?
+                     (quot default-inline-block-bytes 8)
+                     default-inline-block-bytes)]
+     (+ (* (:data-shards spec) per-shard) (* 64 1024)))))
 
 (defn node-name
   [node]

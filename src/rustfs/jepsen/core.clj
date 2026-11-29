@@ -35,13 +35,17 @@
            (not-any? some? [(.getUserInfo uri) (.getQuery uri) (.getFragment uri)])))
     (catch IllegalArgumentException _ false)))
 
+(def ^:private expand-from-single-pool-workloads
+  #{:expansion-decommission-all-features
+    :expansion-rebalance-all-features})
+
 (def cli-opts
   [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 19 enterprise + 7 scanner + 2 composite workloads)."
+   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 7 scanner + 2 composite = 39 workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -51,17 +55,63 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, enterprise, scanner, composite, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, composite, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :enterprise :scanner :composite :all}
-               "Must be one of: core, enterprise, scanner, composite, all."]]
+    :validate [#{:core :storage :enterprise :scanner :composite :all}
+               "Must be one of: core, storage, enterprise, scanner, composite, all."]]
 
-   [nil "--faults LIST" "Comma-separated nemesis faults (partition,kill,pause,packet,drive,clock,none)."
+   [nil "--faults LIST" (str "Comma-separated nemesis faults ("
+                             (str/join "," (sort (map name rnem/supported-faults)))
+                             ",none).")
     :default #{:partition :kill :pause :packet}
     :parse-fn parse-csv-keywords
     :validate [#(every? rnem/supported-faults %)
-               "Use partition,kill,pause,packet,drive,clock or none."]]
+               (str "Use " (str/join "," (sort (map name rnem/supported-faults))) " or none.")]]
+
+   [nil "--kill-targets LIST" "Comma-separated targets for :kill nemesis (one,minority,majority,all)."
+    :default [:one]
+    :parse-fn #(vec (parse-csv-keywords %))
+    :validate [#(and (seq %) (every? #{:one :minority :majority :all :primaries :random} %))
+               "Use one, minority, majority, all, primaries, or random."]]
+
+   [nil "--enospc-max-mb MB" "Safety cap in MiB for the :disk-full ENOSPC balloon file."
+    :default 6144
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--slow-disk-mbps MBPS" "Target read bandwidth (MiB/s) for :slow-disk HDD gray-failure throttling (write capped at half)."
+    :default 4
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--slow-disk-iops IOPS" "Target read IOPS limit for :slow-disk HDD gray-failure throttling (write capped at half)."
+    :default 40
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--clock-jump-days DAYS" "Forward wall-clock jump in days for :clock-jump WORM/ILM compliance attacks (independent VMs only)."
+    :default 45
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--webhook-advertise-host HOST" "Hostname or IP that RustFS nodes use to reach Jepsen's embedded notification webhook sink."
+    :default "control"]
+
+   [nil "--replication-target-endpoint URL" "Optional external S3 endpoint for bucket-replication target bucket (defaults to cluster node 1)."
+    :validate [s3-endpoint? "Use an HTTP or HTTPS endpoint without credentials, query parameters or a path."]]
+
+   [nil "--replication-target-bucket NAME" "Optional pre-named target bucket for bucket-replication (defaults to <bucket>-replica)."]
+
+   [nil "--knossos-time-limit-ms MS" "Per-key Knossos linearizability search budget in milliseconds."
+    :default 30000
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--multipart-part-bytes BYTES" "Minimum non-final part size for multipart uploads (at least 5 MiB)."
+    :default 5242880
+    :parse-fn #(Long/parseLong %)
+    :validate [#(>= % 5242880) "S3/RustFS requires non-final multipart parts >= 5242880 bytes (5 MiB)."]]
 
    [nil "--version VER" "RustFS release version to install (when --local-binary is not set)."
     :default "1.0.7"]
@@ -126,13 +176,14 @@
     :default false]])
 
 (defn rustfs-test
-  "Construct a complete Jepsen test map for RustFS."
+  "Construct a complete Jepsen test map for RustFS (invoking the workload
+  constructor exactly once)."
   [opts]
-  (let [prelim-w ((get rwork/workloads (:workload opts)) opts)
-        pools (if (:expand-from-single-pool? prelim-w)
+  (let [expand-single? (contains? expand-from-single-pool-workloads (:workload opts))
+        pools (if expand-single?
                 (max 2 (long (:pools opts 2)))
                 (long (:pools opts 1)))
-        active-pools-atom (atom (if (:expand-from-single-pool? prelim-w) 1 pools))
+        active-pools-atom (atom (if expand-single? 1 pools))
         nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
         db-impl (rdb/db)
         opts' (assoc opts
@@ -193,6 +244,7 @@
   [opts]
   (let [selected (case (:suite opts :core)
                    :core (keys rwork/core-workloads)
+                   :storage (sort (keys rwork/storage-workloads))
                    :enterprise (sort (keys rwork/enterprise-workloads))
                    :scanner (sort (keys rwork/scanner-workloads))
                    :composite (sort (keys rwork/composite-workloads))

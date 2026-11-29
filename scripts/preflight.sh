@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Preflight verification for RustFS Jepsen target nodes.
-# Checks SSH access, passwordless sudo, data directories, iptables, and tc netem.
+# Checks SSH access, passwordless sudo, required tools, data directories,
+# st_dev independence, iptables, and tc netem.
 
 SSH_USER="${JEPSEN_SSH_USER:-jepsen}"
 SSH_KEY="${JEPSEN_SSH_KEY:-$HOME/.ssh/id_ed25519}"
@@ -31,12 +32,25 @@ set -euo pipefail
 DRIVES="$1"
 sudo -n true
 echo "  sudo: ok"
+for tool in start-stop-daemon unzip dd truncate stat sha256sum pkill; do
+  command -v "${tool}" >/dev/null
+done
+echo "  core tools: ok"
+if command -v fallocate >/dev/null 2>&1; then
+  echo "  fallocate: available (fast :disk-full ENOSPC injection)"
+else
+  echo "  fallocate: absent (will fall back to dd for :disk-full)"
+fi
 sudo iptables -L >/dev/null
 echo "  iptables: ok"
+DEVS=()
 for i in $(seq 1 "${DRIVES}"); do
-  test -d "/var/lib/rustfs/data${i}"
+  dir="/var/lib/rustfs/data${i}"
+  test -d "${dir}"
+  DEVS+=("$(stat -c '%d' "${dir}")")
 done
-echo "  drives: ${DRIVES} directories present"
+UNIQUE_DEVS="$(printf '%s\n' "${DEVS[@]}" | sort -u | wc -l | tr -d ' ')"
+echo "  drives: ${DRIVES} directories present (${UNIQUE_DEVS} distinct st_dev)"
 if sudo tc qdisc show >/dev/null 2>&1; then
   echo "  tc netem: available"
 else

@@ -8,7 +8,8 @@
     - :indeterminate -> network timeouts, 500/503, connection resets (mapped to
                         Jepsen :info on writes so Knossos & Elle model ambiguous
                         commits accurately)."
-  (:require [clojure.string :as str])
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str])
   (:import [java.net ConnectException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
@@ -25,6 +26,7 @@
            [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration]
            [software.amazon.awssdk.services.s3.model
             AbortMultipartUploadRequest
+            BucketLifecycleConfiguration
             BucketVersioningStatus
             CompleteMultipartUploadRequest
             CompletedMultipartUpload
@@ -32,30 +34,66 @@
             CopyObjectRequest
             CreateBucketRequest
             CreateMultipartUploadRequest
+            Delete
+            DeleteBucketLifecycleRequest
+            DeleteBucketReplicationRequest
+            DeleteBucketRequest
+            DeleteMarkerReplication
+            DeleteMarkerReplicationStatus
             DeleteObjectRequest
             DeleteObjectTaggingRequest
+            DeleteObjectsRequest
+            DeletedObject
+            Destination
+            Event
+            ExpirationStatus
+            FilterRule
+            FilterRuleName
+            GetBucketReplicationRequest
+            GetObjectLegalHoldRequest
             GetObjectRequest
             GetObjectRetentionRequest
             GetObjectTaggingRequest
             HeadBucketRequest
             HeadObjectRequest
+            LifecycleExpiration
+            LifecycleRule
+            LifecycleRuleAndOperator
+            LifecycleRuleFilter
+            ListBucketsRequest
+            ListMultipartUploadsRequest
             ListObjectVersionsRequest
             ListObjectsV2Request
+            ListPartsRequest
             NoSuchKeyException
+            NotificationConfiguration
+            NotificationConfigurationFilter
+            ObjectIdentifier
             ObjectLockLegalHold
             ObjectLockLegalHoldStatus
             ObjectLockRetention
             ObjectLockRetentionMode
+            PutBucketLifecycleConfigurationRequest
+            PutBucketNotificationConfigurationRequest
+            PutBucketReplicationRequest
             PutBucketVersioningRequest
             PutObjectLegalHoldRequest
             PutObjectRequest
             PutObjectRetentionRequest
             PutObjectTaggingRequest
+            QueueConfiguration
+            ReplicationConfiguration
+            ReplicationRule
+            ReplicationRuleFilter
+            ReplicationRuleStatus
             RestoreObjectRequest
             RestoreRequest
+            S3Error
             S3Exception
+            S3KeyFilter
             Tag
             Tagging
+            Transition
             UploadPartRequest
             VersioningConfiguration]))
 
@@ -98,6 +136,46 @@
     (System/arraycopy prefix 0 out 0 prefix-len)
     (java.util.Arrays/fill out prefix-len size fill)
     out))
+
+(defn deterministic-payload-bytes
+  "Build a deterministic `size`-byte non-uniform payload from `seed` so bit-flips,
+  off-by-one byte-range reads, and stripe swaps anywhere in the object produce
+  distinct SHA-256 digests."
+  ^bytes [seed size]
+  (let [size (int size)
+        out (byte-array size)
+        s (long seed)
+        header (.getBytes (format "RFS-%016d-%08d-" s size) StandardCharsets/UTF_8)
+        hlen (min (alength header) size)]
+    (System/arraycopy header 0 out 0 hlen)
+    (loop [i hlen]
+      (when (< i size)
+        (let [b (bit-and (+ (* i 31) (* s 17) (bit-shift-right i 8)) 0xff)]
+          (aset-byte out i (unchecked-byte b))
+          (recur (inc i)))))
+    out))
+
+(defn parse-strict-edn
+  "Strictly parse an HTTP 200 S3 object body as EDN without treating empty bodies
+  as `nil` (404) or swallowing silent payload corruption as an exception.
+
+  Returns `{:ok? true :value v}` or `{:ok? false :corrupt-body body :reason kw}`."
+  [body]
+  (cond
+    (not (string? body))
+    {:ok? false :corrupt-body (pr-str body) :reason :non-string-body}
+
+    (str/blank? body)
+    {:ok? false :corrupt-body body :reason :empty-200-body}
+
+    :else
+    (try
+      (let [v (edn/read-string body)]
+        (if (nil? v)
+          {:ok? false :corrupt-body body :reason :unexpected-nil-edn}
+          {:ok? true :value v}))
+      (catch Throwable e
+        {:ok? false :corrupt-body body :reason :malformed-edn :message (.getMessage e)}))))
 
 (defn normalize-etag
   "Strip optional surrounding double quotes from an S3 ETag header."
@@ -529,3 +607,285 @@
         _ (when version-id (.versionId b version-id))]
     (.restoreObject client (.build b))
     :ok))
+
+(defn get-object-range!
+  "Read inclusive byte range `[start, end]` of `bucket`/`key` (optional `version-id`)."
+  [^S3Client client bucket key start end & {:keys [version-id]}]
+  (let [b (-> (GetObjectRequest/builder)
+              (.bucket bucket)
+              (.key key)
+              (.range (format "bytes=%d-%d" (long start) (long end))))
+        _ (when version-id (.versionId b version-id))
+        resp-bytes (.getObjectAsBytes client (.build b))
+        raw (.asByteArray resp-bytes)
+        resp (.response resp-bytes)]
+    {:bytes raw
+     :length (alength raw)
+     :etag (normalize-etag (.eTag resp))
+     :version-id (.versionId resp)
+     :content-range (.contentRange resp)
+     :sha256 (sha256-hex raw)}))
+
+(defn get-object-retention!
+  "Read S3 Object Lock retention mode (`:compliance` / `:governance`) and retain-until epoch ms."
+  [^S3Client client bucket key & {:keys [version-id]}]
+  (let [b (-> (GetObjectRetentionRequest/builder)
+              (.bucket bucket)
+              (.key key))
+        _ (when version-id (.versionId b version-id))
+        resp (.getObjectRetention client (.build b))
+        ret (.retention resp)
+        mode-str (some-> ret (.modeAsString) str/lower-case)]
+    {:mode (when (seq mode-str) (keyword mode-str))
+     :retain-until-ms (some-> ret (.retainUntilDate) (.toEpochMilli))}))
+
+(defn get-object-legal-hold!
+  "Read S3 Object Lock Legal Hold status (`true` if ON, `false` if OFF)."
+  [^S3Client client bucket key & {:keys [version-id]}]
+  (let [b (-> (GetObjectLegalHoldRequest/builder)
+              (.bucket bucket)
+              (.key key))
+        _ (when version-id (.versionId b version-id))
+        resp (.getObjectLegalHold client (.build b))
+        status (some-> (.legalHold resp) (.statusAsString))]
+    {:status status
+     :on? (= "ON" status)}))
+
+(defn delete-objects!
+  "Execute S3 batch `DeleteObjects` on `objects` (seq of `{:key k :version-id v}` maps).
+  Returns `{:deleted [...] :errors [...]}`."
+  [^S3Client client bucket objects & {:keys [bypass-governance?]}]
+  (let [ids (mapv (fn [{:keys [key version-id]}]
+                    (let [ib (-> (ObjectIdentifier/builder) (.key key))]
+                      (when version-id (.versionId ib version-id))
+                      (.build ib)))
+                  objects)
+        b (-> (DeleteObjectsRequest/builder)
+              (.bucket bucket)
+              (.delete (-> (Delete/builder)
+                           (.objects ids)
+                           (.quiet false)
+                           (.build))))
+        _ (when bypass-governance? (.bypassGovernanceRetention b true))
+        resp (.deleteObjects client (.build b))]
+    {:deleted (mapv (fn [^DeletedObject d]
+                      {:key (.key d)
+                       :version-id (.versionId d)
+                       :delete-marker? (boolean (.deleteMarker d))
+                       :delete-marker-version-id (.deleteMarkerVersionId d)})
+                    (.deleted resp))
+     :errors (mapv (fn [^S3Error err]
+                     {:key (.key err)
+                      :version-id (.versionId err)
+                      :code (.code err)
+                      :message (.message err)})
+                   (.errors resp))}))
+
+(defn head-bucket!
+  "Check whether `bucket` exists. Returns `true` if present, `false` on 404, throws otherwise."
+  [^S3Client client bucket]
+  (try
+    (.headBucket client (-> (HeadBucketRequest/builder)
+                            (.bucket bucket)
+                            (.build)))
+    true
+    (catch Throwable e
+      (if (= :not-found (:class (classify-exception e)))
+        false
+        (throw e)))))
+
+(defn delete-bucket!
+  "Delete `bucket`."
+  [^S3Client client bucket]
+  (.deleteBucket client (-> (DeleteBucketRequest/builder)
+                            (.bucket bucket)
+                            (.build)))
+  :deleted)
+
+(defn list-buckets!
+  "Return sorted vector of bucket names visible on this node."
+  [^S3Client client]
+  (let [resp (.listBuckets client (-> (ListBucketsRequest/builder) (.build)))]
+    (vec (sort (map #(.name %) (.buckets resp))))))
+
+(defn list-multipart-uploads!
+  "List active in-progress multipart uploads in `bucket` (optional `prefix`)."
+  [^S3Client client bucket & {:keys [prefix]}]
+  (let [b (-> (ListMultipartUploadsRequest/builder) (.bucket bucket))
+        _ (when prefix (.prefix b prefix))
+        resp (.listMultipartUploads client (.build b))]
+    (mapv (fn [u] {:key (.key u) :upload-id (.uploadId u)})
+          (.uploads resp))))
+
+(defn list-parts!
+  "List uploaded parts for an in-progress multipart upload."
+  [^S3Client client bucket key upload-id]
+  (let [resp (.listParts client (-> (ListPartsRequest/builder)
+                                    (.bucket bucket)
+                                    (.key key)
+                                    (.uploadId upload-id)
+                                    (.build)))]
+    (mapv (fn [p]
+            {:part-number (.partNumber p)
+             :etag (normalize-etag (.eTag p))
+             :size (.size p)})
+          (.parts resp))))
+
+(defn- build-lifecycle-filter
+  [{:keys [prefix tags]}]
+  (let [tag-objs (mapv (fn [[k v]]
+                         (-> (Tag/builder) (.key (str k)) (.value (str v)) (.build)))
+                       tags)
+        has-prefix? (and (string? prefix) (not (str/blank? prefix)))
+        has-tags? (seq tag-objs)]
+    (cond
+      (and has-prefix? has-tags?)
+      (-> (LifecycleRuleFilter/builder)
+          (.and (-> (LifecycleRuleAndOperator/builder)
+                    (.prefix prefix)
+                    (.tags tag-objs)
+                    (.build)))
+          (.build))
+
+      (> (count tag-objs) 1)
+      (-> (LifecycleRuleFilter/builder)
+          (.and (-> (LifecycleRuleAndOperator/builder)
+                    (.tags tag-objs)
+                    (.build)))
+          (.build))
+
+      (= 1 (count tag-objs))
+      (-> (LifecycleRuleFilter/builder)
+          (.tag (first tag-objs))
+          (.build))
+
+      :else
+      (-> (LifecycleRuleFilter/builder)
+          (.prefix (or prefix ""))
+          (.build)))))
+
+(defn put-bucket-lifecycle-rules!
+  "Configure S3 bucket lifecycle rules via `PutBucketLifecycleConfiguration`.
+  Each rule map supports:
+    - `:id` (string)
+    - `:prefix` (optional string)
+    - `:tags` (optional map of k->v; combined with `:prefix` via AND operator)
+    - `:expire-days` / `:days` (optional integer for expiration)
+    - `:transition-days` & `:transition-storage-class` (optional transition action)"
+  [^S3Client client bucket rules]
+  (let [sdk-rules
+        (mapv (fn [{:keys [id prefix tags days expire-days transition-days transition-storage-class]}]
+                (let [exp-days (or expire-days days)
+                      rb (-> (LifecycleRule/builder)
+                             (.id (str id))
+                             (.status ExpirationStatus/ENABLED)
+                             (.filter (build-lifecycle-filter {:prefix prefix :tags tags})))]
+                  (when (some? exp-days)
+                    (.expiration rb (-> (LifecycleExpiration/builder)
+                                        (.days (int exp-days))
+                                        (.build))))
+                  (when (and (some? transition-days) (seq transition-storage-class))
+                    (.transitions rb [(-> (Transition/builder)
+                                          (.days (int transition-days))
+                                          (.storageClass ^String (str transition-storage-class))
+                                          (.build))]))
+                  (.build rb)))
+              rules)]
+    (.putBucketLifecycleConfiguration
+     client
+     (-> (PutBucketLifecycleConfigurationRequest/builder)
+         (.bucket bucket)
+         (.lifecycleConfiguration (-> (BucketLifecycleConfiguration/builder)
+                                      (.rules sdk-rules)
+                                      (.build)))
+         (.build)))
+    :ok))
+
+(defn put-bucket-lifecycle-expiration!
+  "Configure S3 bucket lifecycle expiration rules via `PutBucketLifecycleConfiguration`.
+  Each rule map accepts `{:id :prefix :days :tags}`."
+  [^S3Client client bucket rules]
+  (put-bucket-lifecycle-rules! client bucket rules))
+
+(defn delete-bucket-lifecycle!
+  "Remove bucket lifecycle configuration."
+  [^S3Client client bucket]
+  (.deleteBucketLifecycle client (-> (DeleteBucketLifecycleRequest/builder)
+                                     (.bucket bucket)
+                                     (.build)))
+  :ok)
+
+(defn put-bucket-notification-webhook!
+  "Configure S3 Bucket Notification sending ObjectCreated/ObjectRemoved events
+  matching optional `prefix` and `suffix` to `queue-arn` (RustFS webhook ARN)."
+  [^S3Client client bucket queue-arn & {:keys [id prefix suffix]
+                                        :or {id "jepsen-notify"}}]
+  (let [filter-rules (cond-> []
+                       (seq prefix) (conj (-> (FilterRule/builder)
+                                              (.name FilterRuleName/PREFIX)
+                                              (.value prefix)
+                                              (.build)))
+                       (seq suffix) (conj (-> (FilterRule/builder)
+                                              (.name FilterRuleName/SUFFIX)
+                                              (.value suffix)
+                                              (.build))))
+        qb (-> (QueueConfiguration/builder)
+               (.id id)
+               (.queueArn queue-arn)
+               (.events [Event/S3_OBJECT_CREATED Event/S3_OBJECT_REMOVED]))
+        _ (when (seq filter-rules)
+            (.filter qb (-> (NotificationConfigurationFilter/builder)
+                            (.key (-> (S3KeyFilter/builder)
+                                      (.filterRules filter-rules)
+                                      (.build)))
+                            (.build))))
+        cfg (-> (NotificationConfiguration/builder)
+                (.queueConfigurations [(.build qb)])
+                (.build))]
+    (.putBucketNotificationConfiguration
+     client
+     (-> (PutBucketNotificationConfigurationRequest/builder)
+         (.bucket bucket)
+         (.notificationConfiguration cfg)
+         (.build)))
+    :ok))
+
+(defn put-bucket-replication!
+  "Configure S3 Bucket Replication on `src-bucket` replicating objects matching
+  `prefix` (and delete markers) to destination `target-arn`."
+  [^S3Client client src-bucket target-arn & {:keys [rule-id prefix priority role]
+                                             :or {rule-id "jepsen-repl" prefix "prod/" priority 1
+                                                  role "arn:aws:iam::000000000000:role/rustfs-replication"}}]
+  (let [rule (-> (ReplicationRule/builder)
+                 (.id rule-id)
+                 (.priority (int priority))
+                 (.status ReplicationRuleStatus/ENABLED)
+                 (.filter (-> (ReplicationRuleFilter/builder)
+                              (.prefix (or prefix ""))
+                              (.build)))
+                 (.deleteMarkerReplication (-> (DeleteMarkerReplication/builder)
+                                               (.status DeleteMarkerReplicationStatus/ENABLED)
+                                               (.build)))
+                 (.destination (-> (Destination/builder)
+                                   (.bucket target-arn)
+                                   (.build)))
+                 (.build))
+        cfg (-> (ReplicationConfiguration/builder)
+                (.role role)
+                (.rules [rule])
+                (.build))]
+    (.putBucketReplication
+     client
+     (-> (PutBucketReplicationRequest/builder)
+         (.bucket src-bucket)
+         (.replicationConfiguration cfg)
+         (.build)))
+    :ok))
+
+(defn delete-bucket-replication!
+  "Remove bucket replication configuration."
+  [^S3Client client bucket]
+  (.deleteBucketReplication client (-> (DeleteBucketReplicationRequest/builder)
+                                       (.bucket bucket)
+                                       (.build)))
+  :ok)

@@ -1,16 +1,27 @@
 # RustFS Jepsen workload coverage
 
-The suite registers 33 workloads across core, enterprise, scanner and composite checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
+The suite registers 39 workloads across core (5), storage (6), enterprise (19), scanner (7), and composite (2) checks. The tables describe checker targets. Live coverage depends on the fixture and on evidence recorded during the run.
 
 ## Core Workloads (`--suite core`)
 
 | Workload | Engine / Checker | Verified Invariants |
 |---|---|---|
-| `register` | Bounded Knossos per key | Linearizable PUT / GET / DELETE and conditional CAS, with explicit success and conflict samples |
-| `append` | Elle `list-append` | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) |
-| `versioned` | `versioned-checker` | Non-empty `VersionId`, zero lost acknowledged versions, SHA-256 integrity, `ListObjectVersions` completeness |
-| `multipart` | `multipart-checker` | 5 MiB S3-compliant multipart all-or-nothing visibility & exact post-heal SHA-256 |
-| `list` | `list-consistency-checker` | Complete `ListObjectsV2`, zero deleted resurrections, zero phantom keys |
+| `register` | Bounded Knossos per key | Linearizable PUT / GET / DELETE and conditional CAS, strict HTTP 200 payload corruption detection, explicit success and conflict samples |
+| `append` | Elle `list-append` + `append-coverage-checker` | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item), non-vacuous append coverage, strict HTTP 200 payload parsing |
+| `versioned` | `versioned-checker` | Non-empty unique `VersionId`, zero lost/resurrected versions, single `isLatest`, exact SHA-256 (including `:info` PUTs), hard version delete, cross-node `ListObjectVersions` convergence |
+| `multipart` | `multipart-checker` | ≥5 MiB out-of-order multipart all-or-nothing visibility, explicit `AbortMultipartUpload` non-visibility, mid-run real-time freshness, cross-node post-heal SHA-256 |
+| `list` | `list-consistency-checker` | Complete cross-node `ListObjectsV2` convergence over overwrites & nested prefixes, zero deleted resurrections, zero phantom or duplicate keys |
+
+## Storage Engine Chaos Workloads (`--suite storage`)
+
+| Workload | Checker | Verified Invariants |
+|---|---|---|
+| `crash-recovery` | `crash-recovery-checker` | 100% survival of acknowledged inline and non-inline EC-striped writes across simultaneous full-cluster `SIGKILL` (`:crash-all`), cross-node bit-exact SHA-256 |
+| `bitrot-heal` | `bitrot-heal-checker` | Non-inline `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`), byte-`Range` parity reconstruction, verified physical on-disk deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode=2`) |
+| `batch-delete` | `batch-delete-checker` | S3 batch `DeleteObjects` atomicity, zero resurrection of reported-deleted keys, strict WORM COMPLIANCE+LegalHold protection inside mixed batches |
+| `dlock-cache-coherence` | `dlock-cache-coherence-checker` | `HeadObject`/`GetObject`/`Range` ETag & length coherence, cross-node overwrite cache convergence, zero orphaned distributed locks in `/rustfs/admin/v3/top/locks` |
+| `bucket-lifecycle` | `bucket-lifecycle-checker` | `BucketNotEmpty` rejection, zero deleted-bucket resurrection (`#9647`), clean bucket recreate without stale object ghosting, cross-node `ListBuckets` convergence |
+| `hdd-slow-disk` | `hdd-slow-disk-checker` | Single-drive HDD gray-failure (`:slow-disk`) zero-loss durability, read/write forward progress & latency percentiles, and Scanner `disk_io_budget` / concurrency recovery |
 
 ## Enterprise Workloads (`--suite enterprise`)
 

@@ -74,16 +74,22 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [src-latest (reduce (fn [acc op]
-                                 (let [{:keys [key generation sha256 matches-rule? delete-marker?]} (:value op)]
+                                 (let [{:keys [key generation sha256 matches-rule? delete-marker?]} (:value op)
+                                       dm? (or (boolean delete-marker?) (= :source-delete-marker (:f op)))]
                                    (assoc acc key {:generation generation
                                                    :sha256 sha256
                                                    :matches-rule? matches-rule?
-                                                   :delete-marker? (boolean delete-marker?)})))
+                                                   :delete-marker? dm?})))
                                {}
-                               (ok-ops history :source-put))
+                               (filter #(and (= :ok (:type %))
+                                             (#{:source-put :source-delete-marker} (:f %)))
+                                       history))
             final-target (last (ok-ops history :target-snapshot))]
         (cond
-          (or (nil? final-target) (unconfigured-ops? [final-target]))
+          (or (empty? src-latest)
+              (not-any? :matches-rule? (vals src-latest))
+              (nil? final-target)
+              (unconfigured-ops? [final-target]))
           {:valid? :unknown :reason :bucket-replication-unconfigured-or-no-snapshot}
 
           :else
@@ -126,33 +132,66 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [worm-ops (filter #(and (= :ok (:type %))
-                                   (#{:worm-put-and-lock :delete-locked :update-retention} (:f %)))
+                                   (#{:worm-put-and-lock :delete-locked :update-retention :worm-final-verify} (:f %)))
                              history)
             errors
             (vec
-             (for [op worm-ops
-                   :let [{:keys [key mode retain-until-ms now-ms legal-hold? bypass?
-                                 old-retain-until-ms new-retain-until-ms]} (:value op)
-                         active? (and retain-until-ms now-ms (< now-ms retain-until-ms))]
-                   :let [err (cond
-                               (and (= :delete-locked (:f op)) legal-hold?)
-                               {:type :legal-hold-breach :key key}
+             (concat
+              (for [op worm-ops
+                    :let [{:keys [key mode retain-until-ms now-ms legal-hold? bypass?
+                                  old-retain-until-ms new-retain-until-ms
+                                  old-mode new-mode]} (:value op)
+                          active? (and retain-until-ms now-ms (< now-ms retain-until-ms))]
+                    :let [err (cond
+                                (and (= :delete-locked (:f op)) legal-hold?)
+                                {:type :legal-hold-breach :key key}
 
-                               (and (= :delete-locked (:f op)) (= :compliance mode) active?)
-                               {:type :compliance-early-delete :key key :now now-ms :until retain-until-ms}
+                                (and (= :delete-locked (:f op)) (= :compliance mode) active?)
+                                {:type :compliance-early-delete :key key :now now-ms :until retain-until-ms}
 
-                               (and (= :delete-locked (:f op)) (= :governance mode) active? (not bypass?))
-                               {:type :governance-delete-without-bypass :key key}
+                                (and (= :delete-locked (:f op)) (= :governance mode) active? (not bypass?))
+                                {:type :governance-delete-without-bypass :key key}
 
-                               (and (= :update-retention (:f op)) (= :compliance mode)
-                                    old-retain-until-ms new-retain-until-ms
-                                    (< new-retain-until-ms old-retain-until-ms))
-                               {:type :compliance-retention-shortened :key key})]
-                   :when err]
-               err))]
+                                (and (= :update-retention (:f op)) (= :compliance mode)
+                                     old-retain-until-ms new-retain-until-ms
+                                     (< new-retain-until-ms old-retain-until-ms))
+                                {:type :compliance-retention-shortened :key key}
+
+                                (and (= :update-retention (:f op)) (= :compliance old-mode)
+                                     (= :governance new-mode))
+                                {:type :compliance-downgraded-to-governance :key key})]
+                    :when err]
+                err)
+              (for [op (filter #(= :worm-final-verify (:f %)) worm-ops)
+                    check (get-in op [:value :checks])
+                    :let [{:keys [key found? sha-ok? expected-mode actual-mode
+                                  expected-legal-hold? actual-legal-hold?
+                                  expected-retain-until-ms actual-retain-until-ms]} check
+                          err (cond
+                                (not found?)
+                                {:type :worm-locked-object-lost :key key}
+
+                                (false? sha-ok?)
+                                {:type :worm-locked-payload-corrupted :key key}
+
+                                (and expected-mode (not= expected-mode actual-mode))
+                                {:type :worm-retention-mode-stripped-or-mutated
+                                 :key key :expected expected-mode :actual actual-mode}
+
+                                (and expected-retain-until-ms actual-retain-until-ms
+                                     (< actual-retain-until-ms (- expected-retain-until-ms 2000)))
+                                {:type :worm-retention-date-shortened
+                                 :key key :expected expected-retain-until-ms :actual actual-retain-until-ms}
+
+                                (and expected-legal-hold? (false? actual-legal-hold?))
+                                {:type :worm-legal-hold-stripped :key key})]
+                    :when err]
+                err)))]
         {:valid? (cond
                    (seq errors) false
-                   (empty? worm-ops) :unknown
+                   (not (or (some #(= :delete-locked (:f %)) worm-ops)
+                            (some #(seq (get-in % [:value :checks]))
+                                  (filter #(= :worm-final-verify (:f %)) worm-ops)))) :unknown
                    :else true)
          :checked-worm-ops (count worm-ops)
          :errors errors}))))
@@ -174,7 +213,8 @@
                                    (let [put (get acked-puts (get-in op [:value :key]))]
                                      (and put (< (:index put) (:start op)))))
                                  (paired-successes history :verify-object))
-            target (:transition-storage-class test)
+            target (or (:transition-storage-class test)
+                       (some #(get-in % [:value :expected-storage-class]) observations))
             transitioned? (and (seq target) (some #(= target (get-in % [:value :storage-class])) observations))
             errors
             (vec
@@ -212,18 +252,33 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [checks (ok-ops history :lifecycle-check)
+            items (mapcat (fn [op]
+                            (let [v (:value op)]
+                              (cond
+                                (:unconfigured? v) []
+                                (sequential? (:checks v)) (:checks v)
+                                :else [v])))
+                          checks)
+            expired-observed?
+            (boolean
+             (some (fn [{:keys [age-days max-age-days expiry-days worm-locked? exists?]}]
+                     (let [eff-max (or max-age-days age-days)]
+                       (and (not worm-locked?)
+                            (number? eff-max) (number? expiry-days)
+                            (>= eff-max expiry-days)
+                            (false? exists?))))
+                   items))
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [key age-days expiry-days worm-locked? exists?]} (:value op)
+             (for [{:keys [key age-days max-age-days expiry-days worm-locked? exists?]} items
+                   :let [eff-max (or max-age-days age-days)
                          err (cond
                                (and worm-locked? (not exists?))
                                {:type :worm-object-expired :key key}
 
-                               (and (number? age-days) (number? expiry-days)
-                                    (< age-days expiry-days) (not exists?))
-                               {:type :premature-expiration :key key :age-days age-days :expiry-days expiry-days}
+                               (and (number? eff-max) (number? expiry-days)
+                                    (< eff-max expiry-days) (not exists?))
+                               {:type :premature-expiration :key key :age-days eff-max :expiry-days expiry-days}
 
                                (and (not worm-locked?) (number? age-days) (number? expiry-days)
                                     (>= age-days expiry-days) exists?)
@@ -232,8 +287,10 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? items) (unconfigured-ops? checks) (not expired-observed?)) :unknown
                    :else true)
+         :checked-objects (count items)
+         :expired-observed? expired-observed?
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -245,11 +302,25 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [checks (ok-ops history :tag-lifecycle-check)
+            items (mapcat (fn [op]
+                            (let [v (:value op)]
+                              (cond
+                                (:unconfigured? v) []
+                                (sequential? (:checks v)) (:checks v)
+                                :else [v])))
+                          checks)
+            expired-observed?
+            (boolean
+             (some (fn [{:keys [matches-and-filter? past-age? may-expire? exists? retagged-safe?]}]
+                     (and matches-and-filter?
+                          (or past-age? may-expire?)
+                          (not retagged-safe?)
+                          (false? exists?)))
+                   items))
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [key matches-and-filter? past-age? exists? retagged-safe?]} (:value op)
+             (for [{:keys [key matches-and-filter? past-age? may-expire? exists? retagged-safe?]} items
+                   :let [can-expire? (boolean (or past-age? may-expire?))
                          err (cond
                                (and (not matches-and-filter?) (not exists?))
                                {:type :non-matching-tag-expired :key key}
@@ -257,14 +328,19 @@
                                (and retagged-safe? (not exists?))
                                {:type :toctou-retagged-object-deleted :key key}
 
+                               (and matches-and-filter? (not can-expire?) (not exists?))
+                               {:type :premature-tag-expiration :key key}
+
                                (and matches-and-filter? past-age? (not retagged-safe?) exists?)
                                {:type :matching-tagged-object-not-expired :key key})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? items) (unconfigured-ops? checks) (not expired-observed?)) :unknown
                    :else true)
+         :checked-objects (count items)
+         :expired-observed? expired-observed?
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -493,7 +569,7 @@
           (seq blocked-puts)
           {:valid? false :errors [{:type :s3-datapath-blocked-by-notify-outage}]}
 
-          (or (nil? final-snap) (unconfigured-ops? [final-snap]))
+          (or (empty? expected) (nil? final-snap) (unconfigured-ops? [final-snap]))
           {:valid? :unknown :reason :notification-target-unconfigured}
 
           :else

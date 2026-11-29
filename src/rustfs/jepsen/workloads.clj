@@ -1,12 +1,12 @@
 (ns rustfs.jepsen.workloads
-  "Five Jepsen consistency workloads for RustFS:
+  "Core Jepsen consistency workloads for RustFS plus registry of storage,
+  enterprise, scanner, and composite suites:
     - :register  -> Knossos linearizable single-object PUT / GET / DELETE / CAS
-    - :append    -> Elle strict-serializable list-append over versioned S3 keys
-    - :versioned -> S3 bucket versioning durability & non-resurrection
-    - :multipart -> All-or-nothing multipart upload atomicity & integrity
-    - :list      -> Read-after-write & ListObjectsV2 convergence"
-  (:require [clojure.edn :as edn]
-            [clojure.string :as str]
+    - :append    -> Elle strict-serializable list-append over S3 conditional writes
+    - :versioned -> S3 bucket versioning durability, hard-delete & non-resurrection
+    - :multipart -> All-or-nothing multipart upload atomicity, abort & out-of-order parts
+    - :list      -> Read-after-write & cross-node ListObjectsV2 convergence"
+  (:require [clojure.string :as str]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
@@ -15,6 +15,7 @@
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.scanner-workloads :as swork]
+            [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]))
 
 (defn- make-node-client
@@ -55,11 +56,22 @@
     (let [key (get op :register-key key)]
       (case (:f op)
         :read
-        (try
-          (let [{:keys [body]} (s3/get-object! conn bucket key)]
-            (assoc op :type :ok :value (edn/read-string body)))
-          (catch Throwable e
-            (let [{:keys [class]} (s3/classify-exception e)]
+        ;; Keep HTTP GET separate from strict EDN parsing so HTTP 200 silent
+        ;; corruption or 0-byte truncation is recorded as an `:ok` corrupt
+        ;; sentinel (which Knossos immediately rejects) instead of being
+        ;; swallowed into a `:fail` read or misread as 404 `nil`.
+        (let [fetched (try
+                        {:ok? true :resp (s3/get-object! conn bucket key)}
+                        (catch Throwable e
+                          {:ok? false :error e}))]
+          (if (:ok? fetched)
+            (let [{:keys [body sha256]} (:resp fetched)
+                  parsed (s3/parse-strict-edn body)]
+              (if (:ok? parsed)
+                (assoc op :type :ok :value (:value parsed))
+                (assoc op :type :ok :value (assoc parsed :sha256 sha256))))
+            (let [e (:error fetched)
+                  {:keys [class]} (s3/classify-exception e)]
               (if (= class :not-found)
                 (assoc op :type :ok :value nil)
                 (handle-read-err op e)))))
@@ -90,14 +102,21 @@
               (catch Throwable e
                 (handle-write-err op e)))
             (let [observed (try
-                             (let [{:keys [body etag]} (s3/get-object! conn bucket key)]
-                               {:value (edn/read-string body) :etag etag})
+                             (let [{:keys [body etag sha256]} (s3/get-object! conn bucket key)
+                                   parsed (s3/parse-strict-edn body)]
+                               (if (:ok? parsed)
+                                 {:value (:value parsed) :etag etag}
+                                 {:corrupt? true :corrupt (assoc parsed :sha256 sha256)}))
                              (catch Throwable e
                                (let [classified (s3/classify-exception e)]
                                  (if (= :not-found (:class classified))
                                    :absent
                                    {:read-failed? true :classified classified}))))]
               (cond
+                (:corrupt? observed)
+                ;; Surface HTTP 200 payload corruption explicitly so checkers fail closed!
+                (assoc op :type :ok :value (:corrupt observed))
+
                 (= observed :absent)
                 (assoc op :type :fail :error :not-found)
 
@@ -133,7 +152,7 @@
 
   (update [this test ctx {:keys [f type value register-key] :as event}]
     (let [this' (assoc this :gen (gen/update gen test ctx event))]
-      (if (and (= :ok type) register-key)
+      (if (and (= :ok type) register-key (not (rcheck/corrupt-payload? value)))
         (assoc-in this' [:observed register-key]
                   (case f :delete nil :cas (second value) value))
         this'))))
@@ -146,10 +165,10 @@
                   (fn [_ _] {:type :invoke :f f :register-key key}))]
     {:client (RegisterClient. nil (:bucket opts) first-key)
      :warmup-generator (gen/phases
-                        (gen/once {:type :invoke :f :cas :value [nil -1] :register-probe :create})
-                        (gen/once {:type :invoke :f :cas :value [nil -2] :register-probe :conflict})
-                        (gen/once {:type :invoke :f :cas :value [-1 -3] :register-probe :replace}))
-     :generator (->RegisterGenerator (gen/mix choices) 0 {})
+                        (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -1] :register-probe :create})
+                        (gen/once {:type :invoke :f :cas :register-key first-key :value [nil -2] :register-probe :conflict})
+                        (gen/once {:type :invoke :f :cas :register-key first-key :value [-1 -3] :register-probe :replace}))
+     :generator (->RegisterGenerator (gen/mix choices) 0 {first-key -3})
      :checker (checker/compose
                {:linearizable (rcheck/linearizable-register-checker)
                 :conditional-coverage (rcheck/register-conditional-coverage-checker)
@@ -175,28 +194,47 @@
           obj-key (str "elle-k-" k)]
       (case mop
         :r
-        (try
-          (let [{:keys [body]} (s3/get-object! conn bucket obj-key)
-                parsed (edn/read-string body)]
-            (assoc op :type :ok :value [[:r k parsed]]))
-          (catch Throwable e
-            (let [{:keys [class]} (s3/classify-exception e)]
+        (let [fetched (try
+                        {:ok? true :resp (s3/get-object! conn bucket obj-key)}
+                        (catch Throwable e
+                          {:ok? false :error e}))]
+          (if (:ok? fetched)
+            (let [{:keys [body sha256]} (:resp fetched)
+                  parsed (s3/parse-strict-edn body)]
+              (if (and (:ok? parsed) (vector? (:value parsed)))
+                (assoc op :type :ok :value [[:r k (:value parsed)]])
+                (assoc op :type :ok :value [[:r k {:corrupt-body body
+                                                   :reason (or (:reason parsed) :non-vector-list)
+                                                   :sha256 sha256}]])))
+            (let [e (:error fetched)
+                  {:keys [class]} (s3/classify-exception e)]
               (if (= class :not-found)
                 (assoc op :type :ok :value [[:r k nil]])
                 (handle-read-err op e)))))
 
         :append
         (let [existing (try
-                         (let [{:keys [body etag]} (s3/get-object! conn bucket obj-key)]
-                           {:list (edn/read-string body) :etag etag})
+                         (let [{:keys [body etag sha256]} (s3/get-object! conn bucket obj-key)
+                               parsed (s3/parse-strict-edn body)]
+                           (if (and (:ok? parsed) (vector? (:value parsed)))
+                             {:list (:value parsed) :etag etag}
+                             {:corrupt? true :corrupt {:corrupt-body body
+                                                       :reason (or (:reason parsed) :non-vector-list)
+                                                       :sha256 sha256}}))
                          (catch Throwable e
                            (let [classified (s3/classify-exception e)]
                              (if (= :not-found (:class classified))
                                :absent
                                {:read-failed? true :classified classified}))))]
-          (if (:read-failed? existing)
+          (cond
+            (:corrupt? existing)
+            (assoc op :type :ok :value [[:r k (:corrupt existing)]])
+
+            (:read-failed? existing)
             (let [{:keys [class status code message]} (:classified existing)]
               (assoc op :type :fail :error [:append-read-not-attempted class status code message]))
+
+            :else
             (try
               (if (= existing :absent)
                 (s3/put-object! conn bucket obj-key (pr-str [v]) :if-none-match "*")
@@ -220,10 +258,11 @@
      :generator (gen/mix [r a])
      :checker (checker/compose
                {:elle (rcheck/elle-append-checker)
+                :coverage (rcheck/append-coverage-checker)
                 :conditional (rcheck/conditional-write-checker :txn)})}))
 
 ;; ---------------------------------------------------------------------------
-;; 3. S3 Bucket Versioning Durability Workload
+;; 3. S3 Bucket Versioning Durability & Hard-Delete Workload
 ;; ---------------------------------------------------------------------------
 
 (defrecord VersionedClient [conn bucket recorded]
@@ -244,13 +283,13 @@
         (try
           (let [{:keys [version-id sha256]} (s3/put-object! conn bucket key body)]
             (when version-id
-              (swap! recorded conj {:key key :version-id version-id :sha256 sha256}))
+              (swap! recorded update :versions conj {:key key :version-id version-id :sha256 sha256}))
             (assoc op :type :ok :value {:key key :version-id version-id :sha256 sha256}))
           (catch Throwable e
             (handle-write-err op e))))
 
       :get-version
-      (if-let [sample (when-let [items (seq @recorded)] (rand-nth items))]
+      (if-let [sample (when-let [items (seq (:versions @recorded))] (rand-nth items))]
         (try
           (let [{:keys [sha256]} (s3/get-object! conn bucket (:key sample)
                                                  :version-id (:version-id sample))]
@@ -272,10 +311,25 @@
           (try
             (let [{:keys [version-id delete-marker?]}
                   (s3/delete-object! conn bucket k)]
+              (when (and delete-marker? version-id)
+                (swap! recorded update :markers conj {:key k :version-id version-id}))
               (assoc op :type :ok
                      :value {:key k
                              :version-id version-id
                              :delete-marker? (boolean delete-marker?)}))
+            (catch Throwable e
+              (handle-write-err op e)))))
+
+      :delete-version
+      ;; Hard-delete either an older recorded version or a delete marker (testing
+      ;; both permanent version removal non-resurrection and delete-marker removal).
+      (let [k (get-in op [:value :key])
+            vid (get-in op [:value :version-id])]
+        (if (or (str/blank? k) (str/blank? vid))
+          (assoc op :type :fail :error :no-recorded-versions-yet)
+          (try
+            (s3/delete-object! conn bucket k :version-id vid)
+            (assoc op :type :ok :value {:key k :version-id vid})
             (catch Throwable e
               (handle-write-err op e)))))
 
@@ -305,7 +359,7 @@
 
 (defn versioned-workload
   [opts]
-  (let [recorded (atom [])
+  (let [recorded (atom {:versions [] :markers []})
         seq-id (atom 0)
         key-count (:key-count opts 4)
         put-gen (fn [_ _]
@@ -314,20 +368,27 @@
                     {:type :invoke :f :put-version :value {:key k :body (str "rustfs-version-" n)}}))
         get-gen (fn [_ _] {:type :invoke :f :get-version})
         del-gen (fn [_ _]
-                  (let [sample (when-let [items (seq @recorded)] (rand-nth items))]
-                    {:type :invoke :f :delete-marker :value {:key (:key sample)}}))]
+                  (let [sample (when-let [items (seq (:versions @recorded))] (rand-nth items))]
+                    {:type :invoke :f :delete-marker :value {:key (:key sample)}}))
+        hard-del-gen (fn [_ _]
+                       (let [{:keys [versions markers]} @recorded
+                             pool (concat (when (> (count versions) 3) (butlast versions)) markers)
+                             sample (when (seq pool) (rand-nth (vec pool)))]
+                         {:type :invoke :f :delete-version
+                          :value {:key (:key sample) :version-id (:version-id sample)}}))]
     {:client (VersionedClient. nil (:bucket opts) recorded)
-     :generator (gen/mix [put-gen put-gen get-gen del-gen])
-     :final-generator (concat [{:type :invoke :f :final-list-versions}]
+     :generator (gen/mix [put-gen put-gen put-gen get-gen del-gen hard-del-gen])
+     :final-generator (concat [(gen/each-node (gen/once {:type :invoke :f :final-list-versions}))]
                               (map (fn [i]
-                                     {:type :invoke
-                                      :f :final-get-current
-                                      :value {:key (str "ver-" i)}})
+                                     (gen/each-node
+                                      (gen/once {:type :invoke
+                                                 :f :final-get-current
+                                                 :value {:key (str "ver-" i)}})))
                                    (range key-count)))
      :checker (rcheck/versioned-checker)}))
 
 ;; ---------------------------------------------------------------------------
-;; 4. Multipart Upload Atomicity Workload
+;; 4. Multipart Upload Atomicity, Explicit Abort & Out-of-Order Parts Workload
 ;; ---------------------------------------------------------------------------
 
 (defrecord MultipartClient [conn bucket]
@@ -344,7 +405,7 @@
   (invoke! [_ _test op]
     (case (:f op)
       :complete-multipart
-      (let [{:keys [key seed part1-size part2-size]} (:value op)
+      (let [{:keys [key seed part1-size part2-size reverse-order?]} (:value op)
             p1 (s3/multipart-part-bytes seed 1 part1-size)
             p2 (s3/multipart-part-bytes seed 2 part2-size)
             upload-id (atom nil)
@@ -352,8 +413,13 @@
         (try
           (let [uid (s3/create-multipart! conn bucket key)
                 _ (reset! upload-id uid)
-                r1 (s3/upload-part! conn bucket key uid 1 p1)
-                r2 (s3/upload-part! conn bucket key uid 2 p2)]
+                ;; Exercise out-of-order part uploads (Part 2 before Part 1) on odd seeds
+                [r1 r2] (if reverse-order?
+                          (let [u2 (s3/upload-part! conn bucket key uid 2 p2)
+                                u1 (s3/upload-part! conn bucket key uid 1 p1)]
+                            [u1 u2])
+                          [(s3/upload-part! conn bucket key uid 1 p1)
+                           (s3/upload-part! conn bucket key uid 2 p2)])]
             (reset! complete-attempted? true)
             (let [res (s3/complete-multipart! conn bucket key uid [r1 r2])]
               (assoc op :type :ok :value (merge (:value op) res))))
@@ -372,6 +438,21 @@
                 (assoc op :type :fail :error [:multipart-before-complete cls
                                               (:status classified) (:code classified)
                                               (:message classified)]))))))
+
+      :abort-multipart
+      ;; Upload real parts (targeting a live key!) then explicitly AbortMultipartUpload
+      ;; to verify aborted assemblies never become visible and never clobber existing data.
+      (let [{:keys [key seed part1-size part2-size]} (:value op)
+            p1 (s3/multipart-part-bytes seed 1 part1-size)
+            p2 (s3/multipart-part-bytes seed 2 part2-size)]
+        (try
+          (let [uid (s3/create-multipart! conn bucket key)]
+            (s3/upload-part! conn bucket key uid 1 p1)
+            (s3/upload-part! conn bucket key uid 2 p2)
+            (s3/abort-multipart! conn bucket key uid)
+            (assoc op :type :ok :value (assoc (:value op) :upload-id uid :aborted? true)))
+          (catch Throwable e
+            (handle-write-err op e))))
 
       (:get-object :final-get)
       (let [k (get-in op [:value :key])]
@@ -396,32 +477,36 @@
         ;; does not store multi-megabyte payloads.
         part1-size (max s3/s3-min-part-size (:multipart-part-bytes opts s3/s3-min-part-size))
         part2-size 1024
-        mp-gen (fn [_ _]
-                 (let [n (swap! seq-id inc)
-                       k (str "mp-" (mod n key-count))
+        mk-val (fn [n]
+                 (let [k (str "mp-" (mod n key-count))
                        expected (s3/sha256-hex-chunks
                                  [(s3/multipart-part-bytes n 1 part1-size)
                                   (s3/multipart-part-bytes n 2 part2-size)])]
-                   {:type :invoke
-                    :f :complete-multipart
-                    :value {:key k
-                            :seed n
-                            :part1-size part1-size
-                            :part2-size part2-size
-                            :expected-sha256 expected}}))
+                   {:key k
+                    :seed n
+                    :part1-size part1-size
+                    :part2-size part2-size
+                    :reverse-order? (odd? n)
+                    :expected-sha256 expected}))
+        mp-gen (fn [_ _]
+                 {:type :invoke :f :complete-multipart :value (mk-val (swap! seq-id inc))})
+        abort-gen (fn [_ _]
+                    {:type :invoke :f :abort-multipart :value (mk-val (swap! seq-id inc))})
         get-gen (fn [_ _]
                   {:type :invoke
                    :f :get-object
                    :value {:key (str "mp-" (rand-int key-count))}})
-        final-gen (map (fn [i] {:type :invoke :f :final-get :value {:key (str "mp-" i)}})
+        final-gen (map (fn [i]
+                         (gen/each-node
+                          (gen/once {:type :invoke :f :final-get :value {:key (str "mp-" i)}})))
                        (range key-count))]
     {:client (MultipartClient. nil (:bucket opts))
-     :generator (gen/mix [mp-gen get-gen])
+     :generator (gen/mix [mp-gen mp-gen abort-gen get-gen get-gen])
      :final-generator final-gen
      :checker (rcheck/multipart-checker)}))
 
 ;; ---------------------------------------------------------------------------
-;; 5. Read-After-Write & ListObjectsV2 Convergence Workload
+;; 5. Read-After-Write & Cross-Node ListObjectsV2 Convergence Workload
 ;; ---------------------------------------------------------------------------
 
 (defrecord ListClient [conn bucket]
@@ -453,6 +538,13 @@
           (catch Throwable e
             (handle-write-err op e))))
 
+      :mid-list
+      (try
+        (let [items (s3/list-objects! conn bucket :prefix "list-")]
+          (assoc op :type :ok :value {:count (count items)}))
+        (catch Throwable e
+          (handle-read-err op e)))
+
       :final-list
       (try
         (let [items (s3/list-objects! conn bucket :prefix "list-")]
@@ -466,17 +558,24 @@
 (defn list-workload
   [opts]
   (let [seq-id (atom 0)
+        key-pool (max 16 (* 4 (:key-count opts 4)))
+        ;; Exercise nested directory prefixes, key overwrites, and delete-then-recreate!
+        key-for (fn [idx] (str "list-d" (mod idx 4) "/k-" idx))
         put-gen (fn [_ _]
                   (let [n (swap! seq-id inc)
-                        k (str "list-k-" n)]
+                        ;; Mix fresh keys with overwrites / delete-recreates on bounded pool
+                        idx (if (zero? (mod n 3)) (inc (rand-int key-pool)) n)
+                        k (key-for idx)]
                     {:type :invoke :f :put :value {:key k :body (str "payload-" n)}}))
         del-gen (fn [_ _]
                   (let [max-n @seq-id
-                        k (str "list-k-" (if (pos? max-n) (inc (rand-int max-n)) 1))]
-                    {:type :invoke :f :delete :value {:key k}}))]
+                        idx (if (pos? max-n) (inc (rand-int (min max-n key-pool))) 1)
+                        k (key-for idx)]
+                    {:type :invoke :f :delete :value {:key k}}))
+        mid-list-gen (fn [_ _] {:type :invoke :f :mid-list})]
     {:client (ListClient. nil (:bucket opts))
-     :generator (gen/mix [put-gen put-gen del-gen])
-     :final-generator (gen/once {:type :invoke :f :final-list})
+     :generator (gen/mix [put-gen put-gen put-gen del-gen mid-list-gen])
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :final-list}))
      :checker (rcheck/list-consistency-checker)}))
 
 (def core-workloads
@@ -486,6 +585,8 @@
    :multipart multipart-workload
    :list list-workload})
 
+(def storage-workloads stwork/storage-workloads)
+
 (def enterprise-workloads ework/enterprise-workloads)
 
 (def scanner-workloads swork/scanner-workloads)
@@ -493,4 +594,4 @@
 (def composite-workloads cwork/composite-workloads)
 
 (def workloads
-  (merge core-workloads enterprise-workloads scanner-workloads composite-workloads))
+  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads))
