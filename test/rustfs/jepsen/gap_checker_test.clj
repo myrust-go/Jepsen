@@ -1,9 +1,12 @@
 (ns rustfs.jepsen.gap-checker-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
             [jepsen.checker :as checker]
             [jepsen.history :as h]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.gap-checkers :as g]
-            [rustfs.jepsen.workloads :as workloads]))
+            [rustfs.jepsen.workloads :as workloads])
+  (:import [java.time Instant]))
 
 (defn- hist [ops]
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000)} op)) ops)))
@@ -13,6 +16,16 @@
 
 (defn- verdict [chk ops]
   (checker/check chk nil (hist ops) {}))
+
+(deftest presign-preserves-slashes-in-the-object-key
+  (let [url (admin/presign-get-url {:endpoint "http://n1:9000"
+                                    :bucket "jepsen"
+                                    :key "pre/get"
+                                    :access-key "rustfsadmin"
+                                    :secret-key "rustfsadmin"
+                                    :instant Instant/EPOCH})]
+    (is (str/includes? url "/jepsen/pre/get?"))
+    (is (not (str/includes? url "pre%2Fget")))))
 
 (deftest gap-workloads-are-registered
   (is (= 20 (count workloads/gap-workloads)))

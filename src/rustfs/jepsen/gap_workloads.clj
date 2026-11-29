@@ -62,6 +62,11 @@
 (defn- b64url [^bytes bs]
   (.encodeToString (.withoutPadding (Base64/getUrlEncoder)) bs))
 
+(defn- b64-std
+  "Standard Base64 with padding. S3 POST policies are not URL-safe."
+  [^bytes bs]
+  (.encodeToString (Base64/getEncoder) bs))
+
 (defn- unsigned [^java.math.BigInteger n]
   (let [raw (.toByteArray n)]
     (if (and (> (alength raw) 1) (zero? (aget raw 0)))
@@ -116,7 +121,7 @@
   (let [{:keys [amz day]} (now-stamp)
         credential (str access-key "/" day "/us-east-1/s3/aws4_request")
         policy (post-policy bucket (str/replace key #"/[^/]*$" "/") credential amz extra-conditions)
-        policy-b64 (b64url (.getBytes policy StandardCharsets/UTF_8))
+        policy-b64 (b64-std (.getBytes policy StandardCharsets/UTF_8))
         sig (if bad-signature?
               "0000000000000000000000000000000000000000000000000000000000000000"
               (admin/sign-s3-post-policy secret-key day "us-east-1" policy-b64))
@@ -179,19 +184,16 @@
      :body (:body resp)}))
 
 (defn- ready-with-zero-drives?
+  "True when this endpoint answers storage info and reports no online drives,
+  or every drive offline. A node that does not answer is not ready."
   [http test endpoint]
   (let [info (storage-offline http test endpoint)
-        up? (try
-              (let [c (node-client test (last (str/split endpoint #"://")))]
-                ;; endpoint is http://host:port; node-client wants a node name.
-                nil)
-              (catch Throwable _ nil))]
+        drives (:drives (get topo/topologies (:topology test)))]
     (boolean (and (<= 200 (:status info) 299)
                   (or (and (number? (:online info)) (zero? (:online info)))
                       (and (number? (:offline info))
                            (pos? (:offline info))
-                           (= (:offline info)
-                              (:drives (get topo/topologies (:topology test))))))))))
+                           (= (:offline info) drives)))))))
 
 (defn- term-node! [test node]
   (c/on-nodes test [node]
@@ -451,7 +453,9 @@
                               "kill -9 $(cat " rdb/pid-file ") 2>/dev/null || true; exit 0; fi; "
                               "sleep 0.2; done; exit 0"))
                   (restart-node! test victim)
-                  (let [served? (try
+                  (try (rdb/wait-ready! test victim) (catch Throwable _))
+                  (let [zero? (ready-with-zero-drives? http test (topo/endpoint-url victim (:s3-port test)))
+                        served? (try
                                   (rdb/wait-ready! test peer)
                                   (let [c (node-client test peer)]
                                     (try
@@ -461,7 +465,7 @@
                                       (finally (s3/close-client! c))))
                                   (catch Throwable _ false))]
                     {:exercised? true
-                     :ready-with-zero-drives? false
+                     :ready-with-zero-drives? zero?
                      :poisoned? (not served?)})
                   (catch Throwable e
                     {:exercised? true :poisoned? true :error (.getMessage e)}))]
@@ -562,9 +566,10 @@
         node (first (:nodes test))]
     (if (str/blank? (str alt))
       {:unconfigured? true :reason :alt-binary-required}
-      (let [port 9100
-            data "/var/lib/rustfs-alt/data1"
-            ready? (try
+      (try
+        (let [port 9100
+              data "/var/lib/rustfs-alt/data1"
+              ready? (try
                      (c/on-nodes test [node]
                                  (fn [_ _]
                                    (c/su
@@ -637,7 +642,19 @@
                       {:unconfigured? false
                        :delete-converged? (boolean seen)
                        :target-state (if seen :delete-marker :missing)}))))
-              (finally (admin/close-http-client! http)))))))))
+              (finally (admin/close-http-client! http))))))
+        (finally
+          (try
+            (c/on-nodes test [node]
+                        (fn [_ _]
+                          (c/su
+                           (c/exec :bash :-c
+                                   (str "ssd=$(command -v start-stop-daemon || echo /usr/sbin/start-stop-daemon); "
+                                        "if [ -f " rdb/sidecar-pidfile " ]; then "
+                                        "\"$ssd\" --stop --oknodo --retry TERM/5/KILL/5 "
+                                        "--pidfile " rdb/sidecar-pidfile " --exec " rdb/sidecar-binary " || true; "
+                                        "rm -f " rdb/sidecar-pidfile "; fi")))))
+            (catch Throwable _)))))))
 
 (defn- iceberg-request [http test endpoint method path body]
   (admin/admin-request! {:http http :endpoint endpoint :method method :path path

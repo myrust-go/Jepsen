@@ -377,7 +377,10 @@
           worm (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :fifo :used-bytes 900 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? true}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil over {}))))
-      (is (false? (:valid? (checker/check chk nil worm {}))))))
+      (is (false? (:valid? (checker/check chk nil worm {}))))
+      (let [release-missing (mk-history [{:process 0 :type :ok :f :quota-check :value {:bucket "b" :mode :hard :used-bytes 800 :limit-bytes 1000 :leaked-bytes 0 :worm-evicted? false}}
+                                         {:process 0 :type :ok :f :quota-release :value {:unconfigured? true :reason :quota-stats-unavailable}}])]
+        (is (= :unknown (:valid? (checker/check chk nil release-missing {})))))))
 
   (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
     (let [chk (ec/on-demand-migration-checker)

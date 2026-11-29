@@ -159,15 +159,26 @@
   (hex-bytes (hmac-sha256 (sigv4-derive-key-bytes secret-key date-stamp region "s3")
                           (str policy-b64))))
 
+(defn- encode-s3-path-segment
+  "URI-encode one S3 key segment. Slashes between segments stay literal."
+  [segment]
+  (-> (URLEncoder/encode (str segment) StandardCharsets/UTF_8)
+      (str/replace "+" "%20")
+      (str/replace "*" "%2A")
+      (str/replace "%7E" "~")))
+
 (defn presign-get-url
   "Build a path-style SigV4 query-string presigned URL.
   `method` is GET or PUT. `instant` is the `X-Amz-Date` instant; skew it to
-  exercise date checks."
+  exercise date checks. `/` inside `key` separates path segments and is not encoded."
   [{:keys [endpoint bucket key access-key secret-key region expires-sec instant method]
     :or {region "us-east-1" expires-sec 900 method "GET"}}]
-  (let [^URI base (URI/create (str (str/replace endpoint #"/$" "")
+  (let [key-path (->> (str/split (str key) #"/" -1)
+                      (map encode-s3-path-segment)
+                      (str/join "/"))
+        ^URI base (URI/create (str (str/replace endpoint #"/$" "")
                                    "/" bucket "/"
-                                   (URLEncoder/encode (str key) StandardCharsets/UTF_8)))
+                                   key-path))
         ^ZonedDateTime zdt (.atZone ^Instant (or instant (Instant/now)) ZoneOffset/UTC)
         amz-date (.format amz-date-fmt zdt)
         date-stamp (.format date-stamp-fmt zdt)

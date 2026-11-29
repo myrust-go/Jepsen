@@ -740,8 +740,8 @@
                  :timeouts (get-in op [:value :timeouts])})))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
-                   (empty? releases) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks)
+                       (empty? releases) (unconfigured-ops? releases)) :unknown
                    :else true)
          :release-observed? (boolean (seq releases))
          :errors errors}))))
