@@ -2,7 +2,8 @@
   "Checkers for the gap workloads that the core/storage/enterprise suites did
   not close. A missing observation is `:unknown`. A violated invariant is
   false. Nothing here turns a missing fault or a missing fixture into a pass."
-  (:require [jepsen.checker :as checker]))
+  (:require [jepsen.checker :as checker]
+            [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-values
   [history f]
@@ -49,7 +50,10 @@
                            :op (:op r) :status (:status r)})]
                 {:valid? (cond
                            (seq bad) false
-                           (empty? reads) :unknown
+                           (not= #{:get :range}
+                                 (set (for [{:keys [op status]} reads
+                                            :when (and (integer? status) (<= 400 status 599))]
+                                        op))) :unknown
                            :else true)
                  :parity parity
                  :reads (count reads)
@@ -113,28 +117,31 @@
   default GET is absent (#9713)."
   []
   (reify checker/Checker
-    (check [_ _ history _]
-      (let [samples (ok-values history :suspended-versioning)]
-        (if (empty? samples)
-          {:valid? :unknown :reason :suspended-versioning-not-run}
-          (let [errors (for [s samples
-                             :let [err (cond
-                                         (:get-found? s)
-                                         {:type :suspended-delete-left-newer-version
-                                          :endpoint (:endpoint s)
-                                          :version-id (:current-version-id s)}
-
-                                         (not (:latest-is-delete-marker? s))
-                                         {:type :suspended-latest-is-not-delete-marker
-                                          :endpoint (:endpoint s)}
-
-                                         (and (contains? s :single-latest?) (not (:single-latest? s)))
-                                         {:type :suspended-multiple-latest :endpoint (:endpoint s)})]
-                             :when err]
-                         err)]
-            {:valid? (if (seq errors) false true)
-             :observations (count samples)
-             :errors (vec errors)}))))))
+    (check [_ test history _]
+      (let [writes (ok-values history :suspended-versioning)
+            finals (ok-values history :suspended-read)
+            samples (concat writes finals)
+            expected (set (map #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test)))
+            observed (set (keep :endpoint finals))
+            missing (remove observed expected)
+            errors (for [s samples
+                         :let [type (cond
+                                      (#{200 206} (:get-status s)) :suspended-delete-left-newer-version
+                                      (false? (:latest-is-delete-marker? s)) :suspended-latest-is-not-delete-marker
+                                      (false? (:single-latest? s)) :suspended-multiple-latest)]
+                         :when type]
+                     {:type type :endpoint (:endpoint s) :version-id (:current-version-id s)})]
+        {:valid? (cond
+                   (empty? writes) :unknown
+                   (seq errors) false
+                   (or (empty? finals) (seq missing)
+                       (not-every? #(and (= 404 (:get-status %))
+                                         (:single-latest? %) (:latest-is-delete-marker? %))
+                                   samples)) :unknown
+                   :else true)
+         :observations (count samples)
+         :missing-endpoints (vec missing)
+         :errors (vec errors)}))))
 
 (defn memory-bound-checker
   "RSS after multipart create/complete/abort/delete must come back near the
@@ -145,11 +152,11 @@
       (let [sample (last (ok-values history :memory-bound))]
         (cond
           (or (nil? sample)
-              (not (number? (:baseline-rss sample)))
-              (not (number? (:reclaim-rss sample))))
+              (not (pos-int? (:baseline-rss sample)))
+              (not (pos-int? (:reclaim-rss sample))))
           {:valid? :unknown :reason :rss-samples-missing}
 
-          (< (count (:samples sample)) 3)
+          (< (count (filter #(pos-int? (:rss %)) (:samples sample))) 3)
           {:valid? :unknown :reason :rss-window-too-short :samples (count (:samples sample))}
 
           :else
@@ -319,38 +326,47 @@
       (let [sample (last (ok-values history :list-pressure))]
         (if (nil? sample)
           {:valid? :unknown :reason :list-pressure-not-run}
-          (let [errors (cond-> []
-                         (= 503 (:status sample))
-                         (conj {:type :list-objects-503 :requested (:requested sample)})
+          (let [{:keys [requested listed status duplicate? keys-match?]} sample
+                errors (cond-> []
+                         (and (integer? status) (not= 200 status))
+                         (conj {:type (if (= 503 status) :list-objects-503 :list-objects-rejected)
+                                :status status})
 
-                         (:duplicate? sample)
+                         duplicate?
                          (conj {:type :list-duplicate-keys})
 
-                         (and (number? (:listed sample)) (number? (:requested sample))
-                              (not= (:listed sample) (:requested sample)))
-                         (conj {:type :list-key-count-mismatch
-                                :requested (:requested sample) :listed (:listed sample)}))]
-            {:valid? (if (seq errors) false true)
-             :requested (:requested sample)
-             :listed (:listed sample)
-             :latency-ms (:latency-ms sample)
-             :closes-9395? (and (number? (:requested sample)) (>= (:requested sample) 622000))
+                         (false? keys-match?)
+                         (conj {:type :list-seeded-keys-mismatch})
+
+                         (and (integer? listed) (integer? requested) (not= listed requested))
+                         (conj {:type :list-key-count-mismatch :requested requested :listed listed}))
+                valid? (cond
+                         (seq errors) false
+                         (and (= 200 status) (pos-int? requested) (= requested listed)
+                              (false? duplicate?) (true? keys-match?)) true
+                         :else :unknown)]
+            {:valid? valid?
+             :requested requested :listed listed :latency-ms (:latency-ms sample)
+             :closes-9395? (boolean (and (true? valid?) (>= requested 622000)))
              :errors errors}))))))
 
-(defn rolling-upgrade-checker
+(defn rolling-binary-swap-checker
   []
   (reify checker/Checker
     (check [_ _ history _]
-      (let [sample (last (ok-values history :rolling-upgrade))]
+      (let [sample (last (ok-values history :rolling-binary-swap))]
         (cond
           (or (nil? sample) (:unconfigured? sample))
           {:valid? :unknown :reason (or (:reason sample) :alt-binary-required)}
 
-          (not (:readable? sample))
-          {:valid? false :errors [{:type :rolling-upgrade-lost-or-corrupt-object}]}
-
           (not (:upgraded? sample))
           {:valid? :unknown :reason :binary-was-not-replaced}
+
+          (nil? (:readable? sample))
+          {:valid? :unknown :reason :marker-not-observed}
+
+          (not (:readable? sample))
+          {:valid? false :errors [{:type :rolling-binary-swap-lost-or-corrupt-object}]}
 
           :else {:valid? true :node (:node sample)})))))
 
@@ -384,6 +400,9 @@
         (cond
           (or (nil? sample) (:unconfigured? sample))
           {:valid? :unknown :reason (or (:reason sample) :catalog-unavailable)}
+
+          (not (true? (:manifest-fixture-verified? sample)))
+          {:valid? :unknown :reason :iceberg-manifest-fixture-required}
 
           (:empty-overwrite-accepted? sample)
           {:valid? false :errors [{:type :empty-overwrite-accepted}]}
@@ -457,24 +476,44 @@
           :else {:valid? true})))))
 
 (defn pool-hot-reload-checker
-  "A reload API that returns success must keep the main PID and keep listings
-  coherent. No such API is `:unknown`, not a pass."
+  "Qualify an externally staged pool expansion only when the reload response
+  records an actual change and the endpoint keeps its PID and object listing."
   []
   (reify checker/Checker
     (check [_ _ history _]
-      (let [sample (last (ok-values history :hot-reload))]
+      (let [sample (last (ok-values history :hot-reload))
+            status (:api-status sample)
+            reload (:reload sample)
+            before (get reload "previousPoolCount")
+            after (get reload "newPoolCount")
+            old-gen (get reload "previousGeneration")
+            new-gen (get reload "newGeneration")
+            pids [(:pid-before sample) (:pid-after sample)]]
         (cond
-          (or (nil? sample) (not (:api-accepted? sample)))
-          {:valid? :unknown :reason :hot-reload-api-absent :status (:api-status sample)}
+          (not (and (integer? status) (<= 200 status 299)
+                    (true? (get reload "reloaded"))))
+          {:valid? :unknown :reason :pool-reload-not-observed :status status}
 
-          (:pid-changed? sample)
-          {:valid? false :errors [{:type :hot-reload-restarted-main-pid
-                                   :before (:pid-before sample) :after (:pid-after sample)}]}
+          (not (and (integer? before) (integer? after) (< 0 before after)
+                    (integer? old-gen) (integer? new-gen) (< old-gen new-gen)))
+          {:valid? :unknown :reason :pool-expansion-not-observed}
 
-          (not (:list-ok? sample))
+          (false? (get reload "zeroDowntime"))
+          {:valid? false :errors [{:type :reload-reported-downtime}]}
+
+          (false? (:list-ok? sample))
           {:valid? false :errors [{:type :hot-reload-list-diverged}]}
 
-          :else {:valid? true :pid (:pid-after sample)})))))
+          (not-every? #(re-matches #"[1-9][0-9]*" (str %)) pids)
+          {:valid? :unknown :reason :pid-not-observed}
+
+          (not= (first pids) (last pids))
+          {:valid? false :errors [{:type :hot-reload-restarted-main-pid :pids pids}]}
+
+          (and (true? (get reload "zeroDowntime")) (true? (:list-ok? sample)))
+          {:valid? true :pid (:pid-after sample)}
+
+          :else {:valid? :unknown :reason :incomplete-reload-evidence})))))
 
 (defn copy-object-checker
   []

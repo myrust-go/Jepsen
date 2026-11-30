@@ -165,7 +165,7 @@
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
     :default nil]
 
-   [nil "--alt-binary PATH" "Second Linux rustfs binary for rolling-upgrade and mixed-version-replication (for example 1.0.3 beside 1.0.7)."
+   [nil "--alt-binary PATH" "Second Linux rustfs binary for rolling-binary-swap and mixed-version-replication (for example 1.0.3 beside 1.0.7)."
     :default nil]
 
    [nil "--list-object-count N" "Objects seeded by list-pressure. 622000 is the #9395 scale; the default is a smaller live sample."

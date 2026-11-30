@@ -715,7 +715,7 @@
               (for [op (concat checks releases)
                     :when (not (get-in op [:value :unconfigured?]))
                     :let [{:keys [bucket mode used-bytes limit-bytes leaked-bytes worm-evicted?
-                                  put-ok? live-bytes payload-bytes]} (:value op)
+                                  put-ok? put-code live-bytes payload-bytes]} (:value op)
                           err (cond
                                 (and (number? used-bytes) (number? limit-bytes) (> used-bytes limit-bytes))
                                 {:type :quota-limit-exceeded :bucket bucket :mode mode :used used-bytes :limit limit-bytes}
@@ -726,7 +726,7 @@
                                 (true? worm-evicted?)
                                 {:type :fifo-evicted-worm-object :bucket bucket}
 
-                                (and (false? put-ok?)
+                                (and (false? put-ok?) (#{"QuotaExceeded" "BucketQuotaExceeded" "XMinioAdminBucketQuotaExceeded"} put-code)
                                      (number? live-bytes) (number? limit-bytes) (number? payload-bytes)
                                      (<= (+ live-bytes payload-bytes) limit-bytes))
                                 {:type :quota-delete-did-not-free-bytes
@@ -741,7 +741,15 @@
         {:valid? (cond
                    (seq errors) false
                    (or (empty? checks) (unconfigured-ops? checks)
-                       (empty? releases) (unconfigured-ops? releases)) :unknown
+                       (empty? releases) (unconfigured-ops? releases)
+                       (not-every? #(and (pos-int? (get-in % [:value :deleted-bytes]))
+                                         (true? (get-in % [:value :put-ok?]))) releases)
+                       (empty? bursts)
+                       (not-every? (fn [op]
+                                     (let [{:keys [attempts ok timeouts]} (:value op)]
+                                       (and (pos-int? attempts) (>= attempts 4)
+                                            (pos-int? ok) (nat-int? timeouts)
+                                            (= attempts (+ ok timeouts))))) bursts)) :unknown
                    :else true)
          :release-observed? (boolean (seq releases))
          :errors errors}))))

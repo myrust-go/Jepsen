@@ -446,28 +446,27 @@
         (try
           (let [attempts 8
                 payload "quota-burst"
-                outcomes (mapv (fn [i]
-                                 (let [c (node-client test node)
-                                       k (str "q-burst-" i "-" (System/nanoTime))]
-                                   (try
-                                     (s3/put-object! c bucket k payload)
-                                     {:ok? true}
-                                     (catch Throwable e
-                                       (let [{:keys [status code message]} (s3/classify-exception e)
-                                             text (str code " " message)]
-                                         {:ok? false
-                                          :lock-timeout? (or (= status 503)
-                                                             (str/includes? text "namespace_lock_timeout")
-                                                             (str/includes? text "SlowDown"))}))
-                                     (finally (s3/close-client! c)))))
-                               (range attempts))
-                timeouts (count (filter :lock-timeout? outcomes))]
+                start (promise)
+                workers (mapv (fn [i]
+                                (future
+                                  @start
+                                  (try
+                                    (s3/put-object! conn bucket (str "q-burst-" i) payload)
+                                    :ok
+                                    (catch Exception e
+                                      (let [{:keys [code message]} (s3/classify-exception e)]
+                                        (if (str/includes? (str code " " message) "namespace_lock_timeout")
+                                          :lock-timeout
+                                          :other-error))))))
+                              (range attempts))
+                _ (deliver start true)
+                outcomes (mapv deref workers)
+                timeouts (count (filter #{:lock-timeout} outcomes))]
             (assoc op :type :ok
                    :value {:attempts attempts
                            :timeouts timeouts
-                           :ok (count (filter :ok? outcomes))
-                           :systematic-lock-timeout? (and (>= attempts 4)
-                                                          (>= timeouts (quot attempts 2)))}))
+                           :ok (count (filter #{:ok} outcomes))
+                           :systematic-lock-timeout? (> (* 2 timeouts) attempts)}))
           (catch Throwable e
             (read-err op e)))
 
@@ -476,8 +475,7 @@
           (let [payload "freed"
                 payload-bytes (count payload)
                 listed (s3/list-objects! conn bucket)
-                _ (doseq [obj listed]
-                    (try (s3/delete-object! conn bucket (:key obj)) (catch Throwable _)))
+                _ (doseq [obj listed] (s3/delete-object! conn bucket (:key obj)))
                 stats-resp (admin/get-bucket-quota-stats! {:http http
                                                            :endpoint endpoint
                                                            :bucket bucket
@@ -497,6 +495,7 @@
                      :value {:bucket bucket
                              :mode :hard
                              :limit-bytes limit-bytes
+                             :deleted-bytes (reduce + 0 (map :size listed))
                              :live-bytes live
                              :reported-used-bytes reported
                              :leaked-bytes (max 0 (- reported live))
@@ -1109,8 +1108,8 @@
          :final-op :quota-check)
         (assoc :final-generator
                (gen/phases
-                (gen/once {:type :invoke :f :quota-concurrency})
                 (gen/once {:type :invoke :f :quota-release})
+                (gen/once {:type :invoke :f :quota-concurrency})
                 (gen/once {:type :invoke :f :quota-check}))))))
 
 (defn on-demand-migration-workload [opts]

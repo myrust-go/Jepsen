@@ -158,10 +158,8 @@
 (defn- rss-kb!
   [test node]
   (let [raw (bash! test node
-                   (str "if [ -f " rdb/pid-file " ]; then "
-                        "ps -o rss= -p $(cat " rdb/pid-file ") 2>/dev/null || echo 0; "
-                        "else echo 0; fi"))]
-    (try (Long/parseLong (str/trim raw)) (catch Throwable _ 0))))
+                   (str "ps -o rss= -p $(cat " rdb/pid-file " 2>/dev/null) 2>/dev/null || true"))]
+    (parse-long raw)))
 
 (defn- pid!
   [test node]
@@ -299,6 +297,12 @@
      :latest-is-delete-marker? (boolean (and (= 1 (count latest)) (:delete-marker? (first latest))))
      :current-version-id (:version-id (first latest))}))
 
+(defn- suspended-read [conn bucket endpoint]
+  (let [listing (s3/list-versions! conn bucket :prefix "sv/")
+        read (read-status conn bucket "sv/key")]
+    (merge {:endpoint endpoint :get-status (:status read)}
+           (latest-delete-marker? listing "sv/key"))))
+
 (defn- probe-suspended [conn bucket endpoint]
   (s3/put-bucket-versioning! conn bucket :enabled)
   (s3/put-object! conn bucket "sv/key" "v1")
@@ -307,10 +311,7 @@
   (s3/delete-object! conn bucket "sv/key")
   (s3/put-object! conn bucket "sv/key" "null-b")
   (s3/delete-object! conn bucket "sv/key")
-  (let [listing (s3/list-versions! conn bucket :prefix "sv/")
-        got (try (s3/get-object! conn bucket "sv/key") {:found? true} (catch Throwable _ {:found? false}))]
-    (merge {:endpoint endpoint :get-found? (:found? got)}
-           (latest-delete-marker? listing "sv/key"))))
+  (suspended-read conn bucket endpoint))
 
 (defn- one-multipart-cycle! [conn bucket key]
   (let [id (s3/create-multipart! conn bucket key)
@@ -335,7 +336,7 @@
           all (swap! samples conj {:t (- (System/currentTimeMillis) t0) :rss reclaim :phase :after-reclaim})]
       {:baseline-rss baseline
        :reclaim-rss reclaim
-       :peak-rss (apply max (map :rss all))
+       :peak-rss (when-let [rss (seq (keep :rss all))] (apply max rss))
        :window-ms (- (System/currentTimeMillis) t0)
        :samples all})))
 
@@ -510,18 +511,20 @@
 
 (defn- probe-list [conn test bucket]
   (let [n (long (:list-object-count test 2000))
-        t0 (System/nanoTime)]
-    (try
-      (dotimes [i n]
-        (s3/put-object! conn bucket (str "listp/k-" i) "x"))
-      (let [listed (s3/list-objects! conn bucket :prefix "listp/")
-            ms (/ (- (System/nanoTime) t0) 1e6)]
-        {:requested n :listed (count listed) :status 200 :latency-ms ms
-         :duplicate? (not= (count listed) (count (set (map :key listed))))})
-      (catch Throwable e
-        (let [c (classify-or-data e)]
-          {:requested n :listed 0 :status (:status c) :latency-ms (/ (- (System/nanoTime) t0) 1e6)
-           :duplicate? false})))))
+        expected (into #{} (map #(str "listp/k-" %)) (range n))]
+    ;; A failed seed is a fixture failure. Let the client record it as :info.
+    (doseq [key expected] (s3/put-object! conn bucket key "x"))
+    (let [t0 (System/nanoTime)]
+      (try
+        (let [listed (s3/list-objects! conn bucket :prefix "listp/")
+              keys (into #{} (map :key) listed)]
+          {:requested n :listed (count listed) :status 200
+           :latency-ms (/ (- (System/nanoTime) t0) 1e6)
+           :duplicate? (not= (count listed) (count keys))
+           :keys-match? (= expected keys)})
+        (catch Throwable e
+          {:requested n :status (:status (classify-or-data e))
+           :latency-ms (/ (- (System/nanoTime) t0) 1e6)})))))
 
 (defn- probe-rolling [conn test bucket]
   (let [alt (:alt-binary test)
@@ -530,25 +533,40 @@
       {:unconfigured? true :reason :alt-binary-required}
       (do
         (s3/put-object! conn bucket "roll/marker" "kept")
-        (c/on-nodes test [node]
-                    (fn [_ _]
-                      (c/su
-                       (c/exec :cp rdb/binary-path (str rdb/binary-path ".primary"))
-                       (c/upload alt rdb/binary-path)
-                       (c/exec :chmod "+x" rdb/binary-path))))
-        (restart-node! test node)
-        (try (rdb/wait-ready! test node) (catch Throwable _))
-        (let [ok? (try
-                    (let [c (node-client test node)]
-                      (try
-                        (= "kept" (:body (s3/get-object! c bucket "roll/marker")))
-                        (finally (s3/close-client! c))))
-                    (catch Throwable _ false))]
-          (c/on-nodes test [node]
-                      (fn [_ _]
-                        (c/su (c/exec :mv (str rdb/binary-path ".primary") rdb/binary-path))))
-          (restart-node! test node)
-          {:unconfigured? false :upgraded? true :readable? ok? :node (topo/node-name node)})))))
+        (get (c/on-nodes test [node]
+               (fn [t n]
+                 (let [upload (c/exec :mktemp)
+                       backup (str rdb/binary-path ".primary")]
+                   (try
+                     (c/upload alt upload)
+                     (if (= (first (str/split (c/exec :sha256sum upload) #"\s+"))
+                            (first (str/split (c/exec :sha256sum rdb/binary-path) #"\s+")))
+                       {:unconfigured? true :reason :identical-binaries}
+                       (c/su
+                         (c/exec :cp :-p rdb/binary-path backup)
+                         (try
+                           (rdb/stop-node! t n)
+                           (c/exec :install :-m "0755" upload rdb/binary-path)
+                           (rdb/start-node! t n)
+                           (rdb/wait-ready! t n)
+                           ;; The PID must be running the installed alternate inode.
+                           (let [pid (str/trim (c/exec :cat rdb/pid-file))
+                                 _ (c/exec :test (str "/proc/" pid "/exe") :-ef rdb/binary-path)
+                                 client (node-client t n)]
+                             (try
+                               {:upgraded? true :node (topo/node-name n)
+                                :readable? (= "kept" (:body (s3/get-object! client bucket "roll/marker")))}
+                               (catch Throwable e
+                                 (if (= 404 (:status (classify-or-data e)))
+                                   {:upgraded? true :node (topo/node-name n) :readable? false}
+                                   (throw e)))
+                               (finally (s3/close-client! client))))
+                           (finally
+                             (rdb/stop-node! t n)
+                             (c/exec :mv backup rdb/binary-path)
+                             (rdb/start-node! t n)
+                             (rdb/wait-ready! t n)))))
+                     (finally (c/exec :rm :-f upload)))))) node)))))
 
 (defn- marker-ok? [test node bucket]
   (try
@@ -601,7 +619,6 @@
                            (or (try (s3/ensure-bucket! c "jepsen-mixed" :versioned? true) true
                                     (catch Throwable _))
                                (when (< i 10) (Thread/sleep 500) (recur (inc i)))))
-                         true
                          (finally (s3/close-client! c))))
                      (catch Throwable _ false))]
         (if-not ready?
@@ -656,70 +673,18 @@
                                         "rm -f " rdb/sidecar-pidfile "; fi")))))
             (catch Throwable _)))))))
 
-(defn- iceberg-request [http test endpoint method path body]
-  (admin/admin-request! {:http http :endpoint endpoint :method method :path path
-                         :body (or body "")
-                         :headers (when (seq body) {"content-type" "application/json"})
-                         :access-key (:access-key test) :secret-key (:secret-key test)
-                         :timeout-ms 8000}))
-
-(defn- probe-tables [conn test bucket endpoint]
+(defn- probe-tables [test endpoint]
   (let [http (admin/make-http-client 8000)]
     (try
-      (let [cfg (iceberg-request http test endpoint "GET" "/iceberg/v1/config" nil)]
-        (if-not (<= 200 (:status cfg) 299)
-          {:unconfigured? true :reason :catalog-unavailable :status (:status cfg)}
-          (let [doc (or (admin/parse-json (:body cfg)) {})
-                prefix (or (get doc "prefix")
-                           (get-in doc ["defaults" "prefix"])
-                           (get-in doc ["overrides" "prefix"])
-                           "warehouse")
-                ns-path (str "/iceberg/v1/" prefix "/namespaces")
-                _ (iceberg-request http test endpoint "POST" ns-path
-                                   "{\"namespace\":[\"jepsen\"],\"properties\":{}}")
-                created (iceberg-request http test endpoint "POST"
-                                         (str ns-path "/jepsen/tables")
-                                         (str "{\"name\":\"events\",\"schema\":{\"type\":\"struct\",\"schema-id\":0,"
-                                              "\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"}]}}"))]
-            (if-not (<= 200 (:status created) 299)
-              {:unconfigured? true :reason :create-table-rejected :status (:status created) :body (:body created)}
-              (let [table (str ns-path "/jepsen/tables/events")
-                    loaded (iceberg-request http test endpoint "GET" table nil)
-                    meta (or (admin/parse-json (:body loaded)) {})
-                    token (or (get meta "version-token") (get-in meta ["metadata" "version-token"]) "t0")
-                    loc (or (get meta "metadata-location") (str "s3://" bucket "/events/metadata/v2.json"))
-                    empty-body (str "{\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\"}],"
-                                    "\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{"
-                                    "\"snapshot-id\":2,\"sequence-number\":2,\"timestamp-ms\":1,"
-                                    "\"manifest-list\":\"" loc "-empty\","
-                                    "\"summary\":{\"operation\":\"overwrite\"},\"schema-id\":0}}],"
-                                    "\"expected-version-token\":\"" token "\"}")
-                    data-key "events/data/part-1"
-                    _ (s3/put-object! conn bucket data-key "row")
-                    file-loc (str "s3://" bucket "/" data-key)
-                    full-body (str "{\"requirements\":[{\"type\":\"assert-ref-snapshot-id\",\"ref\":\"main\"}],"
-                                   "\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{"
-                                   "\"snapshot-id\":3,\"sequence-number\":3,\"timestamp-ms\":2,"
-                                   "\"manifest-list\":\"" file-loc "\","
-                                   "\"summary\":{\"operation\":\"overwrite\",\"added-data-files\":\"1\","
-                                   "\"added-files-size\":\"3\"},\"schema-id\":0}}],"
-                                   "\"expected-version-token\":\"" token "\"}")
-                    empty-resp (iceberg-request http test endpoint "POST" table empty-body)
-                    full-resp (iceberg-request http test endpoint "POST" table full-body)
-                    full-text (str (:body full-resp))
-                    deleted (iceberg-request http test endpoint "DELETE" table nil)
-                    after (iceberg-request http test endpoint "GET" table nil)]
-                {:unconfigured? false
-                 :empty-overwrite-accepted? (<= 200 (:status empty-resp) 299)
-                 :nonempty-accepted? (<= 200 (:status full-resp) 299)
-                 :nonempty-rejected-as-unchanged? (and (<= 400 (:status full-resp) 499)
-                                                       (str/includes? full-text "requires changed files"))
-                 :nonempty-status (:status full-resp)
-                 :nonempty-body full-text
-                 :delete-succeeded? (<= 200 (:status deleted) 299)
-                 :delete-status (:status deleted)
-                 :absent-after-delete? (= 404 (:status after))
-                 :version-token token})))))
+      (let [response (admin/admin-request! {:http http :endpoint endpoint :method "GET"
+                                            :path "/iceberg/v1/config" :access-key (:access-key test)
+                                            :secret-key (:secret-key test) :timeout-ms 8000})]
+        ;; A real Iceberg writer must supply the manifest list, referenced
+        ;; manifests and data files before an overwrite can be qualified.
+        {:unconfigured? true :status (:status response)
+         :reason (if (<= 200 (:status response) 299)
+                   :iceberg-manifest-fixture-required
+                   :catalog-unavailable)})
       (finally (admin/close-http-client! http)))))
 
 (defn- probe-repl-guards [conn test bucket endpoint]
@@ -874,26 +839,21 @@
         (.stop server 0)
         (when holder (reset! holder {}))))))
 
-(defn- probe-hot-reload [conn test bucket endpoint]
-  (let [node (first (:nodes test))
-        before (pid! test node)
+(defn- probe-hot-reload [conn test bucket endpoint node]
+  (let [before (pid! test node)
         _ (s3/put-object! conn bucket "hot/k" "v")
         http (admin/make-http-client 5000)]
     (try
-      (let [attempts (mapv (fn [path]
-                             (admin/admin-request! {:http http :endpoint endpoint :method "POST" :path path
-                                                    :body "{}"
-                                                    :headers {"content-type" "application/json"}
-                                                    :access-key (:access-key test) :secret-key (:secret-key test)}))
-                           ["/rustfs/admin/v3/pools/reload" "/rustfs/admin/v3/service/reload"])
-            accepted (first (filter #(<= 200 (:status %) 299) attempts))
-            after (pid! test node)
-            listed (try (mapv :key (s3/list-objects! conn bucket :prefix "hot/")) (catch Throwable _ nil))]
-        {:api-accepted? (boolean accepted)
-         :api-status (:status (or accepted (last attempts)))
-         :pid-before before
-         :pid-after after
-         :pid-changed? (and (seq before) (seq after) (not= before after))
+      (let [response (admin/admin-request! {:http http :endpoint endpoint :method "POST"
+                                            :path "/rustfs/admin/v3/pools/reload" :body "{}"
+                                            :headers {"content-type" "application/json"}
+                                            :access-key (:access-key test) :secret-key (:secret-key test)})
+            outcome (admin/response-json response)
+            listed (mapv :key (s3/list-objects! conn bucket :prefix "hot/"))]
+        {:api-status (:status response)
+         :reload (select-keys outcome ["reloaded" "zeroDowntime" "previousGeneration"
+                                       "newGeneration" "previousPoolCount" "newPoolCount"])
+         :pid-before before :pid-after (pid! test node)
          :list-ok? (= ["hot/k"] listed)})
       (finally (admin/close-http-client! http)))))
 
@@ -1014,19 +974,20 @@
   client/Client
   (open! [this test node]
     (assoc this
+           :node node
            :conn (node-client test node)
            :endpoint (topo/endpoint-url node (:s3-port test 9000))))
 
   (setup! [_ test]
     (let [c (node-client test (first (:nodes test)))]
       (try
-        (when-not (#{:create-bucket :oidc-minimal-discovery :pool-hot-reload} kind)
+        (when-not (#{:create-bucket-compat :oidc-minimal-discovery} kind)
           (s3/ensure-bucket! c bucket
                              :versioned? (#{:suspended-versioning :replication-guards :mixed-version-replication}
                                           kind)))
         (finally (s3/close-client! c)))))
 
-  (invoke! [_ test op]
+  (invoke! [this test op]
     (try
       (case (:f op)
         :ec0-probe (assoc op :type :ok :value (probe-ec0 conn test bucket))
@@ -1039,22 +1000,17 @@
         :idle-drive (assoc op :type :ok :value (probe-idle test endpoint))
         :ec1-heal (assoc op :type :ok :value (probe-ec1 conn test bucket))
         :list-pressure (assoc op :type :ok :value (probe-list conn test bucket))
-        :rolling-upgrade (assoc op :type :ok :value (probe-rolling conn test bucket))
+        :rolling-binary-swap (assoc op :type :ok :value (probe-rolling conn test bucket))
         :mixed-replication (assoc op :type :ok :value (probe-mixed conn test bucket endpoint))
-        :s3-tables-merge (assoc op :type :ok :value (probe-tables conn test bucket endpoint))
+        :s3-tables-merge (assoc op :type :ok :value (probe-tables test endpoint))
         :replication-guards (assoc op :type :ok :value (probe-repl-guards conn test bucket endpoint))
         :oidc-minimal (assoc op :type :ok :value (probe-oidc test endpoint))
-        :hot-reload (assoc op :type :ok :value (probe-hot-reload conn test bucket endpoint))
+        :hot-reload (assoc op :type :ok :value (probe-hot-reload conn test bucket endpoint (:node this)))
         :copy-object (assoc op :type :ok :value (probe-copy conn test bucket))
         :conditional-get (assoc op :type :ok :value (probe-conditional conn test bucket))
         :create-bucket (assoc op :type :ok :value (probe-create-bucket test endpoint))
         :presign (assoc op :type :ok :value (probe-presign conn test bucket endpoint))
-        :suspended-read (assoc op :type :ok :value (let [listing (s3/list-versions! conn bucket :prefix "sv/")
-                                                        got (try (s3/get-object! conn bucket "sv/key")
-                                                                 {:found? true}
-                                                                 (catch Throwable _ {:found? false}))]
-                                                    (merge {:endpoint endpoint :get-found? (:found? got)}
-                                                           (latest-delete-marker? listing "sv/key")))))
+        :suspended-read (assoc op :type :ok :value (suspended-read conn bucket endpoint)))
       (catch Throwable e
         (assoc op :type :info :error [:gap-probe (.getMessage e)]))))
 
@@ -1089,7 +1045,7 @@
    :idle-drive-health (once :idle-drive-health :idle-drive (gcheck/idle-drive-checker))
    :ec1-heal (once :ec1-heal :ec1-heal (gcheck/ec1-heal-checker))
    :list-pressure (once :list-pressure :list-pressure (gcheck/list-pressure-checker))
-   :rolling-upgrade (once :rolling-upgrade :rolling-upgrade (gcheck/rolling-upgrade-checker))
+   :rolling-binary-swap (once :rolling-binary-swap :rolling-binary-swap (gcheck/rolling-binary-swap-checker))
    :mixed-version-replication (once :mixed-version-replication :mixed-replication (gcheck/mixed-version-replication-checker))
    :s3-tables-merge (once :s3-tables-merge :s3-tables-merge (gcheck/s3-tables-merge-checker))
    :replication-guards (once :replication-guards :replication-guards (gcheck/replication-guards-checker))
