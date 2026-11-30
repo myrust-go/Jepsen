@@ -213,6 +213,10 @@
    :pool-clear              "/rustfs/admin/v3/pools/clear"
    :site-repl-status        "/rustfs/admin/v3/site-replication/status"
    :site-repl-info          "/rustfs/admin/v3/site-replication/info"
+   :site-repl-add           "/rustfs/admin/v3/site-replication/add"
+   :site-repl-remove        "/rustfs/admin/v3/site-replication/remove"
+   :site-repl-resync        "/rustfs/admin/v3/site-replication/resync/op"
+   :metrics-cluster         "/rustfs/v2/metrics/cluster"
    :pool-decommission       "/rustfs/admin/v3/decommission/status"
    :pool-status             "/rustfs/admin/v3/decommission/status"
    :rebalance-start         "/rustfs/admin/v3/rebalance/start"
@@ -502,6 +506,516 @@
                    :access-key access-key
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
+
+(defn site-replication-add!
+  "Bootstrap or add peer sites into a RustFS site-replication peer group via
+  `PUT /rustfs/admin/v3/site-replication/add`.
+  `sites` is a sequence of `{:name :endpoints (or :endpoint) :access-key :secret-key :deployment-id}` maps.
+  Serializes `\"endpoints\"` to match RustFS `PeerSite` (`#[serde(rename = \"endpoints\", default)]`)."
+  [{:keys [http endpoint sites access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (let [entries (mapv (fn [{:keys [name endpoints endpoint deployment-id access-key secret-key]}]
+                        (let [raw-eps (or endpoints endpoint "")
+                              eps (if (sequential? raw-eps)
+                                    (str/join "," raw-eps)
+                                    (str raw-eps))]
+                          (str "{\"name\":\"" (json-escape name) "\","
+                               "\"endpoints\":\"" (json-escape eps) "\","
+                               (when (seq (str deployment-id))
+                                 (str "\"deploymentId\":\"" (json-escape deployment-id) "\","))
+                               "\"accessKey\":\"" (json-escape access-key) "\","
+                               "\"secretKey\":\"" (json-escape secret-key) "\"}")))
+                      sites)
+        body (str "[" (str/join "," entries) "]")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-add paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-response-ok?
+  "Return true iff a `site-replication-add!` / `site-replication-resync!` HTTP
+  response returned 2xx AND its JSON body (when non-empty) did not report
+  `\"success\": false` or a non-empty `\"error\"`/`\"errorDetail\"`."
+  [{:keys [status body] :as resp}]
+  (let [http-ok? (and (number? status) (<= 200 status 299))
+        trimmed (str/trim (str (or body "")))]
+    (boolean
+     (and http-ok?
+          (if (empty? trimmed)
+            true
+            (let [doc (response-json resp)]
+              (cond
+                (map? doc)
+                (and (not (false? (get doc "success")))
+                     (str/blank? (str (or (get doc "error")
+                                          (get doc "errorDetail")
+                                          (get doc "error_detail")
+                                          ""))))
+                (some? doc) true
+                :else false)))))))
+
+(defn site-replication-remove!
+  "Remove one or more sites (or `:all? true`) from site replication via
+  `PUT /rustfs/admin/v3/site-replication/remove`."
+  [{:keys [http endpoint sites all? access-key secret-key timeout-ms]
+    :or {all? false timeout-ms 15000}}]
+  (let [site-arr (str "[" (str/join "," (map #(str "\"" (json-escape %) "\"") (or sites []))) "]")
+        body (format "{\"sites\":%s,\"all\":%s}" site-arr (boolean all?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-remove paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-resync!
+  "Trigger, query, or cancel a site-replication resync via
+  `PUT /rustfs/admin/v3/site-replication/resync/op?operation=<op>` with a
+  `PeerInfo` JSON payload (`{\"deploymentId\": ..., \"endpoint\": ...}`)."
+  [{:keys [http endpoint operation action peer peer-info deployment-id peer-endpoint
+           site-name sites buckets access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (let [op (or operation action "start")
+        peer-map (or peer
+                     peer-info
+                     (when (and (sequential? sites) (map? (first sites))) (first sites))
+                     {})
+        dep-id (or deployment-id
+                   (:deployment-id peer-map)
+                   (get peer-map "deploymentId")
+                   "")
+        target-ep (or peer-endpoint
+                      (:endpoint peer-map)
+                      (:endpoints peer-map)
+                      (get peer-map "endpoint")
+                      (get peer-map "endpoints")
+                      (when (and (sequential? sites) (string? (first sites))) (first sites))
+                      "")
+        resolved-name (or site-name (:name peer-map) (get peer-map "name"))
+        qs (->> (cond-> []
+                  (seq (str op)) (conj (str "operation=" (encode-segment op)))
+                  (seq buckets) (conj (str "buckets=" (encode-segment (str/join "," buckets)))))
+                (str/join "&"))
+        path (if (seq qs)
+               (str (:site-repl-resync paths) "?" qs)
+               (:site-repl-resync paths))
+        body (str "{\"deploymentId\":\"" (json-escape dep-id) "\","
+                  "\"endpoint\":\"" (json-escape target-ep) "\""
+                  (when (seq (str resolved-name))
+                    (str ",\"name\":\"" (json-escape resolved-name) "\""))
+                  (when (seq buckets)
+                    (str ",\"buckets\":["
+                         (str/join "," (map #(str "\"" (json-escape %) "\"") buckets))
+                         "]"))
+                  "}")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-status!
+  "Fetch `GET /rustfs/admin/v3/site-replication/status`."
+  [{:keys [http endpoint buckets? users? policies? groups? access-key secret-key timeout-ms]
+    :or {buckets? true users? false policies? false groups? false timeout-ms 5000}}]
+  (let [qs (format "buckets=%s&users=%s&policies=%s&groups=%s"
+                   (boolean buckets?) (boolean users?) (boolean policies?) (boolean groups?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path (str (:site-repl-status paths) "?" qs)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-info!
+  "Fetch `GET /rustfs/admin/v3/site-replication/info`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:site-repl-info paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scanner-status!
+  "Fetch `GET /rustfs/admin/v3/scanner/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:scanner-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn data-usage!
+  "Fetch `GET /rustfs/admin/v3/datausageinfo`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:data-usage paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn- opt-long
+  [v]
+  (cond
+    (number? v) (long v)
+    (string? v) (try (Long/parseLong (str/trim v)) (catch Throwable _ nil))
+    :else nil))
+
+(defn- first-opt-long
+  [m ks]
+  (some #(when (contains? m %) (opt-long (get m %))) ks))
+
+(defn background-heal-status!
+  "Fetch `POST /rustfs/admin/v3/background-heal/status` (registered only on POST in RustFS)."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "POST"
+                   :path (:background-heal-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn parse-background-heal-status
+  "Decode RustFS `POST /rustfs/admin/v3/background-heal/status` response (or
+  decoded JSON map) with camelCase fields (`healQueueLength`, `healActiveTasks`,
+  `healOperations`) and snake_case / legacy test fallbacks when present.
+  Returns `nil` when HTTP status is non-2xx or no recognized heal status fields exist."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [q-len (first-opt-long doc ["healQueueLength" "heal_queue_length"])
+            active (first-opt-long doc ["healActiveTasks" "heal_active_tasks"])
+            raw-ops (or (get doc "healOperations") (get doc "heal_operations"))
+            ops (cond
+                  (number? raw-ops) (long raw-ops)
+                  (sequential? raw-ops) (count raw-ops)
+                  :else (opt-long raw-ops))
+            healed (first-opt-long doc ["healed_items" "items_healed"])
+            rr (first-opt-long doc ["read_repair_count"])
+            eexist (first-opt-long doc ["eexist_failures"])]
+        (when (some some? [q-len active ops healed rr eexist])
+          {:queue-length q-len
+           :active-tasks active
+           :operations ops
+           :healed-items healed
+           :read-repair-count rr
+           :eexist-failures eexist})))))
+
+(defn mrf-status!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn mrf-responsibilities!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster/responsibilities`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-responsibilities paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn- active-mrf-responsibility?
+  [item]
+  (if (map? item)
+    (let [st (str/lower-case (str (or (get item "state") (get item "status") "")))]
+      (not (contains? #{"discharged" "completed" "done" "healed"} st)))
+    true))
+
+(defn- extract-node-mrf-summary-count
+  [node-entry]
+  (when (map? node-entry)
+    (let [reply (get node-entry "reply")
+          summary (cond
+                    (map? (get reply "summary")) (get reply "summary")
+                    (map? (get node-entry "summary")) (get node-entry "summary")
+                    (map? reply) reply
+                    :else nil)
+          node-resps (when (map? reply) (get reply "responsibilities"))]
+      (cond
+        (map? summary)
+        (let [p (first-opt-long summary ["pending" "pending_count" "pendingCount"])
+              q (first-opt-long summary ["queued" "queued_count" "queuedCount"])
+              inf (first-opt-long summary ["in_flight" "inFlight" "in_flight_count" "inFlightCount"])
+              ent (first-opt-long summary ["entries" "total" "total_entries" "count"])]
+          (when (some some? [p q inf ent])
+            (max (long (or ent 0))
+                 (+ (max (long (or p 0)) (long (or q 0)))
+                    (long (or inf 0))))))
+
+        (sequential? node-resps)
+        (count (filter active-mrf-responsibility? node-resps))
+
+        :else nil))))
+
+(defn extract-mrf-pending-count
+  "Extract cluster MRF pending/queued count from RustFS `/v4/heal/mrf/cluster`
+  `Observation` (`nodes[].reply.summary` and `snapshot.responsibilities`),
+  falling back to top-level `\"pending_count\"`/`\"total_pending\"` when present.
+  Returns `nil` when `resp-or-doc` is unreachable, non-2xx, or contains no MRF observation."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [nodes (get doc "nodes")
+            node-counts (when (sequential? nodes)
+                          (vec (keep extract-node-mrf-summary-count nodes)))
+            nodes-sum (when (seq node-counts)
+                        (reduce + 0 node-counts))
+            snap-resps (cond
+                         (sequential? (get-in doc ["snapshot" "responsibilities"]))
+                         (get-in doc ["snapshot" "responsibilities"])
+                         (sequential? (get doc "responsibilities"))
+                         (get doc "responsibilities")
+                         :else nil)
+            resp-count (when (some? snap-resps)
+                         (count (filter active-mrf-responsibility? snap-resps)))
+            top-pending (first-opt-long doc ["pending_count" "total_pending" "pendingCount" "totalPending"])]
+        (cond
+          (and (some? nodes-sum) (some? resp-count)) (max nodes-sum resp-count)
+          (some? nodes-sum) nodes-sum
+          (some? resp-count) resp-count
+          (some? top-pending) top-pending
+          :else nil)))))
+
+(defn replication-mrf-path
+  "Build `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>[&aggregate=true]`."
+  ([bucket]
+   (replication-mrf-path bucket true))
+  ([bucket aggregate?]
+   (let [qs (->> (cond-> []
+                   (seq (str bucket)) (conj (str "bucket=" (encode-segment bucket)))
+                   aggregate? (conj "aggregate=true"))
+                 (str/join "&"))]
+     (if (seq qs)
+       (str (:replication-mrf paths) "?" qs)
+       (:replication-mrf paths)))))
+
+(defn replication-mrf!
+  "Fetch `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=<bool>`.
+  RustFS requires `:bucket` (returning 400 Bad Request when omitted). Defaults
+  `:aggregate?` to `true` when querying summary counts."
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}
+    :as opts}]
+  (let [aggregate? (if (contains? opts :aggregate?)
+                     (boolean (:aggregate? opts))
+                     true)]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path (replication-mrf-path bucket aggregate?)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(def ^:private mrf-ndjson-entry-keys
+  #{"bucket" "Bucket" "object" "Object" "key" "Key" "arn" "Arn"
+    "target" "Target" "retryCount" "RetryCount" "retry_count"
+    "op" "Op" "operation" "versionId" "VersionId"})
+
+(defn- parse-mrf-aggregate-map
+  [m]
+  (let [queued (first-opt-long m ["QueuedCount" "queuedCount" "queued_count"])
+        pending-raw (first-opt-long m ["PendingCount" "TotalPendingCount"
+                                       "pendingCount" "totalPendingCount"
+                                       "pending_count" "total_pending"])
+        failed (first-opt-long m ["TotalFailedCount" "FailedCount"
+                                  "totalFailedCount" "failedCount"
+                                  "total_failed_count" "failed_count"])
+        in-flight (first-opt-long m ["InFlightCount" "inFlightCount" "in_flight_count"])
+        head405 (first-opt-long m ["Head405Retries" "head405Retries" "head405_retries"])]
+    (cond
+      (some some? [queued pending-raw failed in-flight head405])
+      (let [q (long (or queued pending-raw 0))
+            p (long (or pending-raw queued 0))
+            f (long (or failed 0))
+            inf (long (or in-flight 0))]
+        {:pending p
+         :queued q
+         :failed f
+         :in-flight inf
+         :total (+ (max p q) f inf)
+         :head405-retries head405})
+
+      (some #(contains? m %) mrf-ndjson-entry-keys)
+      (let [rc (or (first-opt-long m ["FailedCount" "failedCount" "failed_count"
+                                      "RetryCount" "retryCount" "retry_count"])
+                   0)
+            f (if (or (true? (get m "failed")) (pos? rc)) 1 0)]
+        {:pending 1
+         :queued 1
+         :failed f
+         :in-flight 0
+         :total 1
+         :ndjson-lines 1
+         :head405-retries nil})
+
+      :else nil)))
+
+(defn- parse-mrf-entry-list
+  [entries]
+  (let [n (count entries)
+        failed (count (filter (fn [e]
+                                (and (map? e)
+                                     (or (true? (get e "failed"))
+                                         (pos? (long (or (first-opt-long e ["FailedCount" "failedCount" "failed_count"
+                                                                            "RetryCount" "retryCount" "retry_count"])
+                                                         0))))))
+                              entries))]
+    {:pending n
+     :queued n
+     :failed failed
+     :in-flight 0
+     :total n
+     :ndjson-lines n
+     :head405-retries nil}))
+
+(defn parse-replication-mrf-counts
+  "Parse RustFS `/rustfs/admin/v3/replication/mrf` output in either aggregate
+  mode (`TotalFailedCount`, `QueuedCount`, `PendingCount`, `FailedCount` or
+  snake_case equivalents) or streaming NDJSON mode (one JSON record per line).
+  Returns `nil` (NEVER `0`) when HTTP status is non-2xx, JSON is malformed, or an
+  unrelated object without MRF count/entry keys is returned."
+  [resp-or-doc]
+  (cond
+    (nil? resp-or-doc) nil
+
+    (and (map? resp-or-doc) (contains? resp-or-doc :status))
+    (let [{:keys [status body]} resp-or-doc]
+      (when (and (number? status) (<= 200 status 299))
+        (let [trimmed (str/trim (str (or body "")))]
+          (if (empty? trimmed)
+            {:pending 0 :queued 0 :failed 0 :in-flight 0 :total 0 :ndjson-lines 0 :head405-retries nil}
+            (let [lines (->> (str/split-lines trimmed)
+                             (map str/trim)
+                             (remove str/blank?)
+                             vec)
+                  ndjson-multi? (and (> (count lines) 1)
+                                     (every? #(and (str/starts-with? % "{")
+                                                   (str/ends-with? % "}"))
+                                             lines))]
+              (if ndjson-multi?
+                (let [parsed (try
+                               (mapv #(json-value (.parse json-parser ^String %)) lines)
+                               (catch RuntimeException _ nil))]
+                  (when (and (seq parsed) (every? map? parsed))
+                    (parse-mrf-entry-list parsed)))
+                (when (or (and (str/starts-with? trimmed "{") (str/ends-with? trimmed "}"))
+                          (and (str/starts-with? trimmed "[") (str/ends-with? trimmed "]")))
+                  (let [single (try
+                                 {:ok? true :val (json-value (.parse json-parser ^String trimmed))}
+                                 (catch RuntimeException _ {:ok? false}))]
+                    (when (:ok? single)
+                      (let [v (:val single)]
+                        (cond
+                          (map? v) (parse-mrf-aggregate-map v)
+                          (sequential? v) (parse-mrf-entry-list v)
+                          :else nil)))))))))))
+
+    (map? resp-or-doc)
+    (parse-mrf-aggregate-map resp-or-doc)
+
+    (sequential? resp-or-doc)
+    (parse-mrf-entry-list resp-or-doc)
+
+    :else nil))
+
+(defn tier-stats!
+  "Fetch `GET /rustfs/admin/v3/tier-stats`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:tier-stats paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn ilm-expiry-status!
+  "Fetch `GET /rustfs/admin/v3/ilm/expiry/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:ilm-expiry-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scrape-prometheus-metrics
+  "Scrape Prometheus exposition text from `endpoint` at configurable `path`
+  (default `\"/metrics\"`). Supports three auth modes:
+    - `:bearer-token` -> sends `Authorization: Bearer <token>`
+    - `:auth-mode :public` (or no credentials) -> unauthenticated HTTP GET
+    - `:auth-mode :sigv4` (or when `:access-key` + `:secret-key` are supplied
+      without `:bearer-token` and `:auth-mode` is not `:public`) -> SigV4 signed GET.
+  Returns `{:status int :body string :headers map :ok? bool :path string}`."
+  [{:keys [http endpoint path bearer-token auth-mode access-key secret-key region timeout-ms]
+    :or {path "/metrics" region "us-east-1" timeout-ms 5000}}]
+  (let [norm-path (if (str/starts-with? (str path) "/") (str path) (str "/" path))
+        use-bearer? (not (str/blank? bearer-token))
+        use-sigv4? (and (not use-bearer?)
+                        (not= :public auth-mode)
+                        (not (str/blank? access-key))
+                        (not (str/blank? secret-key)))
+        headers (cond-> {"accept" "text/plain; version=0.0.4, */*; q=0.1"}
+                  use-bearer? (assoc "authorization" (str "Bearer " bearer-token)))
+        resp (admin-request! {:http http
+                              :endpoint endpoint
+                              :method "GET"
+                              :path norm-path
+                              :headers headers
+                              :access-key (when use-sigv4? access-key)
+                              :secret-key (when use-sigv4? secret-key)
+                              :region region
+                              :timeout-ms timeout-ms})]
+    (assoc resp
+           :ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
+           :path norm-path)))
 
 (defn pool-entries [document]
   (cond

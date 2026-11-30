@@ -17,7 +17,7 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest scanner-admin-routes-and-registry-test
-  (is (= 7 (count workloads/scanner-workloads)))
+  (is (= 9 (count workloads/scanner-workloads)))
   (is (= "/rustfs/admin/v3/scanner/status" (:scanner-status admin/paths)))
   (is (= "/rustfs/admin/v3/datausageinfo" (:data-usage admin/paths)))
   (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/paths))))

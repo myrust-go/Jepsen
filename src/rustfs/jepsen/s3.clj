@@ -13,7 +13,7 @@
   (:import [java.net ConnectException UnknownHostException URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
-           [java.time Duration]
+           [java.time Duration Instant]
            [software.amazon.awssdk.auth.credentials AwsBasicCredentials StaticCredentialsProvider]
            [software.amazon.awssdk.awscore AwsRequestOverrideConfiguration]
            [software.amazon.awssdk.core.client.config ClientOverrideConfiguration]
@@ -25,6 +25,7 @@
            [software.amazon.awssdk.retries.api RetryStrategy]
            [software.amazon.awssdk.services.s3 S3Client S3ClientBuilder S3Configuration]
            [software.amazon.awssdk.services.s3.model
+            AbortIncompleteMultipartUpload
             AbortMultipartUploadRequest
             BucketLifecycleConfiguration
             BucketVersioningStatus
@@ -46,6 +47,8 @@
             DeletedObject
             Destination
             Event
+            ExistingObjectReplication
+            ExistingObjectReplicationStatus
             ExpirationStatus
             FilterRule
             FilterRuleName
@@ -66,6 +69,7 @@
             ListObjectsV2Request
             ListPartsRequest
             NoSuchKeyException
+            NoncurrentVersionExpiration
             NotificationConfiguration
             NotificationConfigurationFilter
             ObjectIdentifier
@@ -82,8 +86,11 @@
             PutObjectRetentionRequest
             PutObjectTaggingRequest
             QueueConfiguration
+            ReplicaModifications
+            ReplicaModificationsStatus
             ReplicationConfiguration
             ReplicationRule
+            ReplicationRuleAndOperator
             ReplicationRuleFilter
             ReplicationRuleStatus
             RestoreObjectRequest
@@ -91,6 +98,7 @@
             S3Error
             S3Exception
             S3KeyFilter
+            SourceSelectionCriteria
             Tag
             Tagging
             Transition
@@ -764,26 +772,59 @@
           (.prefix (or prefix ""))
           (.build)))))
 
+(defn- parse-instant
+  ^Instant [v]
+  (cond
+    (instance? Instant v) v
+    (string? v) (Instant/parse (str/trim v))
+    :else (throw (ex-info "Expected java.time.Instant or ISO-8601 instant string for :expire-date."
+                          {:value v}))))
+
 (defn put-bucket-lifecycle-rules!
   "Configure S3 bucket lifecycle rules via `PutBucketLifecycleConfiguration`.
   Each rule map supports:
     - `:id` (string)
     - `:prefix` (optional string)
     - `:tags` (optional map of k->v; combined with `:prefix` via AND operator)
-    - `:expire-days` / `:days` (optional integer for expiration)
+    - `:expire-days` / `:days` (optional integer for relative expiration)
+    - `:expire-date` (optional ISO-8601 string or `java.time.Instant` for absolute date expiration)
+    - `:expired-object-delete-marker?` (optional boolean to purge expired object delete markers)
+    - `:noncurrent-expire-days` (optional integer for NoncurrentVersionExpiration days)
+    - `:newer-noncurrent-versions` (optional integer for NewerNoncurrentVersions retention count)
+    - `:abort-incomplete-mpu-days` (optional integer for AbortIncompleteMultipartUpload)
     - `:transition-days` & `:transition-storage-class` (optional transition action)"
   [^S3Client client bucket rules]
   (let [sdk-rules
-        (mapv (fn [{:keys [id prefix tags days expire-days transition-days transition-storage-class]}]
+        (mapv (fn [{:keys [id prefix tags days expire-days expire-date
+                           expired-object-delete-marker?
+                           noncurrent-expire-days newer-noncurrent-versions
+                           abort-incomplete-mpu-days
+                           transition-days transition-storage-class]}]
                 (let [exp-days (or expire-days days)
                       rb (-> (LifecycleRule/builder)
                              (.id (str id))
                              (.status ExpirationStatus/ENABLED)
                              (.filter (build-lifecycle-filter {:prefix prefix :tags tags})))]
-                  (when (some? exp-days)
-                    (.expiration rb (-> (LifecycleExpiration/builder)
-                                        (.days (int exp-days))
-                                        (.build))))
+                  (when (or (some? exp-days) (some? expire-date) (true? expired-object-delete-marker?))
+                    (let [eb (LifecycleExpiration/builder)]
+                      (cond
+                        (some? expire-date) (.date eb (parse-instant expire-date))
+                        (some? exp-days) (.days eb (int exp-days))
+                        (true? expired-object-delete-marker?) (.expiredObjectDeleteMarker eb true))
+                      (.expiration rb (.build eb))))
+                  (when (or (some? noncurrent-expire-days) (some? newer-noncurrent-versions))
+                    (let [ncb (NoncurrentVersionExpiration/builder)]
+                      (when (some? noncurrent-expire-days)
+                        (.noncurrentDays ncb (int noncurrent-expire-days)))
+                      (when (some? newer-noncurrent-versions)
+                        (.newerNoncurrentVersions ncb (int newer-noncurrent-versions)))
+                      (.noncurrentVersionExpiration rb (.build ncb))))
+                  (when (some? abort-incomplete-mpu-days)
+                    (.abortIncompleteMultipartUpload
+                     rb
+                     (-> (AbortIncompleteMultipartUpload/builder)
+                         (.daysAfterInitiation (int abort-incomplete-mpu-days))
+                         (.build))))
                   (when (and (some? transition-days) (seq transition-storage-class))
                     (.transitions rb [(-> (Transition/builder)
                                           (.days (int transition-days))
@@ -850,26 +891,82 @@
          (.build)))
     :ok))
 
+(defn- build-replication-filter
+  [{:keys [prefix tags]}]
+  (let [tag-objs (mapv (fn [[k v]]
+                         (-> (Tag/builder) (.key (str k)) (.value (str v)) (.build)))
+                       tags)
+        has-prefix? (and (string? prefix) (not (str/blank? prefix)))
+        has-tags? (seq tag-objs)]
+    (cond
+      (and has-prefix? has-tags?)
+      (-> (ReplicationRuleFilter/builder)
+          (.and (-> (ReplicationRuleAndOperator/builder)
+                    (.prefix prefix)
+                    (.tags tag-objs)
+                    (.build)))
+          (.build))
+
+      (> (count tag-objs) 1)
+      (-> (ReplicationRuleFilter/builder)
+          (.and (-> (ReplicationRuleAndOperator/builder)
+                    (.tags tag-objs)
+                    (.build)))
+          (.build))
+
+      (= 1 (count tag-objs))
+      (-> (ReplicationRuleFilter/builder)
+          (.tag (first tag-objs))
+          (.build))
+
+      :else
+      (-> (ReplicationRuleFilter/builder)
+          (.prefix (or prefix ""))
+          (.build)))))
+
 (defn put-bucket-replication!
   "Configure S3 Bucket Replication on `src-bucket` replicating objects matching
-  `prefix` (and delete markers) to destination `target-arn`."
-  [^S3Client client src-bucket target-arn & {:keys [rule-id prefix priority role]
-                                             :or {rule-id "jepsen-repl" prefix "prod/" priority 1
-                                                  role "arn:aws:iam::000000000000:role/rustfs-replication"}}]
-  (let [rule (-> (ReplicationRule/builder)
-                 (.id rule-id)
-                 (.priority (int priority))
-                 (.status ReplicationRuleStatus/ENABLED)
-                 (.filter (-> (ReplicationRuleFilter/builder)
-                              (.prefix (or prefix ""))
-                              (.build)))
-                 (.deleteMarkerReplication (-> (DeleteMarkerReplication/builder)
-                                               (.status DeleteMarkerReplicationStatus/ENABLED)
-                                               (.build)))
-                 (.destination (-> (Destination/builder)
-                                   (.bucket target-arn)
-                                   (.build)))
-                 (.build))
+  `prefix` / optional `tags` (and delete markers) to destination `target-arn`.
+  Supports optional `:existing-object-replication?`, `:tags`, `:replica-modifications?`,
+  and `:delete-marker-replication?` (defaults to `true`)."
+  [^S3Client client src-bucket target-arn
+   & {:keys [rule-id prefix tags priority role
+             delete-marker-replication? existing-object-replication? replica-modifications?]
+      :or {rule-id "jepsen-repl" prefix "prod/" priority 1
+           role "arn:aws:iam::000000000000:role/rustfs-replication"
+           delete-marker-replication? true
+           existing-object-replication? false
+           replica-modifications? false}}]
+  (let [rb (-> (ReplicationRule/builder)
+               (.id rule-id)
+               (.priority (int priority))
+               (.status ReplicationRuleStatus/ENABLED)
+               (.filter (build-replication-filter {:prefix prefix :tags tags}))
+               (.deleteMarkerReplication
+                (-> (DeleteMarkerReplication/builder)
+                    (.status (if delete-marker-replication?
+                               DeleteMarkerReplicationStatus/ENABLED
+                               DeleteMarkerReplicationStatus/DISABLED))
+                    (.build)))
+               (.destination (-> (Destination/builder)
+                                 (.bucket target-arn)
+                                 (.build))))
+        _ (when existing-object-replication?
+            (.existingObjectReplication
+             rb
+             (-> (ExistingObjectReplication/builder)
+                 (.status ExistingObjectReplicationStatus/ENABLED)
+                 (.build))))
+        _ (when replica-modifications?
+            (.sourceSelectionCriteria
+             rb
+             (-> (SourceSelectionCriteria/builder)
+                 (.replicaModifications
+                  (-> (ReplicaModifications/builder)
+                      (.status ReplicaModificationsStatus/ENABLED)
+                      (.build)))
+                 (.build))))
+        rule (.build rb)
         cfg (-> (ReplicationConfiguration/builder)
                 (.role role)
                 (.rules [rule])

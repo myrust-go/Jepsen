@@ -141,32 +141,82 @@
                (topo/node-name node))
     true))
 
-(defn start-node!
+(defn- normalize-env-map
+  "Normalize an environment map so keys are keywords and non-nil values are
+  strings. Entries with `nil` values are preserved as `:remove` tombstones so
+  higher-precedence layers can unset lower-precedence overrides."
+  [m]
+  (when (map? m)
+    (reduce-kv (fn [acc k v]
+                 (let [ek (if (keyword? k) k (keyword (str k)))]
+                   (assoc acc ek (when (some? v) (str v)))))
+               {}
+               m)))
+
+(defn- apply-env-layer
+  [base layer]
+  (reduce-kv (fn [acc k v]
+               (if (nil? v)
+                 (dissoc acc k)
+                 (assoc acc k v)))
+             base
+             (or (normalize-env-map layer) {})))
+
+(defn node-rpc-secret
+  "Derive the internode `RUSTFS_RPC_SECRET` for `node`. In dual-site topologies
+  (`:dual-3x2`), Site A and Site B run as independent clusters with distinct
+  RPC secrets so they never cross-authenticate as one cluster."
   [test node]
-  (let [pools (active-pool-count test)
-        active-nodes (active-cluster-nodes test)
-        volumes (topo/volumes-arg active-nodes (:topology test) (:s3-port test) pools)
-        rpc-secret (:rpc-secret test default-rpc-secret)
-        bypass? (should-bypass-disk-check? (data-device-ids! test))]
+  (let [rpc-secret (:rpc-secret test default-rpc-secret)]
     (when (or (str/blank? rpc-secret)
               (= "rustfsadmin" rpc-secret))
       (throw (ex-info "RUSTFS_RPC_SECRET must be non-empty and must not be the default rustfsadmin credential."
                       {:node node})))
+    (if (topo/dual-site? (:topology test))
+      (let [site (or (topo/node-site test node) :site-a)]
+        (str rpc-secret "-" (name site)))
+      rpc-secret)))
+
+(defn build-node-env
+  "Construct the complete environment map for `rustfs server` on `node`,
+  layering in ascending precedence:
+    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
+    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
+    3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
+    4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
+  [test node volumes bypass?]
+  (let [rpc-secret (node-rpc-secret test node)
+        base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
+                          :RUSTFS_SECRET_KEY_FILE secret-key-file
+                          :RUSTFS_RPC_SECRET rpc-secret
+                          :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
+                          :RUSTFS_VOLUMES volumes
+                          :RUSTFS_CONSOLE_ENABLE "false"
+                          :RUSTFS_REGION "us-east-1"
+                          :RUST_LOG (:rust-log test "info")}
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
+    (-> base-env
+        (apply-env-layer (:workload-db-env test))
+        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+        (apply-env-layer (:rustfs-env test)))))
+
+(defn start-node!
+  [test node]
+  (let [pools (active-pool-count test)
+        active-nodes (active-cluster-nodes test)
+        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
+        bypass? (should-bypass-disk-check? (data-device-ids! test))
+        final-env (build-node-env test node volumes bypass?)]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with pools=" pools "RUSTFS_VOLUMES=" volumes)
+    (info node "starting rustfs server with pools=" pools
+          (when (topo/dual-site? (:topology test))
+            (str "site=" (name (or (topo/node-site test node) :site-a))))
+          "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
     (c/sudo daemon-user
       (cu/start-daemon!
-       {:env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
-                      :RUSTFS_SECRET_KEY_FILE secret-key-file
-                      :RUSTFS_RPC_SECRET rpc-secret
-                      :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
-                      :RUSTFS_VOLUMES volumes
-                      :RUSTFS_CONSOLE_ENABLE "false"
-                      :RUSTFS_REGION "us-east-1"
-                      :RUST_LOG (:rust-log test "info")}
-               bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))
+       {:env final-env
         :logfile log-file
         :pidfile pid-file
         :chdir "/var/lib/rustfs"
@@ -225,6 +275,38 @@
               (recur)))))
       (finally
         (s3/close-client! client)))))
+
+(defn reconfigure-and-restart-cluster!
+  "Update `:dynamic-env-atom` with `env-updates` (merging by default, or
+  replacing when `:replace? true`), cleanly restart active RustFS nodes without
+  touching data directories or format.json UUIDs, and wait for S3 readiness
+  across every restarted node.
+
+  Used by multi-phase tests such as `:scanner-foreground-sla` to transition
+  in-place from Phase 1 (Scanner Off) to Phase 2 (Scanner Active All-6)."
+  ([test env-updates]
+   (reconfigure-and-restart-cluster! test env-updates {}))
+  ([test env-updates {:keys [replace? nodes]}]
+   (let [normalized (or (normalize-env-map env-updates) {})
+         env-atom (or (:dynamic-env-atom test) (atom {}))
+         _ (if replace?
+             (reset! env-atom normalized)
+             (swap! env-atom merge normalized))
+         test' (assoc test :dynamic-env-atom env-atom)
+         target-nodes (vec (or (seq nodes) (active-cluster-nodes test')))]
+     (info "Reconfiguring RustFS cluster env=" @env-atom "and restarting nodes" target-nodes)
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (stop-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (start-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (wait-ready! t n)))
+     {:reconfigured? true
+      :nodes target-nodes
+      :env @env-atom})))
 
 (defn expand-cluster-pools!
   "Live-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
