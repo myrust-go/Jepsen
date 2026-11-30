@@ -18,10 +18,11 @@
     (is (contains? workloads/workloads k))))
 
 (deftest crash-recovery-checker-test
-  (let [chk (rcheck/crash-recovery-checker)
+  (let [test {:nodes ["n1" "n2"]}
+        chk (rcheck/crash-recovery-checker)
         put-ok [{:process 0 :type :invoke :f :durable-put :value {:key "crash-k-1" :seed 1 :size 4096}}
                 {:process 0 :type :ok     :f :durable-put :value {:key "crash-k-1" :sha256 "sha1"}}]
-        crash {:process 0 :type :ok :f :induce-crash-all :value {:crashed? true}}
+        crash {:process 0 :type :ok :f :induce-crash-all :value {:crashed? true :kill-results {"n1" :killed "n2" :killed}}}
         verify-n1 {:process 0 :type :ok :f :crash-final-verify
                    :value {:endpoint "http://n1:9000"
                            :listed-keys ["crash-k-1"]
@@ -29,19 +30,27 @@
                            :objects {"crash-k-1" {:found? true :sha256 "sha1"}}}}
         verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")]
     (testing "accepts full cross-node survival after power-loss crashes"
-      (is (true? (:valid? (checker/check chk nil (mk-history (concat put-ok [crash verify-n1 verify-n2])) {})))))
+      (is (true? (:valid? (checker/check chk test (mk-history (concat put-ok [crash verify-n1 verify-n2])) {})))))
+    (testing "only a completed kill for each active node establishes a cluster crash"
+      (let [event {:process :nemesis :type :info :f :crash-all}
+            valid #(-> (checker/check chk test (mk-history (concat put-ok [% verify-n1 verify-n2])) {}) :valid?)]
+        (is (= :unknown (valid event)))
+        (is (= :unknown (valid (assoc event :value {"n1" :killed}))))
+        (is (= :unknown (valid (assoc event :value {"n1" :killed "n2" :inactive-pool-node}))))
+        (is (= :unknown (valid (assoc crash :value {:crashed? true}))))
+        (is (true? (valid (assoc event :value {"n1" :killed "n2" :killed}))))))
     (testing "returns :unknown on empty or unverified histories, and when no crash happened"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history put-ok) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [verify-n1]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
+      (is (= :unknown (:valid? (checker/check chk test (mk-history put-ok) {}))))
+      (is (= :unknown (:valid? (checker/check chk test (mk-history [verify-n1]) {}))))
+      (is (= :unknown (:valid? (checker/check chk test (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
     (testing "rejects lost acknowledged write, corruption, and cross-node divergence"
       (let [lost (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? false})
             corrupt (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? true :sha256 "bad"})]
         (is (= :acknowledged-write-lost-after-crash
-               (-> (checker/check chk nil (mk-history (concat put-ok [lost])) {}) :errors first :type)))
+               (-> (checker/check chk test (mk-history (concat put-ok [lost])) {}) :errors first :type)))
         (is (= :payload-corrupted-after-crash
-               (-> (checker/check chk nil (mk-history (concat put-ok [corrupt])) {}) :errors first :type)))
-        (is (false? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 (assoc-in verify-n2 [:value :objects "crash-k-1"] {:found? false})])) {}))))))))
+               (-> (checker/check chk test (mk-history (concat put-ok [corrupt])) {}) :errors first :type)))
+        (is (false? (:valid? (checker/check chk test (mk-history (concat put-ok [verify-n1 (assoc-in verify-n2 [:value :objects "crash-k-1"] {:found? false})])) {}))))))))
 
 (deftest bitrot-heal-checker-test
   (let [chk (rcheck/bitrot-heal-checker)
@@ -147,7 +156,7 @@
              {:process 0 :type :ok     :f :hdd-put :value {:key "hdd-k-0" :sha256 "s1" :latency-ms 42.5}}]
         read-ok {:process 1 :type :ok :f :hdd-get
                  :value {:key "hdd-k-0" :found? true :actual-sha256 "s1" :valid-shas #{"s1"} :latency-ms 18.0}}
-        slow {:process 0 :type :ok :f :induce-slow-disk :value {:induced? true}}
+        slow {:process 0 :type :ok :f :induce-slow-disk :value {:induced? true :mode "io-stress" :node "n1" :dir "/data1"}}
         final-ok {:process 0 :type :ok :f :hdd-final-verify
                   :value {:endpoint "http://n1:9000"
                           :objects {"hdd-k-0" {:found? true :sha256 "s1"}}
@@ -156,6 +165,15 @@
         (let [res (checker/check chk nil (mk-history (concat put [slow read-ok final-ok])) {})]
         (is (true? (:valid? res)))
         (is (= 42.5 (get-in res [:put-latency-ms :p50])))))
+    (testing "slow disk requires a target and an observed injection mode"
+      (let [event {:process :nemesis :type :info :f :slow-disk}
+            valid #(-> (checker/check chk nil (mk-history (concat put [% read-ok final-ok])) {}) :valid?)
+            target {:mode "cgroup-v2" :node "n1" :dir "/data1" :maj-min "8:0"}]
+        (is (= :unknown (valid event)))
+        (is (= :unknown (valid (assoc event :value :skipped))))
+        (is (= :unknown (valid (assoc slow :value {:induced? true}))))
+        (is (= :unknown (valid (assoc event :value (dissoc target :maj-min)))))
+        (is (true? (valid (assoc event :value target))))))
     (testing "returns :unknown if reads or puts or final verifies are absent, or slow-disk never happened"
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put [slow final-ok])) {}))))
       (is (= :unknown (:valid? (checker/check chk nil (mk-history (concat put [read-ok final-ok])) {})))))

@@ -14,7 +14,9 @@
             [knossos.linear :as linear]
             [knossos.model :as model]
             [knossos.search :as search]
-            [rustfs.jepsen.s3 :as s3])
+            [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.topology :as topo])
   (:import [knossos.model Model]))
 
 ;; ---------------------------------------------------------------------------
@@ -722,23 +724,29 @@
 ;; 6. Crash-Recovery / Power-Loss Durability Barrier Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- completed-cluster-crash? [expected-nodes {:keys [type f process value error]}]
+  (let [results (cond
+                  (and (= :info type) (= :nemesis process) (= :crash-all f)) value
+                  (and (= :ok type) (= :induce-crash-all f) (true? (:crashed? value)))
+                  (:kill-results value))]
+    (and (nil? error) (map? results) (seq results)
+         (every? #{:killed} (vals results))
+         (= expected-nodes (set (map topo/node-name (keys results)))))))
+
 (defn crash-recovery-checker
   "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
   metadata/tags) survive simultaneous full-cluster power-loss kills with bit-exact
   SHA-256, exact ETag, zero phantom keys, and full cross-node agreement."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:durable-put :durable-delete})
             ;; A durability result is only about crash recovery when a
             ;; full-cluster crash actually happened. Single-node `:kill` and a
             ;; healthy run must not be reported as a passing crash test.
-            crashes (filter #(or (and (= :nemesis (:process %))
-                                      (= :crash-all (:f %)))
-                                 (and (= :ok (:type %))
-                                      (= :induce-crash-all (:f %))))
-                            history)
+            nodes (set (map topo/node-name (rdb/active-cluster-nodes test)))
+            crashes (filter #(completed-cluster-crash? nodes %) history)
             verifies (filter #(= :crash-final-verify (:f %)) ok-ops)
             errors
             (vec
@@ -1100,11 +1108,15 @@
                   :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)]
                   :when (and found? (seq valid-shas) (not (contains? valid-shas actual-sha256)))]
               {:type :hdd-mid-run-corrupt-read :key key :expected valid-shas :actual actual-sha256})
-            slow-faults (filter #(or (and (= :nemesis (:process %))
-                                          (= :slow-disk (:f %)))
-                                     (and (= :ok (:type %))
-                                          (= :induce-slow-disk (:f %))))
-                                 history)
+            slow-faults (filter (fn [{:keys [process type f value error]}]
+                                  (and (nil? error)
+                                       (or (and (= :nemesis process) (= :info type) (= :slow-disk f))
+                                           (and (= :ok type) (= :induce-slow-disk f) (true? (:induced? value))))
+                                       (:node value) (string? (:dir value)) (seq (:dir value))
+                                       (case (:mode value)
+                                         "io-stress" true
+                                         "cgroup-v2" (boolean (re-matches #"[0-9]+:[0-9]+" (str (:maj-min value))))
+                                         false))) history)
             verifies (filter #(= :hdd-final-verify (:f %)) ok-ops)
             final-errors
             (concat

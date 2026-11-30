@@ -784,7 +784,7 @@
                             "echo $! > \"" dir "/" slow-disk-pid-name "\"; "
                             "echo \"io-stress none\"")
                 res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-                raw (str/trim (str (get res node "io-stress none")))
+                raw (str/trim (str (get res node)))
                 [mode mm] (str/split raw #"\s+" 2)
                 maj-min (when (and mm (not= "none" mm)) mm)
                 rec {:node node :dir dir :mode mode :maj-min maj-min

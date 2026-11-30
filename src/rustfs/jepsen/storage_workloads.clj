@@ -75,12 +75,16 @@
       ;; The workload owns the power-loss barrier. A run that never crashes
       ;; must not be scored as crash recovery, even when `--faults` omits it.
       (try
-        (let [nodes (rdb/active-cluster-nodes test)]
-          (c/on-nodes test nodes (fn [t n] (db/kill! (:db t) t n)))
-          (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))
-          (doseq [n nodes]
-            (rdb/wait-ready! test n))
-          (assoc op :type :ok :value {:crashed? true :nodes (mapv topo/node-name nodes)}))
+        (let [nodes (rdb/active-cluster-nodes test)
+              killed (try
+                       (c/on-nodes test nodes (fn [t n] (db/kill! (:db t) t n)))
+                       (finally
+                         (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))))]
+          (doseq [n nodes] (rdb/wait-ready! test n))
+          (assoc op :type :ok
+                 :value {:crashed? (and (seq nodes) (= (set nodes) (set (keys killed)))
+                                        (every? #{:killed} (vals killed)))
+                         :kill-results killed :nodes (mapv topo/node-name nodes)}))
         (catch Throwable e
           (assoc op :type :info :error [:induce-crash-all (.getMessage e)])))
 
