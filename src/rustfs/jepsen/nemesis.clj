@@ -1,29 +1,73 @@
 (ns rustfs.jepsen.nemesis
   "Fault-injection nemesis composition for RustFS Jepsen runs.
 
-  Composes the selected packages from `jepsen.nemesis.combined`:
-    - :partition    -> network splits (halves, majorities-ring, random node)
-    - :kill         -> SIGKILL + restart of rustfs server processes
-    - :pause        -> SIGSTOP / SIGCONT process stalls (GC/IO pause simulation)
-    - :packet       -> tc netem packet delay, loss, reorder, and corruption
-    - :drive        -> chmod 000 drive access denial + restoration
-    - :slow-drive   -> kernel `dm-delay` gray-failure I/O latency on Linux block
-                       devices (with cleanly guarded `tc netem` fallback)
-    - :flakey-drive -> kernel `dm-flakey` intermittent `EIO` read/write error
-                       injection on Linux loop/block devices with safe teardown
-    - :clock        -> clock skew bumps (VM / bare-metal nodes only)"
+  Composes standard packages from `jepsen.nemesis.combined`:
+    - :partition            -> symmetric network splits (halves, majorities-ring, random node)
+    - :kill                 -> SIGKILL + restart of rustfs server processes
+    - :pause                -> SIGSTOP / SIGCONT process stalls (GC/IO pause simulation)
+    - :packet               -> tc netem delay, loss, reorder, duplicate, and corruption
+    - :clock                -> clock skew bumps (VM / bare-metal nodes only)
+
+  Plus 11 RustFS-specific storage & network chaos nemeses:
+    - :drive                -> deny drive traversal (`chmod 0000`) and restore original mode
+    - :drive-ro             -> read-only drive (`chmod 0555`) inducing write-asymmetry & stale reads
+    - :slow-disk            -> HDD / gray-failure single-drive throttle (`cgroup v2 io.max` or direct-IO queue saturation)
+    - :bitrot               -> on-disk shard bit-flip, 1-byte tail truncation, & xl.meta corruption + manual deep heal
+    - :silent-bitrot        -> on-disk shard bit-flip, 1-byte tail truncation, & xl.meta corruption WITHOUT manual heal (autonomous Scanner deep-scan verification)
+    - :disk-full            -> bounded ENOSPC balloon exhaustion on a single drive + cleanup
+    - :crash-all            -> simultaneous full-cluster SIGKILL power-loss simulation + restart
+    - :asymmetric-partition -> one-way TCP drops & non-transitive bridge partitions on S3/RPC port
+    - :site-wan-partition   -> cross-site iptables isolation between Site A and Site B (`:dual-3x2`)
+    - :site-wan-clog        -> cross-site WAN netem delay/jitter/loss between Site A and Site B (`:dual-3x2`)
+    - :clock-jump           -> large forward wall-clock jump (+45d default, `:single` or `:cluster` scope, VMs only)"
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.control :as c]
+            [jepsen.db :as db]
             [jepsen.generator :as gen]
             [jepsen.nemesis :as nemesis]
             [jepsen.nemesis.combined :as nc]
+            [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.db :as rdb]
             [rustfs.jepsen.topology :as topo]))
 
 (def supported-faults
-  #{:partition :kill :pause :packet :drive :slow-drive :flakey-drive :clock})
+  #{:partition
+    :kill
+    :pause
+    :packet
+    :drive
+    :drive-ro
+    :slow-drive
+    :flakey-drive
+    :slow-disk
+    :bitrot
+    :silent-bitrot
+    :disk-full
+    :crash-all
+    :asymmetric-partition
+    :site-wan-partition
+    :site-wan-clog
+    :clock
+    :clock-jump})
+
+(def ^:private asym-chain "JEPSEN_ASYM")
+(def ^:private site-wan-chain "JEPSEN_SITE_WAN")
+(def ^:private site-wan-out-chain "JEPSEN_WAN_OUT")
+(def ^:private enospc-balloon-name ".jepsen-enospc-balloon")
+(def ^:private slow-disk-load-name ".jepsen-slow-disk-load")
+(def ^:private slow-disk-pid-name ".jepsen-slow-disk.pid")
+(def ^:private slow-disk-cgroup "/sys/fs/cgroup/rustfs-jepsen-slow")
+
+(defn- target-active-nodes
+  [test]
+  (let [active (rdb/active-cluster-nodes test)]
+    (if (seq active) active (vec (:nodes test)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Drive Access-Denied Fault (`:drive` -> chmod 0000)
+;; ---------------------------------------------------------------------------
 
 (defn- restore-drives!
   [test faulted]
@@ -59,14 +103,14 @@
       (invoke! [_ test op]
         (case (:f op)
           :fail-drive
-          (let [node (rand-nth (:nodes test))
+          (let [node (rand-nth (target-active-nodes test))
                 drives (:drives-per-node (get topo/topologies (:topology test)))
                 idx (inc (rand-int drives))
                 dir (topo/data-dir idx)]
             (c/on-nodes test [node]
                         (fn [_ _]
                           (c/su
-                           (let [mode (c/exec :stat :-c "%a" dir)]
+                           (let [mode (str/trim (str (c/exec :stat :-c "%a" dir)))]
                              ;; Track the original mode even if chmod succeeds
                              ;; remotely and its SSH response is lost.
                              (swap! faulted update [node dir] #(or % mode))
@@ -97,7 +141,930 @@
               :color "#D97706"}}}))
 
 ;; ---------------------------------------------------------------------------
-;; Kernel Block-Device Gray-Failure Nemeses (:slow-drive & :flakey-drive)
+;; 2. Read-Only Drive / Write-Asymmetry Fault (`:drive-ro` -> chmod 0555)
+;; ---------------------------------------------------------------------------
+
+(defn readonly-drive-fault-nemesis
+  "Switches one drive directory to read-only (`0555`) so RustFS continues reading
+  potentially stale shards from that drive while all writes fail with EACCES."
+  []
+  (let [faulted (atom {})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:readonly-drive :restore-readonly-drive})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :readonly-drive
+          (let [node (rand-nth (target-active-nodes test))
+                drives (:drives-per-node (get topo/topologies (:topology test)))
+                idx (inc (rand-int drives))
+                dir (topo/data-dir idx)]
+            (c/on-nodes test [node]
+                        (fn [_ _]
+                          (c/su
+                           (let [mode (str/trim (str (c/exec :stat :-c "%a" dir)))]
+                             (swap! faulted update [node dir] #(or % mode))
+                             (c/exec :chmod "0555" dir)))
+                          (c/sudo rdb/daemon-user (c/exec :test :-x dir))
+                          (c/sudo rdb/daemon-user (c/exec :test :! :-w dir))))
+            (info "Set drive read-only" node dir)
+            (assoc op :value {:node node :dir dir}))
+
+          :restore-readonly-drive
+          (let [targets (restore-drives! test faulted)]
+            (info "Restored read-only drives" targets)
+            (assoc op :value targets))))
+
+      (teardown! [_ test]
+        (restore-drives! test faulted)))))
+
+(defn readonly-drive-fault-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :drive-ro)
+    {:nemesis (readonly-drive-fault-nemesis)
+     :generator (->> (cycle [{:type :info :f :readonly-drive}
+                             {:type :info :f :restore-readonly-drive}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restore-readonly-drive})
+     :perf #{{:name "drive-ro"
+              :start #{:readonly-drive}
+              :stop #{:restore-readonly-drive}
+              :color "#B45309"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 3. Silent On-Disk Bitrot, Tail Truncation & xl.meta Corruption (`:bitrot`)
+;; ---------------------------------------------------------------------------
+
+(defn inject-bitrot-on-node!
+  "Corrupt up to 2 object shard files (`part.*`) and 1 `xl.meta` inside `bucket`
+  on a single drive of `node` (never touching `.rustfs.sys` or `format.json`).
+  Returns `{:node :dir :part-flipped :part-truncated :xl-meta-corrupted :injected?}`."
+  [test node drive-idx bucket]
+  (let [dir (str (topo/data-dir drive-idx) "/" bucket)
+        script (str "set -e; "
+                    "if [ ! -d \"" dir "\" ]; then echo '0 0 0'; exit 0; fi; "
+                    "parts=($(find \"" dir "\" -type f -name 'part.*' 2>/dev/null | sort | head -n 2)); "
+                    "metas=($(find \"" dir "\" -type f -name 'xl.meta' 2>/dev/null | sort | head -n 1)); "
+                    "pf=0; pt=0; mc=0; "
+                    "if [ ${#parts[@]} -ge 1 ]; then "
+                    "  printf '\\xff' | dd of=\"${parts[0]}\" bs=1 count=1 conv=notrunc status=none; pf=1; "
+                    "fi; "
+                    "if [ ${#parts[@]} -ge 2 ]; then "
+                    "  sz=$(stat -c '%s' \"${parts[1]}\"); "
+                    "  if [ \"$sz\" -gt 1 ]; then truncate -s $((sz - 1)) \"${parts[1]}\"; pt=1; fi; "
+                    "fi; "
+                    "if [ ${#metas[@]} -ge 1 ]; then "
+                    "  msz=$(stat -c '%s' \"${metas[0]}\"); "
+                    "  if [ \"$msz\" -gt 8 ]; then "
+                    "    printf '\\xde\\xad\\xbe\\xef' | dd of=\"${metas[0]}\" bs=1 seek=$((msz / 2)) count=4 conv=notrunc status=none; mc=1; "
+                    "  fi; "
+                    "fi; "
+                    "echo \"$pf $pt $mc\"")
+        res (c/on-nodes test [node]
+                        (fn [_ _]
+                          (c/su (c/exec :bash :-c script))))
+        raw (str/trim (str (get res node "0 0 0")))
+        [pf pt mc] (mapv #(try (Long/parseLong %) (catch Throwable _ 0))
+                         (str/split raw #"\s+"))]
+    {:node node
+     :dir dir
+     :part-flipped (or pf 0)
+     :part-truncated (or pt 0)
+     :xl-meta-corrupted (or mc 0)
+     :injected? (pos? (+ (or pf 0) (or pt 0) (or mc 0)))}))
+
+(defn trigger-deep-heal!
+  "Trigger RustFS deep bitrot heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode: 2`)."
+  [test]
+  (let [node (first (target-active-nodes test))
+        endpoint (topo/endpoint-url node (:s3-port test 9000))
+        http (admin/make-http-client (:request-timeout-ms test 10000))]
+    (try
+      (let [resp (admin/trigger-bucket-heal! {:http http
+                                              :endpoint endpoint
+                                              :bucket (:bucket test "jepsen")
+                                              :scan-mode 2
+                                              :recursive? true
+                                              :access-key (:access-key test)
+                                              :secret-key (:secret-key test)
+                                              :timeout-ms 30000})]
+        {:node node :status (:status resp) :healed? (<= 200 (:status resp) 299)})
+      (catch Throwable e
+        {:node node :status 0 :healed? false :error (.getMessage e)})
+      (finally
+        (admin/close-http-client! http)))))
+
+(defn bitrot-fault-nemesis
+  "Injects bounded on-disk bit-flips, 1-byte tail truncation, and `xl.meta`
+  corruption on one drive (within EC parity tolerance), then triggers deep heal."
+  []
+  (reify
+    nemesis/Reflection
+    (fs [_] #{:corrupt-shard :heal-bitrot})
+
+    nemesis/Nemesis
+    (setup! [this _test] this)
+
+    (invoke! [_ test op]
+      (case (:f op)
+        :corrupt-shard
+        (let [node (rand-nth (target-active-nodes test))
+              drives (:drives-per-node (get topo/topologies (:topology test)))
+              idx (inc (rand-int drives))
+              result (inject-bitrot-on-node! test node idx (:bucket test "jepsen"))]
+          (info "Bitrot injection result" result)
+          (assoc op :value result))
+
+        :heal-bitrot
+        (let [result (trigger-deep-heal! test)]
+          (info "Triggered deep bitrot heal" result)
+          (assoc op :value result))))
+
+    (teardown! [_ _test])))
+
+(defn bitrot-fault-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :bitrot)
+    {:nemesis (bitrot-fault-nemesis)
+     :generator (->> (cycle [{:type :info :f :corrupt-shard}
+                             {:type :info :f :heal-bitrot}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :heal-bitrot})
+     :perf #{{:name "bitrot"
+              :start #{:corrupt-shard}
+              :stop #{:heal-bitrot}
+              :color "#DC2626"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 3b. Autonomous Silent Bitrot Fault (`:silent-bitrot`, NO Manual Heal API)
+;; ---------------------------------------------------------------------------
+
+(defn snapshot-drive-files!
+  "Collect `{path {:size n :sha256 hex}}` for `part.*` and `xl.meta` files under
+  `<data<drive-idx>>/<bucket>` on `node` via SSH."
+  [test node drive-idx bucket]
+  (let [dir (str (topo/data-dir drive-idx) "/" bucket)
+        script (str "if [ -d \"" dir "\" ]; then "
+                    "find \"" dir "\" -type f \\( -name 'part.*' -o -name 'xl.meta' \\) 2>/dev/null "
+                    "| sort | while IFS= read -r f; do "
+                    "  sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
+                    "  sh=$(sha256sum \"$f\" 2>/dev/null | awk '{print $1}'); "
+                    "  printf '%s|%s|%s\\n' \"$f\" \"$sz\" \"$sh\"; "
+                    "done; fi")
+        res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+        raw (str (get res node ""))]
+    (into {}
+          (for [line (str/split-lines raw)
+                :when (not (str/blank? line))
+                :let [[path sz sh] (str/split line #"\|" 3)]
+                :when (and (seq path) (seq sh))]
+            [path {:size (try (Long/parseLong sz) (catch Throwable _ 0))
+                   :sha256 sh}]))))
+
+(defn inject-silent-bitrot-on-node!
+  "Record pre-corruption on-disk SHA-256/size snapshots, corrupt `part.*`
+  (bit-flip + 1-byte tail truncation) and `xl.meta` inside `bucket` on `node`,
+  and record post-corruption metadata WITHOUT calling any manual heal endpoint.
+  Allows autonomous Data Scanner deep-scan repair verification."
+  [test node drive-idx bucket]
+  (let [pre (snapshot-drive-files! test node drive-idx bucket)
+        corrupt-res (inject-bitrot-on-node! test node drive-idx bucket)
+        post (if (:injected? corrupt-res)
+               (snapshot-drive-files! test node drive-idx bucket)
+               pre)
+        mutated (into {}
+                      (for [[p before] pre
+                            :let [after (get post p)]
+                            :when (and after (not= before after))]
+                        [p {:before before
+                            :after after
+                            :kind (if (str/ends-with? p "/xl.meta") :xl-meta :part)}]))]
+    (assoc corrupt-res
+           :drive-idx drive-idx
+           :bucket bucket
+           :mutated-files mutated
+           :mutated-count (count mutated)
+           :manual-heal-called? false)))
+
+(defn silent-bitrot-fault-nemesis
+  "Injects bounded silent on-disk bitrot (bit-flip on `part.*`, 1-byte tail
+  truncation on `part.*`, and mid-file `xl.meta` corruption) on configurable
+  Site A target bucket(s) WITHOUT calling `POST /v3/heal`. Caps concurrent
+  corrupted drives per bucket at `(max 1 (dec (:parity spec)))` so injections
+  never exceed erasure parity redundancy, and records pre/post corruption
+  metadata so autonomous Data Scanner deep-scan repair can be audited."
+  []
+  (let [records (atom [])]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:inject-silent-bitrot :check-silent-bitrot})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :inject-silent-bitrot
+          (let [active-site-a (topo/site-a-nodes (assoc test :nodes (target-active-nodes test)))
+                spec (get topo/topologies (:topology test))
+                drives (long (:drives-per-node spec 2))
+                max-corrupt (max 1 (dec (long (:parity spec 3))))
+                all-slots (vec (for [n active-site-a
+                                     d (range 1 (inc drives))]
+                                 [n d]))
+                buckets (vec (or (seq (:silent-bitrot-buckets test))
+                                 [(:bucket test "jepsen")]))
+                slots-for-bkt (fn [bkt]
+                                (into #{}
+                                      (comp (filter #(and (= bkt (:bucket %))
+                                                          (not (:healed-for-cap? %))))
+                                            (map (fn [r] [(:node r) (:drive-idx r)])))
+                                      @records))
+                eligible-bkts (vec (filter #(< (count (slots-for-bkt %)) max-corrupt) buckets))]
+            (if (or (empty? all-slots) (empty? eligible-bkts))
+              (let [bkt (first buckets)
+                    res {:bucket bkt
+                         :skipped? true
+                         :reason :parity-cap-reached
+                         :corrupted-drives (count (slots-for-bkt bkt))
+                         :max-corrupt-drives max-corrupt
+                         :injected? false
+                         :manual-heal-called? false}]
+                (info "Silent bitrot injection skipped at parity cap" res)
+                (assoc op :value res))
+              (let [bucket (rand-nth eligible-bkts)
+                    used (slots-for-bkt bucket)
+                    candidates (vec (remove used all-slots))
+                    [node idx] (rand-nth (if (seq candidates) candidates all-slots))
+                    result (inject-silent-bitrot-on-node! test node idx bucket)]
+                (when (:injected? result)
+                  (swap! records conj (assoc result :healed-for-cap? false))
+                  (when-let [a (:silent-bitrot-atom test)]
+                    (swap! a conj result)))
+                (info "Silent bitrot injection result (no manual heal)" (dissoc result :mutated-files))
+                (assoc op :value result))))
+
+          :check-silent-bitrot
+          (let [entries @records
+                evaluated (mapv (fn [{:keys [node drive-idx bucket mutated-files] :as entry}]
+                                  (let [current (try
+                                                  (snapshot-drive-files! test node drive-idx bucket)
+                                                  (catch Throwable _ {}))
+                                        healed (count (filter (fn [[p {:keys [before]}]]
+                                                                (= before (get current p)))
+                                                              mutated-files))
+                                        total (count mutated-files)
+                                        confirmed-healed? (and (pos? total) (= total healed))]
+                                    {:entry (assoc entry :healed-for-cap? confirmed-healed?)
+                                     :check {:node node
+                                             :drive-idx drive-idx
+                                             :bucket bucket
+                                             :total-mutated total
+                                             :autonomously-healed healed
+                                             :all-healed? (= total healed)}}))
+                                entries)
+                checks (mapv :check evaluated)]
+            (reset! records (mapv :entry evaluated))
+            (info "Silent bitrot autonomous scan status" checks)
+            (assoc op :value {:injections (count entries)
+                              :checks checks
+                              :manual-heal-called? false}))))
+
+      (teardown! [_ _test]))))
+
+(defn silent-bitrot-fault-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :silent-bitrot)
+    {:nemesis (silent-bitrot-fault-nemesis)
+     :generator (->> (cycle [{:type :info :f :inject-silent-bitrot}
+                             {:type :info :f :check-silent-bitrot}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :check-silent-bitrot})
+     :perf #{{:name "silent-bitrot"
+              :start #{:inject-silent-bitrot}
+              :stop #{:check-silent-bitrot}
+              :color "#9F1239"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 4. Bounded Disk-Full (`:disk-full` / ENOSPC) Nemesis
+;; ---------------------------------------------------------------------------
+
+(defn- clear-balloons!
+  [test balloons]
+  (let [targets @balloons]
+    (doseq [[node path :as target] targets]
+      (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :rm :-f path))))
+      (swap! balloons disj target))
+    (vec targets)))
+
+(defn disk-full-fault-nemesis
+  "Exhausts free space on a single dedicated drive mount (or up to `--enospc-max-mb`)
+  with a removable balloon file to exercise RustFS `DiskError::DiskFull` and
+  ENOSPC `DeleteObject` recovery (`#9461`), then reclaims space cleanly."
+  []
+  (let [balloons (atom #{})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:fill-disk :clear-disk-full})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :fill-disk
+          (let [node (rand-nth (target-active-nodes test))
+                drives (:drives-per-node (get topo/topologies (:topology test)))
+                idx (inc (rand-int drives))
+                dir (topo/data-dir idx)
+                balloon (str dir "/" enospc-balloon-name)
+                max-mb (long (:enospc-max-mb test 6144))
+                ;; Safety: only fill to true ENOSPC when the drive is a dedicated
+                ;; mount (st_dev != '/') or its free space is <= max-mb so we never
+                ;; exhaust a shared host root filesystem.
+                script (str "set -e; "
+                            "root_dev=$(stat -c '%d' /); "
+                            "dir_dev=$(stat -c '%d' \"" dir "\"); "
+                            "avail_kb=$(df -Pk \"" dir "\" | awk 'NR==2 {print $4}'); "
+                            "max_kb=" (* max-mb 1024) "; "
+                            "if [ \"$dir_dev\" = \"$root_dev\" ] && [ \"$avail_kb\" -gt \"$max_kb\" ]; then "
+                            "  echo \"skipped-shared-root $avail_kb\"; exit 0; "
+                            "fi; "
+                            "fill_kb=$avail_kb; "
+                            "if [ \"$fill_kb\" -gt \"$max_kb\" ]; then fill_kb=$max_kb; fi; "
+                            "(fallocate -l $((fill_kb * 1024)) \"" balloon "\" 2>/dev/null "
+                            " || dd if=/dev/zero of=\"" balloon "\" bs=1M count=$(( (fill_kb / 1024) + 2 )) status=none 2>/dev/null "
+                            " || true); "
+                            "echo \"filled $fill_kb\"")]
+            (swap! balloons conj [node balloon])
+            (let [res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+                  out (str/trim (str (get res node "")))]
+              (info "Disk-full fault result" node dir out)
+              (assoc op :value {:node node :dir dir :balloon balloon :status out})))
+
+          :clear-disk-full
+          (let [cleared (clear-balloons! test balloons)]
+            (info "Cleared disk-full balloons" cleared)
+            (assoc op :value cleared))))
+
+      (teardown! [_ test]
+        (clear-balloons! test balloons)))))
+
+(defn disk-full-fault-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :disk-full)
+    {:nemesis (disk-full-fault-nemesis)
+     :generator (->> (cycle [{:type :info :f :fill-disk}
+                             {:type :info :f :clear-disk-full}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :clear-disk-full})
+     :perf #{{:name "disk-full"
+              :start #{:fill-disk}
+              :stop #{:clear-disk-full}
+              :color "#7C3AED"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 5. Simultaneous Full-Cluster Crash / Power-Loss Nemesis (`:crash-all`)
+;; ---------------------------------------------------------------------------
+
+(defn crash-all-nemesis
+  "Simultaneously SIGKILLs every active RustFS node in parallel to simulate total
+  datacenter power loss, then restarts all active nodes to test fsync durability
+  barriers, atomic `xl.meta` recovery, and post-reboot distributed lock recovery."
+  []
+  (reify
+    nemesis/Reflection
+    (fs [_] #{:crash-all :restart-all})
+
+    nemesis/Nemesis
+    (setup! [this _test] this)
+
+    (invoke! [_ test op]
+      (let [nodes (target-active-nodes test)]
+        (case (:f op)
+          :crash-all
+          (let [res (c/on-nodes test nodes (fn [t n] (db/kill! (:db t) t n)))]
+            (info "Simultaneously killed all active nodes" nodes)
+            (assoc op :value res))
+
+          :restart-all
+          (let [res (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n)))]
+            (info "Restarted all active nodes after power loss" nodes)
+            (assoc op :value res)))))
+
+    (teardown! [_ test]
+      (try
+        (let [nodes (target-active-nodes test)]
+          (c/on-nodes test nodes (fn [t n] (db/start! (:db t) t n))))
+        (catch Throwable e
+          (warn e "Best-effort restart during crash-all teardown failed"))))))
+
+(defn crash-all-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :crash-all)
+    {:nemesis (crash-all-nemesis)
+     :generator (->> (cycle [{:type :info :f :crash-all}
+                             {:type :info :f :restart-all}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restart-all})
+     :perf #{{:name "crash-all"
+              :start #{:crash-all}
+              :stop #{:restart-all}
+              :color "#991B1B"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 6. Asymmetric One-Way & Non-Transitive Bridge Partition (`:asymmetric-partition`)
+;; ---------------------------------------------------------------------------
+
+(defn- clear-asymmetric-rules!
+  [test touched-nodes]
+  (let [nodes (vec @touched-nodes)]
+    (when (seq nodes)
+      (c/on-nodes test nodes
+                  (fn [_ _]
+                    (c/su
+                     (c/exec :bash :-c
+                             (str "iptables -D INPUT -j " asym-chain " 2>/dev/null || true; "
+                                  "iptables -F " asym-chain " 2>/dev/null || true; "
+                                  "iptables -X " asym-chain " 2>/dev/null || true")))))
+      (reset! touched-nodes #{}))
+    nodes))
+
+(defn asymmetric-partition-plan
+  "Compute an asymmetric iptables drop plan over `nodes`:
+    - `:one-way`: drop traffic from `src` -> `dst` on `port` only (`dst` -> `src` stays open)
+    - `:bridge`:  cut `first` <-> `last` on `port` while intermediate bridge node(s) talk to both."
+  [nodes mode port]
+  (let [ns (vec nodes)]
+    (when (>= (count ns) 2)
+      (case mode
+        :one-way
+        {:mode :one-way
+         :drops [{:on (second ns) :from (first ns) :port port}]}
+
+        :bridge
+        (if (>= (count ns) 3)
+          {:mode :bridge
+           :bridge (second ns)
+           :drops [{:on (first ns) :from (last ns) :port port}
+                   {:on (last ns) :from (first ns) :port port}]}
+          {:mode :one-way
+           :drops [{:on (second ns) :from (first ns) :port port}]})))))
+
+(defn asymmetric-partition-nemesis
+  "Injects one-way TCP drops and non-transitive bridge partitions on the RustFS
+  S3/RPC port using a dedicated `JEPSEN_ASYM` iptables chain (never touching SSH)."
+  []
+  (let [touched (atom #{})
+        toggle (atom 0)]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:start-asymmetric-partition :stop-asymmetric-partition})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :start-asymmetric-partition
+          (let [nodes (shuffle (target-active-nodes test))
+                mode (if (even? (swap! toggle inc)) :one-way :bridge)
+                port (:s3-port test 9000)
+                plan (asymmetric-partition-plan nodes mode port)]
+            (clear-asymmetric-rules! test touched)
+            (doseq [{:keys [on from]} (:drops plan)]
+              (swap! touched conj on)
+              (c/on-nodes test [on]
+                          (fn [_ _]
+                            (c/su
+                             (c/exec :bash :-c
+                                     (str "iptables -N " asym-chain " 2>/dev/null || true; "
+                                          "iptables -C INPUT -j " asym-chain " 2>/dev/null || iptables -I INPUT 1 -j " asym-chain "; "
+                                          "iptables -A " asym-chain " -s " (topo/node-name from)
+                                          " -p tcp --dport " port " -j DROP"))))))
+            (info "Applied asymmetric partition" plan)
+            (assoc op :value plan))
+
+          :stop-asymmetric-partition
+          (let [healed (clear-asymmetric-rules! test touched)]
+            (info "Cleared asymmetric partition on nodes" healed)
+            (assoc op :value healed))))
+
+      (teardown! [_ test]
+        (clear-asymmetric-rules! test touched)))))
+
+(defn asymmetric-partition-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :asymmetric-partition)
+    {:nemesis (asymmetric-partition-nemesis)
+     :generator (->> (cycle [{:type :info :f :start-asymmetric-partition}
+                             {:type :info :f :stop-asymmetric-partition}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :stop-asymmetric-partition})
+     :perf #{{:name "asym-partition"
+              :start #{:start-asymmetric-partition}
+              :stop #{:stop-asymmetric-partition}
+              :color "#0891B2"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 7. HDD Slow-Disk / Gray-Failure Fault (`:slow-disk`)
+;; ---------------------------------------------------------------------------
+
+(defn- clear-slow-disks!
+  [test active]
+  (let [entries @active]
+    (doseq [[target info-map] entries]
+      (let [[node dir] target
+            maj-min (:maj-min info-map)
+            script (str "set -e; "
+                        (when (and maj-min (not (str/blank? maj-min)))
+                          (str "if [ -w \"" slow-disk-cgroup "/io.max\" ]; then "
+                               "  echo \"" maj-min " rbps=max wbps=max riops=max wiops=max\" > \"" slow-disk-cgroup "/io.max\" 2>/dev/null || true; "
+                               "fi; "))
+                        "if [ -f \"" dir "/" slow-disk-pid-name "\" ]; then "
+                        "  kill -9 $(cat \"" dir "/" slow-disk-pid-name "\") 2>/dev/null || true; "
+                        "  rm -f \"" dir "/" slow-disk-pid-name "\"; "
+                        "fi; "
+                        "rm -f \"" dir "/" slow-disk-load-name "\"")]
+        (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script)))))
+      (swap! active dissoc target))
+    (vec (keys entries))))
+
+(defn slow-disk-fault-nemesis
+  "Simulates a degraded/sub-healthy HDD (gray failure) on a single drive without
+  taking the drive offline:
+    1. Prefers Linux cgroup v2 `io.max` throttling on the drive's block device
+       (`MAJ:MIN`) so ONLY the targeted drive drops to HDD throughput/IOPS while
+       sibling drives on the same node stay at full speed.
+    2. Falls back cleanly to bounded direct-I/O + fsync queue saturation inside
+       the target drive directory when cgroup v2 `io` controller is unavailable."
+  []
+  (let [active (atom {})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:slow-disk :restore-slow-disk})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :slow-drive
+    :flakey-drive
+    :slow-disk
+          (let [node (rand-nth (target-active-nodes test))
+                drives (:drives-per-node (get topo/topologies (:topology test)))
+                idx (inc (rand-int drives))
+                dir (topo/data-dir idx)
+                mbps (max 1 (long (:slow-disk-mbps test 4)))
+                iops (max 5 (long (:slow-disk-iops test 40)))
+                rbps (* mbps 1024 1024)
+                wbps (max 1048576 (quot rbps 2))
+                wiops (max 5 (quot iops 2))
+                script (str "set -e; "
+                            "src=$(findmnt -no SOURCE --target \"" dir "\" 2>/dev/null || true); "
+                            "mm=$( [ -n \"$src\" ] && lsblk -no MAJ:MIN \"$src\" 2>/dev/null | head -n 1 || true ); "
+                            "if [ -n \"$mm\" ] && [ -f /sys/fs/cgroup/cgroup.controllers ] && grep -qw io /sys/fs/cgroup/cgroup.controllers; then "
+                            "  echo '+io' > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true; "
+                            "  mkdir -p \"" slow-disk-cgroup "\" 2>/dev/null || true; "
+                            "  if [ -w \"" slow-disk-cgroup "/io.max\" ] && [ -f \"" rdb/pid-file "\" ]; then "
+                            "    pid=$(cat \"" rdb/pid-file "\" 2>/dev/null || true); "
+                            "    if [ -n \"$pid\" ]; then echo \"$pid\" > \"" slow-disk-cgroup "/cgroup.procs\" 2>/dev/null || true; fi; "
+                            "    echo \"$mm rbps=" rbps " wbps=" wbps " riops=" iops " wiops=" wiops "\" > \"" slow-disk-cgroup "/io.max\" 2>/dev/null && "
+                            "      { echo \"cgroup-v2 $mm\"; exit 0; }; "
+                            "  fi; "
+                            "fi; "
+                            ;; Fallback: bounded direct-IO + fsync loop saturating only this drive
+                            "nohup bash -c 'while true; do dd if=/dev/zero of=\"" dir "/" slow-disk-load-name "\" bs=64k count=64 conv=fdatasync status=none 2>/dev/null || sleep 0.2; done' >/dev/null 2>&1 & "
+                            "echo $! > \"" dir "/" slow-disk-pid-name "\"; "
+                            "echo \"io-stress none\"")
+                res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+                raw (str/trim (str (get res node "io-stress none")))
+                [mode mm] (str/split raw #"\s+" 2)
+                maj-min (when (and mm (not= "none" mm)) mm)
+                rec {:node node :dir dir :mode mode :maj-min maj-min
+                     :rbps rbps :wbps wbps :riops iops :wiops wiops}]
+            (swap! active assoc [node dir] rec)
+            (info "Injected HDD slow-disk gray failure" rec)
+            (assoc op :value rec))
+
+          :restore-slow-disk
+          (let [restored (clear-slow-disks! test active)]
+            (info "Restored slow-disk drives" restored)
+            (assoc op :value restored))))
+
+      (teardown! [_ test]
+        (clear-slow-disks! test active)))))
+
+(defn slow-disk-fault-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :slow-disk)
+    {:nemesis (slow-disk-fault-nemesis)
+     :generator (->> (cycle [{:type :info :f :slow-disk}
+                             {:type :info :f :restore-slow-disk}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restore-slow-disk})
+     :perf #{{:name "slow-disk"
+              :start #{:slow-disk}
+              :stop #{:restore-slow-disk}
+              :color "#EA580C"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 8. Dual-Site WAN Partition & WAN Clog Nemeses (`:site-wan-partition`, `:site-wan-clog`)
+;; ---------------------------------------------------------------------------
+
+(defn site-wan-partition-plan
+  "Compute a cross-site iptables DROP plan isolating Site A from Site B on the
+  RustFS S3/RPC port (never blocking intra-site traffic or SSH). Returns `nil`
+  when `test` does not have both Site A and Site B nodes."
+  [test]
+  (let [site-a (topo/site-a-nodes test)
+        site-b (topo/site-b-nodes test)
+        port (:s3-port test 9000)]
+    (when (and (seq site-a) (seq site-b))
+      {:site-a site-a
+       :site-b site-b
+       :port port
+       :drops (vec (concat (for [a site-a b site-b] {:on a :from b :port port})
+                           (for [b site-b a site-a] {:on b :from a :port port})))})))
+
+(defn- clear-site-wan-partition!
+  [test touched]
+  (let [nodes (vec @touched)]
+    (when (seq nodes)
+      (c/on-nodes test nodes
+                  (fn [_ _]
+                    (c/su
+                     (c/exec :bash :-c
+                             (str "iptables -D INPUT -j " site-wan-chain " 2>/dev/null || true; "
+                                  "iptables -F " site-wan-chain " 2>/dev/null || true; "
+                                  "iptables -X " site-wan-chain " 2>/dev/null || true; "
+                                  "iptables -D OUTPUT -j " site-wan-out-chain " 2>/dev/null || true; "
+                                  "iptables -F " site-wan-out-chain " 2>/dev/null || true; "
+                                  "iptables -X " site-wan-out-chain " 2>/dev/null || true")))))
+      (reset! touched #{}))
+    nodes))
+
+(defn site-wan-partition-nemesis
+  "Partitions Site A from Site B on `:dual-3x2` symmetrically across both
+  `--dport` and `--sport` on dedicated `INPUT` (`JEPSEN_SITE_WAN`) and `OUTPUT`
+  (`JEPSEN_WAN_OUT`) chains (severing both new connections and ephemeral-port
+  return traffic while leaving intra-site quorum and SSH intact), then heals so
+  Scanner-driven site & bucket replication backfill can converge."
+  []
+  (let [touched (atom #{})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:start-site-wan-partition :stop-site-wan-partition})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :start-site-wan-partition
+          (if-let [plan (site-wan-partition-plan test)]
+            (do
+              (clear-site-wan-partition! test touched)
+              (let [by-node (group-by :on (:drops plan))]
+                (doseq [[on drops] by-node]
+                  (swap! touched conj on)
+                  (let [rules (str/join "; "
+                                        (mapcat (fn [{:keys [from port]}]
+                                                  (let [peer (topo/node-name from)]
+                                                    [(str "iptables -A " site-wan-chain
+                                                          " -s " peer " -p tcp --dport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-chain
+                                                          " -s " peer " -p tcp --sport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-out-chain
+                                                          " -d " peer " -p tcp --dport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-out-chain
+                                                          " -d " peer " -p tcp --sport " port " -j DROP")]))
+                                                drops))]
+                    (c/on-nodes test [on]
+                                (fn [_ _]
+                                  (c/su
+                                   (c/exec :bash :-c
+                                           (str "iptables -N " site-wan-chain " 2>/dev/null || true; "
+                                                "iptables -C INPUT -j " site-wan-chain " 2>/dev/null || iptables -I INPUT 1 -j " site-wan-chain "; "
+                                                "iptables -N " site-wan-out-chain " 2>/dev/null || true; "
+                                                "iptables -C OUTPUT -j " site-wan-out-chain " 2>/dev/null || iptables -I OUTPUT 1 -j " site-wan-out-chain "; "
+                                                rules))))))))
+              (info "Applied cross-site WAN partition between" (:site-a plan) "and" (:site-b plan))
+              (assoc op :value plan))
+            (assoc op :value {:skipped? true :reason :not-dual-site}))
+
+          :stop-site-wan-partition
+          (let [healed (clear-site-wan-partition! test touched)]
+            (info "Healed cross-site WAN partition on nodes" healed)
+            (assoc op :value healed))))
+
+      (teardown! [_ test]
+        (clear-site-wan-partition! test touched)))))
+
+(defn site-wan-partition-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :site-wan-partition)
+    {:nemesis (site-wan-partition-nemesis)
+     :generator (->> (cycle [{:type :info :f :start-site-wan-partition}
+                             {:type :info :f :stop-site-wan-partition}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :stop-site-wan-partition})
+     :perf #{{:name "site-wan-partition"
+              :start #{:start-site-wan-partition}
+              :stop #{:stop-site-wan-partition}
+              :color "#0284C7"}}}))
+
+(defn- clear-site-wan-clog!
+  [test touched]
+  (let [nodes (vec @touched)]
+    (when (seq nodes)
+      (c/on-nodes test nodes
+                  (fn [_ _]
+                    (c/su
+                     (c/exec :bash :-c
+                             (str "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
+                                  "dev=${dev:-eth0}; "
+                                  "tc filter del dev \"$dev\" parent 77:0 prio 49152 2>/dev/null || true; "
+                                  "tc qdisc del dev \"$dev\" parent 77:3 handle 773: 2>/dev/null || true; "
+                                  "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 77:'; then "
+                                  "  tc qdisc del dev \"$dev\" root handle 77: 2>/dev/null || true; "
+                                  "fi")))))
+      (reset! touched #{}))
+    nodes))
+
+(defn site-wan-clog-nemesis
+  "Injects WAN `tc netem` latency, jitter, and packet loss between Site A and
+  Site B on `:dual-3x2` using dedicated prio/netem handles (`77:` / `773:` /
+  `prio 49152`), verifying u32 filter installation and cleaning up only its own
+  qdisc without clobbering unrelated traffic-control rules."
+  []
+  (let [touched (atom #{})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:start-site-wan-clog :stop-site-wan-clog})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :start-site-wan-clog
+          (let [site-a (topo/site-a-nodes test)
+                site-b (topo/site-b-nodes test)
+                delay-ms (max 1 (long (:wan-delay-ms test 150)))
+                jitter-ms (max 0 (long (:wan-jitter-ms test 40)))
+                loss-pct (max 0 (long (:wan-loss-pct test 10)))]
+            (if (and (seq site-a) (seq site-b))
+              (do
+                (clear-site-wan-clog! test touched)
+                (doseq [[site-nodes peer-nodes] [[site-a site-b] [site-b site-a]]
+                        node site-nodes]
+                  (swap! touched conj node)
+                  (let [peers-str (str/join " " (map topo/node-name peer-nodes))
+                        expected-filters (count peer-nodes)
+                        script (str "set -e; "
+                                    "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
+                                    "dev=${dev:-eth0}; "
+                                    "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 77:'; then "
+                                    "  tc qdisc del dev \"$dev\" root handle 77:; "
+                                    "fi; "
+                                    "existing_root=$(tc qdisc show dev \"$dev\" 2>/dev/null | awk '$3 == \"root\" && $2 != \"0:\" && $2 != \"77:\" {print $1 \" \" $2; exit}'); "
+                                    "if [ -n \"$existing_root\" ]; then "
+                                    "  echo \"Refusing to clobber unrelated root qdisc ($existing_root) on $dev\" >&2; exit 1; "
+                                    "fi; "
+                                    "tc qdisc replace dev \"$dev\" root handle 77: prio; "
+                                    "tc qdisc replace dev \"$dev\" parent 77:3 handle 773: netem delay "
+                                    delay-ms "ms " jitter-ms "ms loss " loss-pct "%; "
+                                    "added=0; "
+                                    "for peer in " peers-str "; do "
+                                    "  ip=$(getent ahostsv4 \"$peer\" 2>/dev/null | awk '{print $1; exit}'); "
+                                    "  if [ -z \"$ip\" ]; then "
+                                    "    ip=$(getent hosts \"$peer\" 2>/dev/null | awk '{print $1; exit}'); "
+                                    "  fi; "
+                                    "  if [ -z \"$ip\" ]; then "
+                                    "    echo \"Failed to resolve IPv4 address for WAN peer $peer\" >&2; exit 1; "
+                                    "  fi; "
+                                    "  tc filter add dev \"$dev\" protocol ip parent 77:0 prio 49152 u32 match ip dst \"$ip/32\" flowid 77:3; "
+                                    "  added=$((added + 1)); "
+                                    "done; "
+                                    "installed=$(tc filter show dev \"$dev\" parent 77:0 prio 49152 | grep -c 'flowid 77:3' || true); "
+                                    "if [ \"$installed\" -lt " expected-filters " ]; then "
+                                    "  echo \"Expected " expected-filters " WAN u32 filters on $dev, found $installed\" >&2; exit 1; "
+                                    "fi")]
+                    (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))))
+                (let [val {:site-a site-a :site-b site-b
+                           :delay-ms delay-ms :jitter-ms jitter-ms :loss-pct loss-pct}]
+                  (info "Applied cross-site WAN netem clog" val)
+                  (assoc op :value val)))
+              (assoc op :value {:skipped? true :reason :not-dual-site})))
+
+          :stop-site-wan-clog
+          (let [healed (clear-site-wan-clog! test touched)]
+            (info "Cleared cross-site WAN netem clog on nodes" healed)
+            (assoc op :value healed))))
+
+      (teardown! [_ test]
+        (clear-site-wan-clog! test touched)))))
+
+(defn site-wan-clog-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :site-wan-clog)
+    {:nemesis (site-wan-clog-nemesis)
+     :generator (->> (cycle [{:type :info :f :start-site-wan-clog}
+                             {:type :info :f :stop-site-wan-clog}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :stop-site-wan-clog})
+     :perf #{{:name "site-wan-clog"
+              :start #{:start-site-wan-clog}
+              :stop #{:stop-site-wan-clog}
+              :color "#0369A1"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 9. Compliance Clock-Jump Attack Nemesis (`:clock-jump`, Independent VMs Only)
+;; ---------------------------------------------------------------------------
+
+(defn- restore-clock-jumps!
+  [test jumped]
+  (let [entries @jumped]
+    (doseq [[node days] entries]
+      (c/on-nodes test [node]
+                  (fn [_ _]
+                    (c/su
+                     (c/exec :bash :-c
+                             (str "date -s \"-" days " days\" >/dev/null 2>&1 || true; "
+                                  "(command -v chronyc >/dev/null && chronyc -a makestep >/dev/null 2>&1) || true")))))
+      (swap! jumped dissoc node))
+    (vec (keys entries))))
+
+(defn clock-jump-nemesis
+  "Jumps independent VM wall clocks forward by `--clock-jump-days` (default 45
+  days, exceeding 30-day WORM COMPLIANCE retention and ILM expiry windows) and
+  restores them afterward. Only records a node in `jumped` AFTER `date -s`
+  succeeds so failed forward jumps never shift a clock backward during restore.
+  Respects `(:clock-jump-scope test :single)`:
+    - `:single`  -> jump one random active node
+    - `:cluster` -> jump all active nodes together for synchronized ILM expiry testing."
+  []
+  (let [jumped (atom {})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:jump-clock :restore-clock-jump})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :jump-clock
+          (let [scope (keyword (or (:clock-jump-scope test) :single))
+                days (max 1 (long (:clock-jump-days test 45)))]
+            (if (= :cluster scope)
+              (let [nodes (target-active-nodes test)]
+                (doseq [node nodes]
+                  (when-not (contains? @jumped node)
+                    (c/on-nodes test [node]
+                                (fn [_ _]
+                                  (c/su (c/exec :date :-s (str "+" days " days")))))
+                    (swap! jumped assoc node days)))
+                (info "Jumped wall clock forward across cluster" nodes "by +" days "days")
+                (assoc op :value {:scope :cluster :nodes nodes :days days}))
+              (let [node (rand-nth (target-active-nodes test))]
+                (when-not (contains? @jumped node)
+                  (c/on-nodes test [node]
+                              (fn [_ _]
+                                (c/su (c/exec :date :-s (str "+" days " days")))))
+                  (swap! jumped assoc node days))
+                (info "Jumped wall clock forward on" node "by +" days "days")
+                (assoc op :value {:node node :days days}))))
+
+          :restore-clock-jump
+          (let [restored (restore-clock-jumps! test jumped)]
+            (info "Restored jumped clocks on" restored)
+            (assoc op :value restored))))
+
+      (teardown! [_ test]
+        (restore-clock-jumps! test jumped)))))
+
+(defn clock-jump-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :clock-jump)
+    {:nemesis (clock-jump-nemesis)
+     :generator (->> (cycle [{:type :info :f :jump-clock}
+                             {:type :info :f :restore-clock-jump}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restore-clock-jump})
+     :perf #{{:name "clock-jump"
+              :start #{:jump-clock}
+              :stop #{:restore-clock-jump}
+              :color "#BE185D"}}}))
+
+;; ---------------------------------------------------------------------------
+;; Post-Heal Readiness Barrier & Package Composition
 ;; ---------------------------------------------------------------------------
 
 (defn- detect-dm-backing-source!
@@ -117,8 +1084,7 @@
       raw)))
 
 (defn- restore-dm-targets!
-  "Safely tear down active `dm-delay` or `dm-flakey` device-mapper mounts (or
-  fallback `tc` qdiscs) recorded in `state-atom`, continuing across node errors."
+  "Safely tear down active `dm-delay` or `dm-flakey` device-mapper mounts recorded in `state-atom`, continuing across node errors."
   [test state-atom label]
   (let [entries @state-atom
         restored (atom [])
@@ -133,14 +1099,11 @@
                          (do
                            (rdb/stop-node! t n)
                            (c/exec :bash :-c
-                                   (str "if mountpoint -q " dir "; then umount -f " dir " || umount -l " dir "; fi; "
+                                   (str "set -e; if mountpoint -q " dir "; then umount -f " dir " || umount -l " dir "; fi; "
                                         "if dmsetup info " dm-name " >/dev/null 2>&1; then dmsetup remove --retry " dm-name "; fi; "
                                         "if ! mountpoint -q " dir "; then mount -o noatime " backing-dev " " dir "; fi; "
                                         "chown " rdb/daemon-user ":" rdb/daemon-user " " dir))
                            (rdb/start-node! t n))
-
-                         :tc-fallback
-                         (c/exec :bash :-c "tc qdisc del dev eth0 root >/dev/null 2>&1 || true")
 
                          nil))))
         (swap! state-atom dissoc target)
@@ -157,8 +1120,7 @@
 
 (defn slow-drive-nemesis
   "Injects gray-failure disk I/O latency via Linux `dm-delay` when `dmsetup` and
-  a loop/block mountpoint exist on the target node, falling back cleanly to
-  controlled `tc netem` node delay in unprivileged container environments."
+  a dedicated block mount exists on the target node."
   []
   (let [active (atom {})]
     (reify
@@ -171,7 +1133,7 @@
       (invoke! [_ test op]
         (case (:f op)
           :start-slow-drive
-          (let [node (rand-nth (:nodes test))
+          (let [node (rand-nth (target-active-nodes test))
                 drives (:drives-per-node (get topo/topologies (:topology test)))
                 idx (inc (rand-int drives))
                 dir (topo/data-dir idx)
@@ -197,12 +1159,8 @@
                                             "chown " rdb/daemon-user ":" rdb/daemon-user " " dir))
                                (rdb/start-node! t n)
                                (reset! outcome {:node node :dir dir :mechanism :dm-delay :delay-ms delay-ms}))
-                             (do
-                               (swap! active assoc [node dir]
-                                      {:mechanism :tc-fallback :dir dir})
-                               (c/exec :bash :-c
-                                       (str "tc qdisc replace dev eth0 root netem delay " delay-ms "ms 40ms >/dev/null 2>&1 || true"))
-                               (reset! outcome {:node node :dir dir :mechanism :tc-fallback :delay-ms delay-ms}))))))
+                             (throw (ex-info "Disk latency injection requires a dedicated block mount and dm-delay."
+                                             {:node node :dir dir}))))))
             (info "Activated slow-drive gray fault:" @outcome)
             (assoc op :value @outcome))
 
@@ -243,7 +1201,7 @@
       (invoke! [_ test op]
         (case (:f op)
           :start-flakey-drive
-          (let [node (rand-nth (:nodes test))
+          (let [node (rand-nth (target-active-nodes test))
                 drives (:drives-per-node (get topo/topologies (:topology test)))
                 idx (inc (rand-int drives))
                 dir (topo/data-dir idx)
@@ -271,7 +1229,8 @@
                                (rdb/start-node! t n)
                                (reset! outcome {:node node :dir dir :mechanism :dm-flakey
                                                 :up-sec up-sec :down-sec down-sec}))
-                             (reset! outcome {:node node :dir dir :mechanism :skipped-no-block-device})))))
+                             (throw (ex-info "Flakey drive injection requires a dedicated block mount and dm-flakey."
+                                             {:node node :dir dir}))))))
             (info "Activated flakey-drive fault:" @outcome)
             (assoc op :value @outcome))
 
@@ -295,21 +1254,6 @@
               :start #{:start-flakey-drive}
               :stop #{:stop-flakey-drive}
               :color "#EF4444"}}}))
-
-(defn readiness-barrier-nemesis
-  "Waits for every cluster node's S3 API to answer after all partitions/kills heal ([J-06])."
-  []
-  (reify
-    nemesis/Reflection
-    (fs [_] #{:wait-cluster-ready})
-
-    nemesis/Nemesis
-    (setup! [this _test] this)
-    (invoke! [_ test op]
-      (doseq [node (:nodes test)]
-        (rdb/wait-ready! test node))
-      (assoc op :value :all-nodes-ready))
-    (teardown! [_ _test])))
 
 (defn- wrap-halves-partition-nemesis
   "Wrap Jepsen's combined partition nemesis so `:halves` resolves to an explicit
@@ -335,39 +1279,65 @@
     (teardown! [_ test]
       (nemesis/teardown! inner test))))
 
-(defn nemesis-config
-  "Build the normalized nemesis package configuration map for `opts`."
-  [opts]
-  (let [faults (set (:faults opts))]
-    {:db (:db opts)
-     :faults faults
-     :partition {:targets [:one :halves :majority :majorities-ring]}
-     :kill {:targets [:one :minority]}
-     :pause {:targets [:one]}
-     :packet {:targets [:one]
-              :behaviors [{:delay {:time :100ms :jitter :40ms}}
-                          {:loss {:percent :15%}}
-                          {:duplicate {:percent :5%}}
-                          {:corrupt {:percent :1%}}
-                          {:reorder {:percent :10%}}]}
-     :clock {:targets [:one]}
-     :interval (:nemesis-interval opts 12)}))
+(defn readiness-barrier-nemesis
+  "Waits for every active cluster node's S3 API to answer after all faults heal ([J-06])."
+  []
+  (reify
+    nemesis/Reflection
+    (fs [_] #{:wait-cluster-ready})
+
+    nemesis/Nemesis
+    (setup! [this _test] this)
+    (invoke! [_ test op]
+      (doseq [node (target-active-nodes test)]
+        (rdb/wait-ready! test node))
+      (assoc op :value :all-nodes-ready))
+    (teardown! [_ _test])))
 
 (defn build-nemesis-package
   "Compose only requested nemeses so disabled faults have no lifecycle hooks."
   [opts]
   (let [faults (set (:faults opts))
         unknown (set/difference faults supported-faults)
-        config (nemesis-config opts)]
+        kill-targets (vec (or (:kill-targets opts) [:one]))
+        config {:db (:db opts)
+                :faults faults
+                :partition {:targets [:one :halves :majority :majorities-ring]}
+                :kill {:targets kill-targets}
+                :pause {:targets [:one]}
+                :packet {:targets [:one]
+                         :behaviors [{:delay {:time :100ms :jitter :40ms}}
+                                     {:loss {:percent :15%}}
+                                     {:delay {:time :50ms :jitter :20ms}
+                                      :reorder {:percent :20% :correlation :50%}}
+                                     {:duplicate {:percent :5%}}
+                                     {:corrupt {:percent :2%}}]}
+                :clock {:targets [:one]}
+                :interval (:nemesis-interval opts 12)}]
+    (when (and (some faults [:slow-drive :flakey-drive])
+               (or (every? faults [:slow-drive :flakey-drive])
+                   (some faults [:kill :pause :crash-all :drive :drive-ro :slow-disk])
+                   (= :rolling-upgrade (:workload opts))))
+      (throw (ex-info "Device-mapper remounts require exclusive control of the drive and RustFS process."
+                      {:faults faults :workload (:workload opts)})))
     (when (seq unknown)
       (throw (ex-info "Unknown RustFS nemesis faults." {:faults unknown})))
     (nc/compose-packages
      (cond-> []
-       (:partition faults) (conj (update (nc/partition-package config)
-                                         :nemesis wrap-halves-partition-nemesis))
+       (:partition faults) (conj (update (nc/partition-package config) :nemesis wrap-halves-partition-nemesis))
        (:packet faults) (conj (nc/packet-package config))
        (:drive faults) (conj (drive-fault-package config))
+       (:drive-ro faults) (conj (readonly-drive-fault-package config))
        (:slow-drive faults) (conj (slow-drive-package config))
        (:flakey-drive faults) (conj (flakey-drive-package config))
+       (:slow-disk faults) (conj (slow-disk-fault-package config))
+       (:bitrot faults) (conj (bitrot-fault-package config))
+       (:silent-bitrot faults) (conj (silent-bitrot-fault-package config))
+       (:disk-full faults) (conj (disk-full-fault-package config))
+       (:crash-all faults) (conj (crash-all-package config))
+       (:asymmetric-partition faults) (conj (asymmetric-partition-package config))
+       (:site-wan-partition faults) (conj (site-wan-partition-package config))
+       (:site-wan-clog faults) (conj (site-wan-clog-package config))
        (:clock faults) (conj (nc/clock-package config))
+       (:clock-jump faults) (conj (clock-jump-package config))
        (some faults [:kill :pause]) (conj (nc/db-package config))))))

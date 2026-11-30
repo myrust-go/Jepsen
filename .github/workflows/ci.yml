@@ -53,6 +53,6 @@ jobs:
         env:
           JEPSEN_SSH_PUBKEY: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForComposeConfigValidation
         run: |
-          docker compose -f docker/docker-compose.4x4.yml config -q
-          docker compose -f docker/docker-compose.3x2.yml config -q
-          docker compose -f docker/docker-compose.4x2.yml config -q
+          for manifest in docker/docker-compose.*.yml; do
+            docker compose -f "$manifest" config -q
+          done

@@ -6,14 +6,25 @@
   (never a vacuous `true`) when zero verification operations succeeded or when
   the required external fixture / cluster feature was unconfigured."
   (:require [clojure.set :as set]
-            [jepsen.checker :as checker]
-            [rustfs.jepsen.s3 :as s3]))
+            [jepsen.checker :as checker]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
 
 (defn- unconfigured-ops? [ops]
   (boolean (some #(true? (get-in % [:value :unconfigured?])) ops)))
+
+(defn- paired-successes [history f]
+  (second
+   (reduce (fn [[open reads :as acc] op]
+             (if (= f (:f op))
+               (let [process (:process op)]
+                 (case (:type op)
+                   :invoke [(assoc open process (:index op)) reads]
+                   :ok [(dissoc open process) (conj reads (assoc op :start (get open process (:index op))))]
+                   [(dissoc open process) reads]))
+               acc))
+           [{} []] history)))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Site Replication Checker
@@ -24,42 +35,34 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [writes (ok-ops history :site-write)
-            expected-keys (set (map #(get-in % [:value :entity-key]) writes))
-            snaps (ok-ops history :site-snapshot)
-            loops (filter #(get-in % [:value :loop-detected?]) (ok-ops history :site-sync))
-            by-site (reduce (fn [acc op]
-                              (if-let [site (get-in op [:value :site])]
-                                (assoc acc site (get-in op [:value :entities]))
-                                acc))
-                            {}
-                            snaps)]
+            expected (into {} (map (fn [op] [(get-in op [:value :entity-key]) (get-in op [:value :sha256])])) writes)
+            snaps (ok-ops history :site-snapshot)]
         (cond
-          (seq loops)
-          {:valid? false
-           :sites-checked (count by-site)
-           :tracked-entities (count expected-keys)
-           :errors [{:type :replication-loop-detected :count (count loops)}]}
-
-          (or (empty? snaps) (unconfigured-ops? snaps))
+          (or (empty? snaps) (empty? expected) (unconfigured-ops? snaps))
           {:valid? :unknown :reason :site-replication-unconfigured-or-no-snapshots}
 
-          (< (count by-site) 2)
-          {:valid? :unknown
-           :reason :insufficient-sites-for-replication-check
-           :sites-checked (count by-site)}
-
           :else
-          (let [site-maps (vals by-site)
-                converged? (and (seq site-maps) (apply = site-maps))
-                missing (when (seq site-maps)
-                          (set/difference expected-keys (set (keys (first site-maps)))))
+          (let [by-site (reduce (fn [acc {:keys [value]}]
+                                  (if-let [sites (:sites value)]
+                                    (merge acc sites)
+                                    (assoc acc (:site value) (:entities value))))
+                                {}
+                                snaps)
+                site-maps (vals by-site)
+                mismatches (vec (for [[site entities] by-site, [key sha256] expected
+                                      :let [actual (get entities key)]
+                                      :when (or (nil? actual) (and sha256 (not= sha256 actual)))]
+                                  {:site site :key key :expected sha256 :actual actual}))
+                loops (filter #(get-in % [:value :loop-detected?]) (ok-ops history :site-sync))
                 errors (cond-> []
-                         (and (seq site-maps) (not converged?))
+                         (and (< 1 (count site-maps)) (not (apply = site-maps)))
                          (conj {:type :site-divergence :sites (keys by-site)})
-                         (seq missing) (conj {:type :lost-replicated-entities :missing (vec missing)}))]
-            {:valid? (empty? errors)
+                         (and (< 1 (count site-maps)) (seq mismatches))
+                         (conj {:type :replicated-entity-mismatch :details mismatches})
+                         (seq loops) (conj {:type :replication-loop-detected :count (count loops)}))]
+            {:valid? (cond (seq errors) false (< 1 (count by-site)) true :else :unknown)
              :sites-checked (count by-site)
-             :tracked-entities (count expected-keys)
+             :tracked-entities (count expected)
              :errors errors}))))))
 
 ;; ---------------------------------------------------------------------------
@@ -71,16 +74,22 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [src-latest (reduce (fn [acc op]
-                                 (let [{:keys [key generation sha256 matches-rule? delete-marker?]} (:value op)]
+                                 (let [{:keys [key generation sha256 matches-rule? delete-marker?]} (:value op)
+                                       dm? (or (boolean delete-marker?) (= :source-delete-marker (:f op)))]
                                    (assoc acc key {:generation generation
                                                    :sha256 sha256
                                                    :matches-rule? matches-rule?
-                                                   :delete-marker? (boolean delete-marker?)})))
+                                                   :delete-marker? dm?})))
                                {}
-                               (ok-ops history :source-put))
+                               (filter #(and (= :ok (:type %))
+                                             (#{:source-put :source-delete-marker} (:f %)))
+                                       history))
             final-target (last (ok-ops history :target-snapshot))]
         (cond
-          (or (nil? final-target) (unconfigured-ops? [final-target]))
+          (or (empty? src-latest)
+              (not-any? :matches-rule? (vals src-latest))
+              (nil? final-target)
+              (unconfigured-ops? [final-target]))
           {:valid? :unknown :reason :bucket-replication-unconfigured-or-no-snapshot}
 
           :else
@@ -118,177 +127,120 @@
 ;; 3. WORM / Object Lock Checker
 ;; ---------------------------------------------------------------------------
 
-(defn- worm-attack-op?
-  "Return true when `op` is a real WORM delete or retention-modification attack
-  that reached the server (either succeeded `:ok` or was rejected by the server
-  with a definite 4xx/precondition error, excluding client-side skips and
-  indeterminate timeouts)."
-  [op]
-  (and (#{:delete-locked :update-retention} (:f op))
-       (or (= :ok (:type op))
-           (and (= :fail (:type op))
-                (not= :no-locked-object-yet (:error op))
-                (sequential? (:error op))
-                (#{:definite-fail :precondition} (first (:error op)))))))
-
 (defn worm-checker
   []
   (reify checker/Checker
     (check [_ _test history _opts]
-      (let [ok-worm-ops (filter #(and (= :ok (:type %))
-                                      (#{:worm-put-and-lock :delete-locked :update-retention} (:f %)))
-                                history)
-            attack-ops (filter worm-attack-op? history)
+      (let [worm-ops (filter #(and (= :ok (:type %))
+                                   (#{:worm-put-and-lock :delete-locked :update-retention :worm-final-verify} (:f %)))
+                             history)
             errors
             (vec
-             (for [op ok-worm-ops
-                   :let [{:keys [key mode retain-until-ms now-ms legal-hold? bypass?
-                                 old-retain-until-ms new-retain-until-ms]} (:value op)
-                         active? (and retain-until-ms now-ms (< now-ms retain-until-ms))]
-                   :let [err (cond
-                               (and (= :delete-locked (:f op)) legal-hold?)
-                               {:type :legal-hold-breach :key key}
+             (concat
+              (for [op worm-ops
+                    :let [{:keys [key mode retain-until-ms now-ms legal-hold? bypass?
+                                  old-retain-until-ms new-retain-until-ms
+                                  old-mode new-mode]} (:value op)
+                          active? (and retain-until-ms now-ms (< now-ms retain-until-ms))]
+                    :let [err (cond
+                                (and (= :delete-locked (:f op)) legal-hold?)
+                                {:type :legal-hold-breach :key key}
 
-                               (and (= :delete-locked (:f op)) (= :compliance mode) active?)
-                               {:type :compliance-early-delete :key key :now now-ms :until retain-until-ms}
+                                (and (= :delete-locked (:f op)) (= :compliance mode) active?)
+                                {:type :compliance-early-delete :key key :now now-ms :until retain-until-ms}
 
-                               (and (= :delete-locked (:f op)) (= :governance mode) active? (not bypass?))
-                               {:type :governance-delete-without-bypass :key key}
+                                (and (= :delete-locked (:f op)) (= :governance mode) active? (not bypass?))
+                                {:type :governance-delete-without-bypass :key key}
 
-                               (and (= :update-retention (:f op)) (= :compliance mode)
-                                    old-retain-until-ms new-retain-until-ms
-                                    (< new-retain-until-ms old-retain-until-ms))
-                               {:type :compliance-retention-shortened :key key})]
-                   :when err]
-               err))]
+                                (and (= :update-retention (:f op)) (= :compliance mode)
+                                     old-retain-until-ms new-retain-until-ms
+                                     (< new-retain-until-ms old-retain-until-ms))
+                                {:type :compliance-retention-shortened :key key}
+
+                                (and (= :update-retention (:f op)) (= :compliance old-mode)
+                                     (= :governance new-mode))
+                                {:type :compliance-downgraded-to-governance :key key})]
+                    :when err]
+                err)
+              (for [op (filter #(= :worm-final-verify (:f %)) worm-ops)
+                    check (get-in op [:value :checks])
+                    :let [{:keys [key found? sha-ok? expected-mode actual-mode
+                                  expected-legal-hold? actual-legal-hold?
+                                  expected-retain-until-ms actual-retain-until-ms]} check
+                          err (cond
+                                (not found?)
+                                {:type :worm-locked-object-lost :key key}
+
+                                (false? sha-ok?)
+                                {:type :worm-locked-payload-corrupted :key key}
+
+                                (and expected-mode (not= expected-mode actual-mode))
+                                {:type :worm-retention-mode-stripped-or-mutated
+                                 :key key :expected expected-mode :actual actual-mode}
+
+                                (and expected-retain-until-ms actual-retain-until-ms
+                                     (< actual-retain-until-ms (- expected-retain-until-ms 2000)))
+                                {:type :worm-retention-date-shortened
+                                 :key key :expected expected-retain-until-ms :actual actual-retain-until-ms}
+
+                                (and expected-legal-hold? (false? actual-legal-hold?))
+                                {:type :worm-legal-hold-stripped :key key})]
+                    :when err]
+                err)))]
         {:valid? (cond
                    (seq errors) false
-                   (empty? attack-ops) :unknown
+                   (not (or (some #(= :delete-locked (:f %)) worm-ops)
+                            (some #(seq (get-in % [:value :checks]))
+                                  (filter #(= :worm-final-verify (:f %)) worm-ops)))) :unknown
                    :else true)
-         :checked-worm-ops (count ok-worm-ops)
-         :attack-ops (count attack-ops)
+         :checked-worm-ops (count worm-ops)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Lifecycle Transition Checker
 ;; ---------------------------------------------------------------------------
 
-(defn- transition-intervals
-  "Pair `:invoke` and completion events per `:process` for `:put` and
-  `:verify-object` so mid-run reads are validated against the puts that were
-  historically/concurrently valid at read time rather than end-of-run state."
-  [history]
-  (let [[puts reads open]
-        (reduce (fn [[puts reads open] {:keys [f process type index value] :as op}]
-                  (if-not (#{:put :verify-object} f)
-                    [puts reads open]
-                    (case type
-                      :invoke
-                      [puts reads (assoc open process (assoc op :start index))]
-
-                      (:ok :info)
-                      (let [inv (get open process)
-                            merged (merge (:value inv) value)
-                            k (:key merged)
-                            start (:start inv index)]
-                        (cond
-                          (and (= :put f) (some? k))
-                          (let [sha (or (:sha256 merged)
-                                        (when (some? (:body merged))
-                                          (s3/sha256-hex (:body merged))))]
-                            [(conj puts {:key k
-                                         :start start
-                                         :end (when (= :ok type) index)
-                                         :type type
-                                         :generation (:generation merged)
-                                         :sha256 sha})
-                             reads
-                             (dissoc open process)])
-
-                          (and (= :verify-object f) (= :ok type))
-                          [puts
-                           (conj reads {:key k
-                                        :start start
-                                        :end index
-                                        :value merged})
-                           (dissoc open process)]
-
-                          :else
-                          [puts reads (dissoc open process)]))
-
-                      :fail
-                      [puts reads (dissoc open process)]
-
-                      [puts reads open])))
-                [[] [] {}]
-                history)
-        dangling-puts
-        (for [inv (vals open)
-              :when (= :put (:f inv))
-              :let [v (:value inv)
-                    k (:key v)]
-              :when (some? k)]
-          {:key k
-           :start (:start inv 0)
-           :end nil
-           :type :info
-           :generation (:generation v)
-           :sha256 (or (:sha256 v)
-                       (when (some? (:body v))
-                         (s3/sha256-hex (:body v))))})]
-    {:puts-by-key (group-by :key (concat puts dangling-puts))
-     :reads reads}))
-
 (defn lifecycle-transition-checker
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [{:keys [puts-by-key reads]} (transition-intervals history)
+    (check [_ test history _opts]
+      (let [acked-puts (reduce (fn [acc op]
+                                 (let [{:keys [key generation sha256]} (:value op)]
+                                   (assoc acc key {:generation generation :sha256 sha256 :index (:index op)})))
+                               {}
+                               (ok-ops history :put))
+            observations (filter (fn [op]
+                                   (let [put (get acked-puts (get-in op [:value :key]))]
+                                     (and put (< (:index put) (:start op)))))
+                                 (paired-successes history :verify-object))
+            target (or (:transition-storage-class test)
+                       (some #(get-in % [:value :expected-storage-class]) observations))
+            transitioned? (and (seq target) (some #(= target (get-in % [:value :storage-class])) observations))
             errors
             (vec
-             (for [{:keys [key start end value]} reads
-                   :let [{:keys [generation sha256 storage-class found?]} value
-                         key-puts (get puts-by-key key)
-                         prior-acked (filter #(and (:end %) (< (:end %) start)) key-puts)
-                         cutoff (when (seq prior-acked)
-                                  (apply max (map :start prior-acked)))
-                         latest-acked (when cutoff
-                                        (filter #(>= (:end %) cutoff) prior-acked))
-                         min-expected-gen (let [gens (keep :generation latest-acked)]
-                                            (when (seq gens) (apply min gens)))
-                         visible-puts (filter (fn [p]
-                                                (and (< (:start p) end)
-                                                     (or (nil? cutoff)
-                                                         (nil? (:end p))
-                                                         (>= (:end p) cutoff))))
-                                              key-puts)
-                         visible-shas (set (keep :sha256 visible-puts))
-                         unknown-sha? (some #(nil? (:sha256 %)) visible-puts)]
-                   :when (or (seq prior-acked) (and found? (seq key-puts)))
+             (for [op observations
+                   :let [{:keys [key generation sha256 storage-class found?]} (:value op)
+                         exp (get acked-puts key)]
+                   :when exp
                    :let [err (cond
-                               (and (seq prior-acked) (not found?))
+                               (not found?)
                                {:type :transition-lost-object :key key}
 
-                               (and found?
-                                    (number? generation)
-                                    (number? min-expected-gen)
-                                    (< generation min-expected-gen))
+                               (and (number? generation) (number? (:generation exp))
+                                    (< generation (:generation exp)))
                                {:type :stale-transition-clobbered-overwrite
-                                :key key :expected-gen min-expected-gen :actual-gen generation
+                                :key key :expected-gen (:generation exp) :actual-gen generation
                                 :storage-class storage-class}
 
-                               (and found?
-                                    (not unknown-sha?)
-                                    (not (contains? visible-shas sha256)))
-                               {:type :transition-sha256-mismatch
-                                :key key :expected visible-shas :actual sha256})]
+                               (not= sha256 (:sha256 exp))
+                               {:type :transition-sha256-mismatch :key key})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? reads) (unconfigured-ops? reads)) :unknown
+                   (not transitioned?) :unknown
                    :else true)
-         :checked-reads (count reads)
+         :checked-reads (count observations)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -300,18 +252,33 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [checks (ok-ops history :lifecycle-check)
+            items (mapcat (fn [op]
+                            (let [v (:value op)]
+                              (cond
+                                (:unconfigured? v) []
+                                (sequential? (:checks v)) (:checks v)
+                                :else [v])))
+                          checks)
+            expired-observed?
+            (boolean
+             (some (fn [{:keys [age-days max-age-days expiry-days worm-locked? exists?]}]
+                     (let [eff-max (or max-age-days age-days)]
+                       (and (not worm-locked?)
+                            (number? eff-max) (number? expiry-days)
+                            (>= eff-max expiry-days)
+                            (false? exists?))))
+                   items))
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [key age-days expiry-days worm-locked? exists?]} (:value op)
+             (for [{:keys [key age-days max-age-days expiry-days worm-locked? exists?]} items
+                   :let [eff-max (or max-age-days age-days)
                          err (cond
                                (and worm-locked? (not exists?))
                                {:type :worm-object-expired :key key}
 
-                               (and (number? age-days) (number? expiry-days)
-                                    (< age-days expiry-days) (not exists?))
-                               {:type :premature-expiration :key key :age-days age-days :expiry-days expiry-days}
+                               (and (number? eff-max) (number? expiry-days)
+                                    (< eff-max expiry-days) (not exists?))
+                               {:type :premature-expiration :key key :age-days eff-max :expiry-days expiry-days}
 
                                (and (not worm-locked?) (number? age-days) (number? expiry-days)
                                     (>= age-days expiry-days) exists?)
@@ -320,8 +287,10 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? items) (unconfigured-ops? checks) (not expired-observed?)) :unknown
                    :else true)
+         :checked-objects (count items)
+         :expired-observed? expired-observed?
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -333,11 +302,25 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [checks (ok-ops history :tag-lifecycle-check)
+            items (mapcat (fn [op]
+                            (let [v (:value op)]
+                              (cond
+                                (:unconfigured? v) []
+                                (sequential? (:checks v)) (:checks v)
+                                :else [v])))
+                          checks)
+            expired-observed?
+            (boolean
+             (some (fn [{:keys [matches-and-filter? past-age? may-expire? exists? retagged-safe?]}]
+                     (and matches-and-filter?
+                          (or past-age? may-expire?)
+                          (not retagged-safe?)
+                          (false? exists?)))
+                   items))
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
-                   :let [{:keys [key matches-and-filter? past-age? exists? retagged-safe?]} (:value op)
+             (for [{:keys [key matches-and-filter? past-age? may-expire? exists? retagged-safe?]} items
+                   :let [can-expire? (boolean (or past-age? may-expire?))
                          err (cond
                                (and (not matches-and-filter?) (not exists?))
                                {:type :non-matching-tag-expired :key key}
@@ -345,14 +328,19 @@
                                (and retagged-safe? (not exists?))
                                {:type :toctou-retagged-object-deleted :key key}
 
+                               (and matches-and-filter? (not can-expire?) (not exists?))
+                               {:type :premature-tag-expiration :key key}
+
                                (and matches-and-filter? past-age? (not retagged-safe?) exists?)
                                {:type :matching-tagged-object-not-expired :key key})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? items) (unconfigured-ops? checks) (not expired-observed?)) :unknown
                    :else true)
+         :checked-objects (count items)
+         :expired-observed? expired-observed?
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -443,28 +431,18 @@
         (if (or (nil? final-snap) (unconfigured-ops? [final-snap]))
           {:valid? :unknown :reason :pool-rebalance-unconfigured}
           (let [{:keys [before-spread after-spread listed-keys read-results]} (:value final-snap)
-                missing-spread? (not (and (number? before-spread) (number? after-spread)))
-                missing-fields (cond-> []
-                                 (not (number? before-spread)) (conj :before-spread)
-                                 (not (number? after-spread)) (conj :after-spread)
-                                 (nil? listed-keys) (conj :listed-keys)
-                                 (nil? read-results) (conj :read-results))
                 errors
                 (vec
                  (concat
-                  (when (and (not missing-spread?) (>= after-spread before-spread))
+                  (when (>= after-spread before-spread)
                     [{:type :rebalance-did-not-reduce-skew :before before-spread :after after-spread}])
-                  (when (and (some? listed-keys) (not= (set listed-keys) (set (keys puts))))
+                  (when (not= (set listed-keys) (set (keys puts)))
                     [{:type :rebalance-key-set-mismatch}])
                   (for [[k sha] puts
-                        :when (and (map? read-results) (not= (get read-results k) sha))]
+                        :when (not= (get read-results k) sha)]
                     {:type :rebalance-data-mismatch :key k})))]
-            (cond-> {:valid? (cond
-                               (seq errors) false
-                               (seq missing-fields) :unknown
-                               :else true)
-                     :errors errors}
-              (seq missing-fields) (assoc :missing-fields missing-fields))))))))
+            {:valid? (empty? errors)
+             :errors errors}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 10. Decommission Data Consistency & Safety Checker
@@ -477,10 +455,11 @@
       (let [checks (ok-ops history :decommission-safety-check)
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
+             (for [{:keys [value]} checks
+                   :when (not (:unconfigured? value))
+                   observation (or (:object-checks value) [value])
                    :let [{:keys [key expected-sha actual-sha deleted? exists?
-                                 worm-expected worm-actual]} (:value op)
+                                 worm-expected worm-actual]} observation
                          err (cond
                                (and deleted? exists?)
                                {:type :decommission-delete-resurrection :key key}
@@ -499,7 +478,7 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (not-any? #(true? (get-in % [:value :movement-observed?])) checks) :unknown
                    :else true)
          :errors errors}))))
 
@@ -514,10 +493,11 @@
       (let [checks (ok-ops history :rebalance-safety-check)
             errors
             (vec
-             (for [op checks
-                   :when (not (get-in op [:value :unconfigured?]))
+             (for [{:keys [value]} checks
+                   :when (not (:unconfigured? value))
+                   observation (or (:object-checks value) [value])
                    :let [{:keys [key expected-sha actual-sha deleted? exists?
-                                 dest-durable-before-delete? duplicate-in-list?]} (:value op)
+                                 dest-durable-before-delete?]} observation
                          err (cond
                                (and deleted? exists?)
                                {:type :rebalance-delete-resurrection :key key}
@@ -531,13 +511,13 @@
                                (false? dest-durable-before-delete?)
                                {:type :rebalance-source-deleted-before-dest-durable :key key}
 
-                               (true? duplicate-in-list?)
+                               (true? (:duplicate-in-list? value))
                                {:type :rebalance-duplicate-listing :key key})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (not-any? #(true? (get-in % [:value :movement-observed?])) checks) :unknown
                    :else true)
          :errors errors}))))
 
@@ -589,7 +569,7 @@
           (seq blocked-puts)
           {:valid? false :errors [{:type :s3-datapath-blocked-by-notify-outage}]}
 
-          (or (nil? final-snap) (unconfigured-ops? [final-snap]))
+          (or (empty? expected) (nil? final-snap) (unconfigured-ops? [final-snap]))
           {:valid? :unknown :reason :notification-target-unconfigured}
 
           :else
@@ -644,12 +624,16 @@
                                {:type :in-use-tier-deleted-dangling-stubs :tier tier}
 
                                (false? stub-readable?)
-                               {:type :stub-unreadable-after-tier-rotation :tier tier})]
+                               {:type :tier-stub-unreadable :tier tier})]
                    :when err]
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks)
+                       (not-every? (fn [{:keys [value]}]
+                                     (and (seq (:tier value)) (true? (:in-use? value))
+                                          (boolean? (:removed? value)) (boolean? (:stub-readable? value))))
+                                   checks)) :unknown
                    :else true)
          :errors errors}))))
 
@@ -669,7 +653,8 @@
                    :let [{:keys [key expected-sha actual-sha rolled-back-newer-version?
                                  stub-intact-after-ttl?]} (:value op)
                          err (cond
-                               (not= expected-sha actual-sha)
+                               (and (seq expected-sha) (contains? (:value op) :actual-sha)
+                                    (not= expected-sha actual-sha))
                                {:type :restore-sha256-mismatch :key key}
 
                                (true? rolled-back-newer-version?)
@@ -681,7 +666,13 @@
                err))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? checks) (unconfigured-ops? checks)) :unknown
+                   (or (empty? checks) (unconfigured-ops? checks)
+                       (not-every? (fn [{:keys [value]}]
+                                     (and (seq (:key value)) (seq (:expected-sha value))
+                                          (seq (:actual-sha value))
+                                          (boolean? (:rolled-back-newer-version? value))
+                                          (boolean? (:stub-intact-after-ttl? value))))
+                                   checks)) :unknown
                    :else true)
          :errors errors}))))
 
@@ -700,12 +691,8 @@
                               :base-token tok :winners (count ops)})
             acked-snaps (set (map #(get-in % [:value :snapshot-id]) commits))
             final-snap (last (ok-ops history :table-verify))
-            lineage-present? (and final-snap
-                                  (not (unconfigured-ops? [final-snap]))
-                                  (sequential? (get-in final-snap [:value :snapshot-lineage])))
-            lineage (when lineage-present?
-                      (set (get-in final-snap [:value :snapshot-lineage])))
-            missing-snaps (when lineage-present?
+            lineage (set (get-in final-snap [:value :snapshot-lineage]))
+            missing-snaps (when (and final-snap (not (unconfigured-ops? [final-snap])))
                             (set/difference acked-snaps lineage))
             non-empty-ns-del (filter #(true? (get-in % [:value :deleted-non-empty-namespace?]))
                                      (ok-ops history :delete-namespace))
@@ -716,10 +703,8 @@
                                   [{:type :non-empty-namespace-deleted}])))]
         {:valid? (cond
                    (seq errors) false
-                   (or (nil? final-snap)
-                       (unconfigured-ops? [final-snap])
-                       (and (seq commits) (not lineage-present?)))
-                   :unknown
+                   (or (and (empty? commits) (nil? final-snap))
+                       (unconfigured-ops? [final-snap])) :unknown
                    :else true)
          :committed-snapshots (count acked-snaps)
          :errors errors}))))

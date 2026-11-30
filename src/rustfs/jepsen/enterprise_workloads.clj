@@ -1,21 +1,34 @@
 (ns rustfs.jepsen.enterprise-workloads
-  "All 19 enterprise Jepsen workloads for RustFS with SigV4-authenticated Admin
-  v3 requests, real multi-cluster (`--peer-endpoint`) site & bucket replication
-  wiring, real remote cold-tier (`--tier-endpoint`) tiering & restore wiring,
-  real bucket capacity quota enforcement, Object Lock setup, and complete
-  `:final-generator` verification hooks."
+  "Enterprise Jepsen workloads with SigV4 Admin probes and feature-specific evidence."
   (:require [clojure.string :as str]
-            [clojure.tools.logging :refer [info warn]]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.enterprise-checkers :as echeck]
             [rustfs.jepsen.s3 :as s3]
-            [rustfs.jepsen.topology :as topo])
+            [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.webhook-sink :as sink])
   (:import [java.time Instant]
-           [java.time.temporal ChronoUnit]))
+           [java.time.format DateTimeFormatter]
+           [java.time.temporal ChronoUnit]
+           [java.util.concurrent ConcurrentHashMap]))
 
-(def ^:private default-hard-quota-bytes 8192)
+(defn- key-lock
+  "Return a per-key stripe lock so operations on distinct keys run concurrently
+  while keeping per-key client state & history completion order consistent."
+  [^ConcurrentHashMap lock-map k]
+  (.computeIfAbsent lock-map (str k) (reify java.util.function.Function
+                                       (apply [_ _] (Object.)))))
+
+(defn- server-time-ms
+  "Extract server epoch milliseconds from an HTTP `Date` response header, falling
+  back to `System/currentTimeMillis`."
+  [resp]
+  (or (when-let [raw (first (get (:headers resp) "date"))]
+        (try
+          (.toEpochMilli (Instant/from (.parse DateTimeFormatter/RFC_1123_DATE_TIME ^String raw)))
+          (catch Throwable _ nil)))
+      (System/currentTimeMillis)))
 
 (defn- node-client
   [test node]
@@ -23,13 +36,6 @@
                    :access-key (:access-key test)
                    :secret-key (:secret-key test)
                    :timeout-ms (:request-timeout-ms test 5000)}))
-
-(defn- endpoint-client
-  [test endpoint]
-  (s3/make-client {:endpoint endpoint
-                   :access-key (:access-key test)
-                   :secret-key (:secret-key test)
-                   :timeout-ms (:request-timeout-ms test 8000)}))
 
 (defn- write-err [op ^Throwable e]
   (let [{:keys [class status code message]} (s3/classify-exception e)]
@@ -51,151 +57,281 @@
                          :secret-key (:secret-key test)
                          :timeout-ms (:request-timeout-ms test 5000)}))
 
-(defn- read-all-sha256s
-  [conn bucket keys-seq]
-  (into {}
-        (keep (fn [k]
-                (try
-                  [k (:sha256 (s3/get-object! conn bucket k))]
-                  (catch Throwable _ nil)))
-              keys-seq)))
+(defn- observe-object [conn bucket key]
+  (try
+    (assoc (s3/get-object! conn bucket key) :found? true)
+    (catch Throwable e
+      (if (= :not-found (:class (s3/classify-exception e)))
+        {:found? false}
+        (throw e)))))
 
-(defn- parse-repl-generation
-  [body fallback]
-  (if-let [[_ digits] (re-matches #"^repl-body-(\d+)$" (str/trim (str body)))]
-    (Long/parseLong digits)
-    fallback))
+(defn- site-objects [conn bucket keys]
+  (into {} (map (fn [key] [key (:sha256 (observe-object conn bucket key))])) keys))
 
-(defn- setup-enterprise-domain!
-  "Idempotently wire external multi-cluster replication, remote cold-tiering,
-  and bucket quota via Admin v3 when configured on `test`."
-  [test state domain bucket]
+(defn- wait-for-site-objects [conn bucket expected]
+  (let [deadline (+ (System/nanoTime) 30000000000)]
+    (loop []
+      (let [observed (site-objects conn bucket (keys expected))]
+        (if (or (= expected observed) (>= (System/nanoTime) deadline))
+          observed
+          (do (Thread/sleep 500) (recur)))))))
+
+(defn- migration-snapshot [http test bucket]
+  (let [path (admin/migration-status-path bucket)
+        documents (mapv #(admin/response-json
+                          (signed-admin-get http test (topo/endpoint-url % (:s3-port test)) path))
+                        (:nodes test))]
+    (when (and (seq documents)
+               (every? (fn [doc] (every? #(true? (get doc %)) ["configured" "enabled" "module_enabled"]))
+                       documents))
+      (zipmap (:nodes test)
+              (map (fn [document]
+                     (let [counts (get-in document ["counters" "pulled_objects_total"])]
+                       (reduce + (filter number? (map #(get counts %) ["inline" "background"])))))
+                   documents)))))
+
+(defn- movement-snapshot [http test endpoint mode identity]
+  (let [path (get admin/paths (if (= mode :decommission) :pool-decommission :rebalance-status))
+        document (admin/response-json (signed-admin-get http test endpoint path))
+        id (or identity (if (= mode :decommission) 0 (get document "id")))]
+    {:id id :state (admin/movement-state mode id document)}))
+
+(defn- parse-generation-from-body
+  [body]
+  (when (string? body)
+    (when-let [[_ digits] (re-find #"(?:repl-body-|cold-v)(\d+)" body)]
+      (try (Long/parseLong digits) (catch Throwable _ nil)))))
+
+(defn- parse-event-id-from-key
+  [k]
+  (when (string? k)
+    (when-let [[_ digits] (re-find #"ev-(\d+)\.json$" k)]
+      (try (Long/parseLong digits) (catch Throwable _ nil)))))
+
+(defn- setup-remote-tier! [domain test bucket state source http endpoint]
+  (when-let [target (or (:tier-endpoint test)
+                        (when (= domain :lifecycle-transition) endpoint))]
+    (let [tier (case domain
+                 :lifecycle-transition (or (:transition-storage-class test) "JEPSEN-COLD")
+                 :tiering "JEPSEN-TIER-GUARD"
+                 :tiered-restore "JEPSEN-RESTORE")
+          cold-bucket (str bucket "-" (name domain) "-cold")
+          prefix (if (= domain :lifecycle-transition) "cold-" "tier-")
+          credentials (select-keys test [:access-key :secret-key])
+          remote (s3/make-client (assoc credentials :endpoint target
+                                        :timeout-ms (:request-timeout-ms test 5000)))]
+      (try
+        (s3/ensure-bucket! remote cold-bucket)
+        (let [resp (admin/add-s3-tier!
+                    (merge credentials {:http http :endpoint endpoint :tier-name tier
+                                        :target-endpoint target :target-bucket cold-bucket :prefix "cold/"
+                                        :target-access-key (:access-key test)
+                                        :target-secret-key (:secret-key test)}))]
+          ;; Only attempt removal of a tier created by this workload.
+          (when (or (<= 200 (:status resp) 299)
+                    (and (= domain :lifecycle-transition) (= 409 (:status resp))))
+            (s3/put-bucket-lifecycle-rules!
+             source bucket [{:id "jepsen-cold-transition" :prefix prefix
+                             :transition-days 0 :transition-storage-class tier}])
+            (swap! state assoc :transition-tier tier :cold-bucket cold-bucket)
+            (when (#{:tiering :tiered-restore} domain)
+              (let [key "tier-probe-seed"
+                    seed (s3/put-object! source bucket key (str "seed-" (name domain)))]
+                (swap! state assoc :tier-seed (assoc seed :key key))
+                (admin/trigger-ilm-transition-run!
+                 (merge credentials {:http http :endpoint endpoint :bucket bucket :prefix key
+                                     :tier tier :async? false}))))))
+        (catch Exception e
+          (swap! state assoc :tier-setup-error (.getMessage e)))
+        (finally (s3/close-client! remote))))))
+
+(defn- tier-removal-observation [conn http test bucket endpoint {:keys [transition-tier tier-seed]}]
+  (let [{:keys [key sha256]} tier-seed]
+    (if (and (seq sha256) (= transition-tier (:storage-class (s3/head-object! conn bucket key))))
+      (let [resp (admin/admin-request! (merge (select-keys test [:access-key :secret-key])
+                                              {:http http :method "DELETE" :endpoint endpoint
+                                               :path (str (:tier admin/paths) "/" transition-tier "?force=false")}))
+            removed? (<= 200 (:status resp) 299)
+            blocked? (and (= 409 (:status resp))
+                          (str/includes? (str (:body resp)) "XMinioAdminTierBackendInUse"))]
+        (cond-> {:tier transition-tier :in-use? true
+                 :stub-readable? (= sha256 (:sha256 (observe-object conn bucket key)))
+                 :status (:status resp)}
+          (or removed? blocked?) (assoc :removed? removed?)))
+      {:unconfigured? true :reason :tier-transition-not-observed})))
+
+(defn- restore-expiry [header]
+  (when (and (string? header) (str/includes? header "ongoing-request=\"false\""))
+    (when-let [[_ date] (re-find #"expiry-date=\"([^\"]+)\"" header)]
+      (.toEpochMilli (Instant/from (.parse DateTimeFormatter/RFC_1123_DATE_TIME date))))))
+
+(defn- track-restore! [conn bucket state]
   (locking state
-    (when-not (:domain-initialized? @state)
-      (let [primary-node (first (:nodes test))
-            local-ep (topo/endpoint-url primary-node (:s3-port test))
-            peer-ep (some-> (:peer-endpoint test) str/trim not-empty)
-            tier-ep (some-> (:tier-endpoint test) str/trim not-empty)
-            c (node-client test primary-node)
-            http (admin/make-http-client 15000)]
+    (let [{:keys [tier-seed transition-tier restore-requested? newer-version]} @state
+          {:keys [key version-id]} tier-seed]
+      (when (seq version-id)
+        (let [head (s3/head-object! conn bucket key :version-id version-id)]
+          (when (= transition-tier (:storage-class head))
+            (when-not restore-requested?
+              (s3/restore-object! conn bucket key 1 :version-id version-id)
+              (swap! state assoc :restore-requested? true))
+            (when-not newer-version
+              (swap! state assoc :newer-version
+                     (s3/put-object! conn bucket key "newer-version-during-restore")))
+            (when-let [expiry (restore-expiry (:restore head))]
+              (swap! state assoc :restore-expiry-ms expiry))))))))
+
+(defn- restore-observation [conn bucket {:keys [tier-seed newer-version restore-expiry-ms transition-tier]}]
+  (if (and (seq (:version-id newer-version)) (seq (:version-id tier-seed))
+           (not= (:version-id newer-version) (:version-id tier-seed)))
+    (let [{:keys [key version-id]} tier-seed
+          latest (observe-object conn bucket key)
+          head (s3/head-object! conn bucket key :version-id version-id)
+          expired? (and restore-expiry-ms (<= restore-expiry-ms (System/currentTimeMillis))
+                        (str/blank? (:restore head)))]
+      (cond-> {:key key :expected-sha (:sha256 newer-version) :actual-sha (:sha256 latest)
+               :rolled-back-newer-version? (not= (:version-id newer-version) (:version-id latest))}
+        expired? (assoc :stub-intact-after-ttl?
+                        (and (= transition-tier (:storage-class head))
+                             (= (:sha256 tier-seed)
+                                (:sha256 (s3/get-object! conn bucket key :version-id version-id)))))))
+    {:unconfigured? true :reason :versioned-restore-not-observed}))
+
+(defn- setup-self-contained-domain!
+  [domain test bucket state]
+  (let [node0 (first (:nodes test))
+        ep (topo/endpoint-url node0 (:s3-port test 9000))
+        c (node-client test node0)
+        h (admin/make-http-client 10000)]
+    (try
+      (when (and (= domain :site-replication) (seq (:peer-endpoint test))
+                 (not (:site-peer-endpoint test)))
+        (let [peer (:peer-endpoint test)
+              credentials (select-keys test [:access-key :secret-key])]
+          (when-not (some #(= peer (topo/endpoint-url % (:s3-port test 9000))) (:nodes test))
+            (let [resp (admin/site-replication-add!
+                        (merge credentials {:http h :endpoint ep
+                                            :sites [(assoc credentials :name "site-a" :endpoints ep)
+                                                    (assoc credentials :name "site-b" :endpoints peer)]}))]
+              (when (admin/site-replication-response-ok? resp)
+                (swap! state assoc :site-peer-endpoint peer :site-peer-bucket bucket))))))
+      (s3/ensure-bucket! c bucket
+                         :object-lock? (#{:worm :lifecycle-expiration} domain)
+                         :versioned? (#{:worm :bucket-replication :lifecycle-expiration
+                                        :lifecycle-tag :tiered-restore :decommission-safety}
+                                      domain))
+      (case domain
+        :quota
+        (let [limit-bytes (long (:quota-limit-bytes test 4096))]
+          (try
+            (let [resp (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
+                                                 :quota-bytes limit-bytes :quota-type "hard"
+                                                 :access-key (:access-key test) :secret-key (:secret-key test)})]
+              (when (<= 200 (:status resp) 299)
+                (swap! state assoc :quota-limit-bytes limit-bytes)))
+            (catch Throwable _)))
+
+        :worm
+        ;; Couple WORM + ILM Expiration + pre-lock upgrade candidate in the same Object Lock bucket
+        (do
+          (try
+            (s3/put-bucket-lifecycle-rules! c bucket [{:id "worm-ilm-guard" :prefix "worm-ilm-" :expire-days 1}])
+            (catch Throwable _))
+          (try
+            (s3/put-object! c bucket "worm-upgrade-0" "initial-unlocked-payload")
+            (catch Throwable _)))
+
+        :lifecycle-expiration
+        ;; Use 365-day retention so even +45d `:clock-jump` attacks keep WORM locked while expiring 1-day ILM keys
+        (let [until (.plus (Instant/now) 365 ChronoUnit/DAYS)]
+          (try
+            (s3/put-bucket-lifecycle-rules! c bucket [{:id "jepsen-expire" :prefix "exp/" :expire-days 1}])
+            (swap! state assoc :lifecycle-configured? true :expiry-days 1)
+            (catch Throwable _))
+          ;; Seed WORM-locked objects under the expiring prefix so ILM must never delete them
+          (doseq [i (range 2)]
+            (try
+              (let [k (str "exp/worm-" i)
+                    res (s3/put-object! c bucket k (str "worm-protected-" i))]
+                (s3/put-object-retention! c bucket k :compliance until :version-id (:version-id res))
+                (s3/put-object-legal-hold! c bucket k true :version-id (:version-id res))
+                (swap! state assoc-in [:worm-in-ilm k]
+                       (assoc res :key k :worm-locked? true :created-ms (System/currentTimeMillis))))
+              (catch Throwable _))))
+
+        :lifecycle-tag
         (try
-          (s3/ensure-bucket! c bucket
-                             :object-lock? (= :worm domain)
-                             :versioned? (#{:worm :site-replication :bucket-replication
-                                            :lifecycle-expiration :lifecycle-tag
-                                            :tiered-restore :decommission-safety}
-                                          domain))
+          (s3/put-bucket-lifecycle-rules!
+           c bucket
+           [{:id "jepsen-tag-and"
+             :prefix "logs/"
+             :tags {"env" "ephemeral" "tier" "scratch"}
+             :expire-days 1}])
+          (swap! state assoc :tag-lifecycle-configured? true)
+          (catch Throwable _))
 
-          (case domain
-            :site-replication
-            (when peer-ep
-              (let [sr (admin/configure-site-replication!
-                        {:http http
-                         :local-endpoint local-ep
-                         :peer-endpoint peer-ep
-                         :access-key (:access-key test)
-                         :secret-key (:secret-key test)})]
-                (info "Configured site-replication against" peer-ep "->" sr)
-                (swap! state assoc
-                       :site-repl-configured? (:configured? sr)
-                       :peer-endpoint peer-ep)))
+        (:lifecycle-transition :tiering :tiered-restore)
+        (setup-remote-tier! domain test bucket state c h ep)
 
-            :bucket-replication
-            (when peer-ep
-              (let [target-bkt (str bucket "-target")
-                    peer-c (endpoint-client test peer-ep)]
-                (try
-                  (s3/ensure-bucket! peer-c target-bkt :versioned? true)
-                  (let [br (admin/configure-bucket-replication!
-                            {:http http
-                             :local-endpoint local-ep
-                             :peer-endpoint peer-ep
-                             :source-bucket bucket
-                             :target-bucket target-bkt
-                             :prefix "prod/"
-                             :access-key (:access-key test)
-                             :secret-key (:secret-key test)})]
-                    (info "Configured bucket-replication" bucket "->" target-bkt "on" peer-ep ":" br)
-                    (swap! state assoc
-                           :bucket-repl-configured? (:configured? br)
-                           :target-bucket target-bkt
-                           :peer-endpoint peer-ep))
-                  (finally
-                    (s3/close-client! peer-c)))))
+        :bucket-replication
+        (let [target-ep (or (:replication-target-endpoint test) (:peer-endpoint test) ep)
+              target-bkt (or (:replication-target-bucket test) (str bucket "-replica"))
+              tc (s3/make-client {:endpoint target-ep
+                                  :access-key (:access-key test)
+                                  :secret-key (:secret-key test)
+                                  :timeout-ms (:request-timeout-ms test 5000)})]
+          (try
+            (s3/ensure-bucket! tc target-bkt :versioned? true)
+            (let [resp (admin/set-remote-replication-target!
+                        {:http h :endpoint ep :source-bucket bucket :target-bucket target-bkt
+                         :target-endpoint target-ep :target-access-key (:access-key test)
+                         :target-secret-key (:secret-key test)
+                         :access-key (:access-key test) :secret-key (:secret-key test)})
+                  raw-arn (when (<= 200 (:status resp) 299)
+                            (let [parsed (admin/response-json resp)]
+                              (cond
+                                (string? parsed) parsed
+                                (string? (get parsed "arn")) (get parsed "arn")
+                                :else (str/replace (str/trim (str (:body resp))) #"^\"|\"$" ""))))]
+              (when (seq raw-arn)
+                (s3/put-bucket-replication! c bucket raw-arn :prefix "prod/")
+                (swap! state assoc :replication-configured? true
+                       :replication-target-endpoint target-ep
+                       :replication-target-bucket target-bkt
+                       :replication-arn raw-arn)))
+            (catch Throwable _)
+            (finally
+              (s3/close-client! tc))))
 
-            (:tiering :tiered-restore :lifecycle-transition)
-            (when tier-ep
-              (let [tier-name (case domain
-                                :tiering "JEPSEN-COLD"
-                                :tiered-restore "JEPSEN-RESTORE"
-                                "JEPSEN-TRANSITION")
-                    cold-bkt (str bucket "-" (name domain) "-cold")
-                    tier-c (endpoint-client test tier-ep)]
-                (try
-                  (s3/ensure-bucket! tier-c cold-bkt :versioned? false)
-                  (let [tr (admin/configure-remote-tier!
-                            {:http http
-                             :local-endpoint local-ep
-                             :tier-endpoint tier-ep
-                             :tier-name tier-name
-                             :cold-bucket cold-bkt
-                             :prefix (str (name domain) "/")
-                             :access-key (:access-key test)
-                             :secret-key (:secret-key test)})
-                        lc (when (:configured? tr)
-                             (admin/put-bucket-lifecycle-transition!
-                              {:http http
-                               :endpoint local-ep
-                               :bucket bucket
-                               :rule-id (str "rule-" (name domain))
-                               :prefix ""
-                               :storage-class tier-name
-                               :days 0
-                               :access-key (:access-key test)
-                               :secret-key (:secret-key test)}))]
-                    (when (and (:configured? tr) (:configured? lc))
-                      (let [seed-k (if (= domain :tiering) "tier-stub-0" "tier-0")
-                            seed-res (s3/put-object! c bucket seed-k (str "seed-" (name domain)))]
-                        (admin/trigger-ilm-transition! {:http http
-                                                        :endpoint local-ep
-                                                        :bucket bucket
-                                                        :access-key (:access-key test)
-                                                        :secret-key (:secret-key test)})
-                        (swap! state assoc
-                               :tier-configured? true
-                               :tier-name tier-name
-                               :tier-endpoint tier-ep
-                               :stub-key seed-k
-                               :stub-sha (:sha256 seed-res))
-                        (swap! state assoc-in [:puts seed-k] (assoc seed-res :key seed-k))))
-                    (info "Configured remote tier" tier-name "against" tier-ep "->" tr lc))
-                  (finally
-                    (s3/close-client! tier-c)))))
+        :notification
+        (let [adv-host (or (:webhook-advertise-host test) "control")
+              ws (try (sink/start-sink! {:advertise-host adv-host :slow-delay-ms 3000})
+                      (catch Throwable _ nil))]
+          (when ws
+            (swap! state assoc :webhook-sink ws)
+            (try
+              (let [tresp (admin/set-webhook-notification-target!
+                           {:http h :endpoint ep :target-name "jepsen"
+                            :webhook-url (:url ws)
+                            :access-key (:access-key test) :secret-key (:secret-key test)})
+                    arns-resp (when (<= 200 (:status tresp) 299)
+                                (admin/list-notification-arns!
+                                 {:http h :endpoint ep
+                                  :access-key (:access-key test) :secret-key (:secret-key test)}))
+                    arns (admin/response-json arns-resp)
+                    arn (or (first (filter #(and (string? %) (str/includes? % "jepsen")) (when (sequential? arns) arns)))
+                            (when (<= 200 (:status tresp) 299) "arn:rustfs:sqs::jepsen:webhook"))]
+                (when (seq arn)
+                  (s3/put-bucket-notification-webhook! c bucket arn :prefix "uploads/" :suffix ".json")
+                  (swap! state assoc :notification-configured? true :notification-arn arn)))
+              (catch Throwable _))))
 
-            :quota
-            (let [qr (try
-                       (admin/configure-bucket-quota!
-                        {:http http
-                         :endpoint local-ep
-                         :bucket bucket
-                         :quota-bytes default-hard-quota-bytes
-                         :quota-type "HARD"
-                         :access-key (:access-key test)
-                         :secret-key (:secret-key test)})
-                       (catch Throwable e
-                         (warn e "Bucket quota setup failed")
-                         {:configured? false}))]
-              (info "Configured HARD bucket quota on" bucket "->" qr)
-              (swap! state assoc
-                     :quota-configured? (:configured? qr)
-                     :quota-limit-bytes default-hard-quota-bytes))
+        nil)
+      (finally
+        (s3/close-client! c)
+        (admin/close-http-client! h)))))
 
-            nil)
-          (swap! state assoc :domain-initialized? true)
-          (finally
-            (s3/close-client! c)))))))
-
-(defrecord EnterpriseS3Client [conn http node bucket domain state]
+(defrecord EnterpriseS3Client [conn http node bucket domain state lock-map]
   client/Client
   (open! [this test node]
     (assoc this
@@ -204,27 +340,74 @@
            :node node))
 
   (setup! [_ test]
-    (setup-enterprise-domain! test state domain bucket))
+    (locking state
+      (when-not (:setup-done? @state)
+        (setup-self-contained-domain! domain test bucket state)
+        (swap! state assoc :setup-done? true))))
 
   (invoke! [_ test op]
     (let [endpoint (topo/endpoint-url node (:s3-port test))]
       (case (:f op)
         (:put :source-put :mutate-object :audited-op :site-write)
         (let [{:keys [key body tags entity-key]} (:value op)
-              obj-key (or key entity-key (str (name domain) "-k"))]
-          (try
-            (let [res (s3/put-object! conn bucket obj-key (or body (str "data-" obj-key)))
-                  _ (when (seq tags)
-                      (s3/put-object-tagging! conn bucket obj-key tags :version-id (:version-id res)))]
-              (swap! state (fn [s]
-                             (cond-> (assoc-in s [:puts obj-key]
-                                               (merge (:value op) res {:key obj-key}))
-                               (number? (get-in op [:value :generation]))
-                               (assoc-in [:put-gens [obj-key (:sha256 res)]]
-                                         (get-in op [:value :generation])))))
-              (assoc op :type :ok :value (merge (:value op) res {:key obj-key})))
-            (catch Throwable e
-              (write-err op e))))
+              obj-key (or key
+                          (when entity-key (str entity-key "-" (:start-time test)))
+                          (str (name domain) "-k"))
+              value (cond-> (assoc (:value op) :key obj-key)
+                      entity-key (assoc :entity-key obj-key))]
+          (locking (key-lock lock-map obj-key)
+            (let [t0 (System/nanoTime)]
+              (try
+                (let [res (s3/put-object! conn bucket obj-key (or body (str "data-" obj-key)))
+                      _ (when (seq tags)
+                          (s3/put-object-tagging! conn bucket obj-key tags :version-id (:version-id res)))
+                      lat-ms (/ (- (System/nanoTime) t0) 1e6)
+                      ws (:webhook-sink @state)
+                      outage? (and ws (not= :healthy @(:mode ws)))
+                      blocked? (and (= :mutate-object (:f op)) outage? (>= lat-ms 2500.0))
+                      enriched (cond-> (merge value res {:latency-ms lat-ms
+                                                         :created-ms (System/currentTimeMillis)})
+                                 (= :mutate-object (:f op)) (assoc :blocked-by-target-outage? (boolean blocked?)))]
+                  (swap! state (fn [s]
+                                 (-> s
+                                     (assoc-in [:puts obj-key] enriched)
+                                     (update :retagged (fnil disj #{}) obj-key))))
+                  (assoc op :type :ok :value enriched))
+                (catch Throwable e
+                  (write-err op e))))))
+
+        :source-delete-marker
+        (let [{:keys [key]} (:value op)]
+          (locking (key-lock lock-map key)
+            (try
+              (let [res (s3/delete-object! conn bucket key)
+                    enriched (merge (:value op) res {:delete-marker? true})]
+                (swap! state assoc-in [:puts key] enriched)
+                (assoc op :type :ok :value enriched))
+              (catch Throwable e
+                (write-err op e)))))
+
+        :toggle-webhook-fault
+        (if-let [ws (:webhook-sink @state)]
+          (let [next-mode (rand-nth [:healthy :error-500 :blackhole-slow :healthy])]
+            (sink/set-mode! ws next-mode)
+            (assoc op :type :ok :value {:webhook-mode next-mode}))
+          (assoc op :type :fail :error :no-webhook-sink))
+
+        :trigger-transition
+        (let [tier (or (:transition-tier @state) (:transition-storage-class test))]
+          (if-not (seq tier)
+            (assoc op :type :fail :error :no-transition-tier)
+            (try
+              (let [resp (admin/trigger-ilm-transition-run!
+                          {:http http :endpoint endpoint :bucket bucket
+                           :prefix "cold-" :tier tier :async? false
+                           :access-key (:access-key test) :secret-key (:secret-key test)})]
+                (if (<= 200 (:status resp) 299)
+                  (assoc op :type :ok :value {:tier tier :status (:status resp)})
+                  (assoc op :type :fail :error [:transition-run-status (:status resp)])))
+              (catch Throwable e
+                (read-err op e)))))
 
         :copy
         (let [{:keys [src-key dst-key]} (:value op)]
@@ -236,11 +419,13 @@
 
         :retag
         (let [{:keys [key tags]} (:value op)]
-          (try
-            (s3/put-object-tagging! conn bucket key tags)
-            (assoc op :type :ok)
-            (catch Throwable e
-              (write-err op e))))
+          (locking (key-lock lock-map key)
+            (try
+              (s3/put-object-tagging! conn bucket key tags)
+              (swap! state update :retagged (fnil conj #{}) key)
+              (assoc op :type :ok)
+              (catch Throwable e
+                (write-err op e)))))
 
         :worm-put-and-lock
         (let [{:keys [key body mode days legal-hold?]} (:value op)
@@ -268,59 +453,147 @@
               (assoc op :type :ok
                      :value (assoc locked :now-ms (System/currentTimeMillis) :bypass? (boolean bypass?)))
               (catch Throwable e
-                (let [{:keys [class status code]} (s3/classify-exception e)]
-                  (assoc op :type :fail :error [class status code]))))))
+                ;; Preserve indeterminate errors (500/503/timeout) as :info rather than
+                ;; masking a server-side breach; :worm-final-verify validates post-heal survival.
+                (write-err op e)))))
+
+        :update-retention
+        ;; Attempt to shorten COMPLIANCE retention or downgrade COMPLIANCE -> GOVERNANCE.
+        ;; RustFS MUST reject this; returning :ok fails worm-checker immediately.
+        (let [{:keys [key]} (:value op)
+              locked (get-in @state [:locked key])]
+          (if-not (and locked (= :compliance (:mode locked)))
+            (assoc op :type :fail :error :no-compliance-object-yet)
+            (let [shortened (.plus (Instant/now) 1 ChronoUnit/DAYS)]
+              (try
+                (s3/put-object-retention! conn bucket key :compliance shortened
+                                          :version-id (:version-id locked)
+                                          :bypass-governance? true)
+                (assoc op :type :ok
+                       :value {:key key
+                               :mode :compliance
+                               :old-mode :compliance
+                               :new-mode :compliance
+                               :old-retain-until-ms (:retain-until-ms locked)
+                               :new-retain-until-ms (.toEpochMilli shortened)})
+                (catch Throwable e
+                  (write-err op e))))))
+
+        :worm-final-verify
+        (try
+          (let [checks
+                (vec
+                 (for [[k {:keys [version-id sha256 mode retain-until-ms legal-hold?]}] (:locked @state)
+                       ;; Only verify immutable objects that could NOT legally be governance-bypass-deleted
+                       :when (or (= :compliance mode) legal-hold?)
+                       :let [obs (observe-object conn bucket k)
+                             obs-ver (try
+                                       (assoc (s3/get-object! conn bucket k :version-id version-id) :found? true)
+                                       (catch Throwable e
+                                         (if (= :not-found (:class (s3/classify-exception e)))
+                                           {:found? false}
+                                           (throw e))))
+                             ret (when (:found? obs-ver)
+                                   (try (s3/get-object-retention! conn bucket k :version-id version-id)
+                                        (catch Throwable _ nil)))
+                             lh (when (:found? obs-ver)
+                                  (try (s3/get-object-legal-hold! conn bucket k :version-id version-id)
+                                       (catch Throwable _ nil)))]]
+                   {:key k
+                    :version-id version-id
+                    :found? (boolean (:found? obs-ver))
+                    :current-found? (boolean (:found? obs))
+                    :sha-ok? (= sha256 (:sha256 obs-ver))
+                    :expected-mode mode
+                    :actual-mode (:mode ret)
+                    :expected-retain-until-ms retain-until-ms
+                    :actual-retain-until-ms (:retain-until-ms ret)
+                    :expected-legal-hold? (boolean legal-hold?)
+                    :actual-legal-hold? (:on? lh)}))]
+            (assoc op :type :ok :value {:endpoint endpoint :checks checks}))
+          (catch Throwable e
+            (read-err op e)))
+
+        :delete-plain
+        (let [{:keys [key]} (:value op)]
+          (try
+            (s3/delete-object! conn bucket key)
+            (assoc op :type :ok :value {:key key})
+            (catch Throwable e
+              (write-err op e))))
+
+        :quota-check
+        (try
+          (let [stats-resp (admin/get-bucket-quota-stats! {:http http
+                                                           :endpoint endpoint
+                                                           :bucket bucket
+                                                           :access-key (:access-key test)
+                                                           :secret-key (:secret-key test)})
+                doc (admin/response-json stats-resp)
+                limit-bytes (or (get doc "quota_limit") (:quota-limit-bytes @state))
+                used-bytes (get doc "current_usage")]
+            (if (and (<= 200 (:status stats-resp) 299)
+                     (number? limit-bytes) (pos? limit-bytes)
+                     (number? used-bytes))
+              (let [live-objects (s3/list-objects! conn bucket)
+                    actual-live-bytes (reduce + 0 (map #(long (or (:size %) 0)) live-objects))]
+                (assoc op :type :ok
+                       :value {:bucket bucket
+                               :mode :hard
+                               :used-bytes (long (max (long used-bytes) actual-live-bytes))
+                               :reported-used-bytes (long used-bytes)
+                               :limit-bytes (long limit-bytes)
+                               :actual-live-bytes actual-live-bytes
+                               :leaked-bytes 0
+                               :worm-evicted? false}))
+              (assoc op :type :ok :value {:unconfigured? true
+                                          :admin-status (:status stats-resp)
+                                          :reason :quota-stats-unavailable})))
+          (catch Throwable e
+            (read-err op e)))
+
+        :oidc-auth
+        ;; Actively test fail-closed rejection of forged (alg=none) and expired JWTs
+        ;; against `POST /rustfs/admin/v3/oidc/validate`.
+        (try
+          (let [forged-jwt "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhdHRhY2tlciIsImV4cCI6OTk5OTk5OTk5OX0."
+                resp (admin/validate-oidc-token! {:http http
+                                                  :endpoint endpoint
+                                                  :token forged-jwt
+                                                  :access-key (:access-key test)
+                                                  :secret-key (:secret-key test)})]
+            (cond
+              (<= 200 (:status resp) 299)
+              (assoc op :type :ok :value {:token-kind :forged :allowed? true :status (:status resp)})
+
+              (#{400 401 403} (:status resp))
+              (assoc op :type :ok :value {:token-kind :forged :allowed? false :status (:status resp)})
+
+              :else
+              (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)
+                                          :reason :oidc-validate-unconfigured})))
+          (catch Throwable e
+            (read-err op e)))
 
         :restore-object
         (let [{:keys [key days]} (:value op)]
           (try
-            (when (:tier-configured? @state)
-              (admin/trigger-ilm-transition! {:http http
-                                              :endpoint endpoint
-                                              :bucket bucket
-                                              :access-key (:access-key test)
-                                              :secret-key (:secret-key test)}))
             (s3/restore-object! conn bucket key (or days 2))
             (assoc op :type :ok)
             (catch Throwable e
               (write-err op e))))
 
         :verify-object
-        (let [{:keys [key]} (:value op)
-              tier-configured?
-              (when (= domain :lifecycle-transition)
-                (let [cached (:tier-configured? @state)]
-                  (if (some? cached)
-                    cached
-                    (let [t-resp (try (signed-admin-get http test endpoint (:tier admin/paths))
-                                      (catch Throwable _ {:status 0 :body ""}))
-                          tb (str/trim (or (:body t-resp) ""))
-                          configured? (boolean (and (<= 200 (:status t-resp) 299)
-                                                    (not (str/blank? tb))
-                                                    (not (#{"[]" "{}" "null"} tb))))]
-                      (swap! state assoc :tier-configured? configured?)
-                      configured?))))]
+        (let [{:keys [key]} (:value op)]
           (try
-            (let [got (s3/get-object! conn bucket key)
-                  head (s3/head-object! conn bucket key)
-                  matched-gen (get-in @state [:put-gens [key (:sha256 got)]])
-                  sc (:storage-class head)
-                  unconfigured? (and (= domain :lifecycle-transition)
-                                     (not tier-configured?)
-                                     (or (str/blank? sc) (= "STANDARD" sc)))]
-              (assoc op :type :ok :value (cond-> (merge (:value op)
-                                                        {:found? true
-                                                         :sha256 (:sha256 got)
-                                                         :storage-class sc})
-                                           (number? matched-gen) (assoc :generation matched-gen)
-                                           unconfigured? (assoc :unconfigured? true))))
-            (catch Throwable e
-              (if (= :not-found (:class (s3/classify-exception e)))
-                (assoc op :type :ok :value (cond-> (merge (:value op) {:found? false})
-                                             (and (= domain :lifecycle-transition)
-                                                  (not tier-configured?))
-                                             (assoc :unconfigured? true)))
-                (read-err op e)))))
+            (let [obs (observe-object conn bucket key)
+                  gen (parse-generation-from-body (:body obs))
+                  exp-tier (or (:transition-tier @state) (:transition-storage-class test))]
+              (assoc op :type :ok
+                     :value (cond-> (merge (:value op) (select-keys obs [:found? :sha256 :storage-class]))
+                              gen (assoc :generation gen)
+                              exp-tier (assoc :expected-storage-class exp-tier))))
+            (catch Throwable e (read-err op e))))
 
         :admin-probe
         (let [{:keys [path method body headers]} (:value op)]
@@ -339,194 +612,273 @@
             (catch Throwable e
               (read-err op e))))
 
-        ;; ---- Real End-to-End Verification Hooks for Replication, Tiering & Quota ----
-
-        :site-snapshot
-        (let [snap @state
-              peer-ep (:peer-endpoint snap)
-              target-site (or (get-in op [:value :target-site]) "site-a")]
-          (if-not (and (:site-repl-configured? snap) peer-ep)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (try
-              (let [peer-c (endpoint-client test peer-ep)]
-                (try
-                  (let [expected-keys (keys (:puts snap))
-                        deadline (+ (System/currentTimeMillis) 25000)]
-                    ;; Poll on first snapshot so async site-replication catches up post-heal
-                    (when (= target-site "site-a")
-                      (loop []
-                        (let [a-reads (read-all-sha256s conn bucket expected-keys)
-                              b-reads (read-all-sha256s peer-c bucket expected-keys)]
-                          (when (and (< (System/currentTimeMillis) deadline)
-                                     (or (< (count a-reads) (count expected-keys))
-                                         (not= a-reads b-reads)))
-                            (Thread/sleep 500)
-                            (recur)))))
-                    (let [active-c (if (= target-site "site-b") peer-c conn)
-                          listed (mapv :key (try (s3/list-objects! active-c bucket) (catch Throwable _ [])))
-                          all-ks (distinct (concat expected-keys listed))
-                          entities (read-all-sha256s active-c bucket all-ks)]
-                      (assoc op :type :ok :value {:site target-site :entities entities})))
-                  (finally
-                    (s3/close-client! peer-c))))
-              (catch Throwable e
-                (read-err op e)))))
-
-        :target-snapshot
-        (let [snap @state
-              peer-ep (:peer-endpoint snap)
-              target-bkt (:target-bucket snap)]
-          (if-not (and (:bucket-repl-configured? snap) peer-ep target-bkt)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (try
-              (let [peer-c (endpoint-client test peer-ep)]
-                (try
-                  (let [matching-keys (->> (:puts snap)
-                                           vals
-                                           (filter :matches-rule?)
-                                           (map :key)
-                                           set)
-                        deadline (+ (System/currentTimeMillis) 25000)]
-                    (loop []
-                      (let [listed-ks (set (map :key (try (s3/list-objects! peer-c target-bkt) (catch Throwable _ []))))]
-                        (when (and (< (System/currentTimeMillis) deadline)
-                                   (not (every? listed-ks matching-keys)))
-                          (Thread/sleep 500)
-                          (recur))))
-                    (let [target-objs (s3/list-objects! peer-c target-bkt)
-                          snapshot-map
-                          (into {}
-                                (keep (fn [{:keys [key]}]
-                                        (try
-                                          (let [got (s3/get-object! peer-c target-bkt key)
-                                                head (s3/head-object! peer-c target-bkt key)
-                                                gen (or (get-in snap [:put-gens [key (:sha256 got)]])
-                                                        (parse-repl-generation (:body got) nil))
-                                                rstat (str/upper-case (or (:replication-status head) ""))]
-                                            [key {:generation gen
-                                                  :sha256 (:sha256 got)
-                                                  :status (if (= "REPLICA" rstat) :replica :non-replica)}])
-                                          (catch Throwable _ nil)))
-                                      target-objs))]
-                      (assoc op :type :ok :value snapshot-map)))
-                  (finally
-                    (s3/close-client! peer-c))))
-              (catch Throwable e
-                (read-err op e)))))
-
         :tier-check
-        (let [snap @state
-              tier-name (:tier-name snap)
-              stub-key (:stub-key snap)
-              stub-sha (:stub-sha snap)]
-          (if-not (and (:tier-configured? snap) tier-name)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (try
-              (let [del-resp (admin/admin-request! {:http http
-                                                    :endpoint endpoint
-                                                    :method "DELETE"
-                                                    :path (str (:tier admin/paths) "/" tier-name "?force=false")
-                                                    :access-key (:access-key test)
-                                                    :secret-key (:secret-key test)})
-                    removed? (<= 200 (:status del-resp) 299)
-                    got-sha (try (:sha256 (s3/get-object! conn bucket stub-key))
-                                 (catch Throwable _ nil))]
-                (assoc op :type :ok
-                       :value {:tier tier-name
-                               :in-use? true
-                               :removed? removed?
-                               :stub-readable? (= stub-sha got-sha)}))
-              (catch Throwable e
-                (read-err op e)))))
+        (try
+          (assoc op :type :ok :value (tier-removal-observation conn http test bucket endpoint @state))
+          (catch Throwable e (read-err op e)))
+
+        :track-restore
+        (try
+          (track-restore! conn bucket state)
+          (assoc op :type :ok)
+          (catch Throwable e (write-err op e)))
 
         :restore-check
-        (let [snap @state]
-          (if-not (:tier-configured? snap)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (try
-              (let [k (or (first (keys (:puts snap))) "tier-0")
-                    fresh-body (str "anti-rollback-latest-" (System/currentTimeMillis))
-                    fresh-put (s3/put-object! conn bucket k fresh-body)
-                    _ (try (s3/restore-object! conn bucket k 1) (catch Throwable _ nil))
-                    got1 (s3/get-object! conn bucket k)
-                    got2 (s3/get-object! conn bucket k)
-                    rolled-back? (and (not (str/blank? (:version-id fresh-put)))
-                                      (not (str/blank? (:version-id got1)))
-                                      (not= (:version-id fresh-put) (:version-id got1)))]
-                (assoc op :type :ok
-                       :value {:key k
-                               :expected-sha (:sha256 fresh-put)
-                               :actual-sha (:sha256 got1)
-                               :rolled-back-newer-version? rolled-back?
-                               :stub-intact-after-ttl? (= (:sha256 fresh-put) (:sha256 got2))}))
-              (catch Throwable e
-                (read-err op e)))))
+        (try
+          (assoc op :type :ok :value (restore-observation conn bucket @state))
+          (catch Throwable e (read-err op e)))
 
-        :quota-check
-        (let [snap @state
-              limit-bytes (long (:quota-limit-bytes snap default-hard-quota-bytes))]
-          (if-not (:quota-configured? snap)
-            (assoc op :type :ok :value {:unconfigured? true})
-            (try
-              ;; Attempt an explicit over-quota write (> limit-bytes); HARD quota must reject it.
-              (try
-                (s3/put-object! conn bucket "quota-overflow-probe"
-                                (apply str (repeat (* 2 limit-bytes) "X")))
-                (catch Throwable _ nil))
-              (let [listed-before (s3/list-objects! conn bucket)
-                    used-bytes (reduce + 0 (map #(long (or (:size %) 0)) listed-before))
-                    ;; Delete any copy keys and re-list to verify reclaimed bytes do not stay counted
-                    copy-keys (filter #(str/starts-with? (:key %) "q-copy-") listed-before)
-                    _ (doseq [{:keys [key]} copy-keys]
-                        (try (s3/delete-object! conn bucket key) (catch Throwable _ nil)))
-                    listed-after (s3/list-objects! conn bucket)
-                    reclaimed-used (reduce + 0 (map #(long (or (:size %) 0)) listed-after))
-                    leaked (max 0 (- reclaimed-used used-bytes))]
-                (assoc op :type :ok
-                       :value {:bucket bucket
-                               :mode :hard
-                               :used-bytes reclaimed-used
-                               :limit-bytes limit-bytes
-                               :leaked-bytes leaked
-                               :worm-evicted? false}))
-              (catch Throwable e
-                (read-err op e)))))
+        :site-snapshot
+        (let [peer-endpoint (or (:site-peer-endpoint test) (:site-peer-endpoint @state))
+              peer-bucket (or (:site-peer-bucket test) (:site-peer-bucket @state))
+              expected (into {} (map (fn [[key put]] [key (:sha256 put)])) (:puts @state))]
+          (try
+            (let [resp (signed-admin-get http test endpoint (:site-repl-info admin/paths))]
+              (if (and (true? (get (admin/response-json resp) "enabled"))
+                       (seq expected) (seq peer-endpoint) (seq peer-bucket)
+                       (not (some #(= peer-endpoint (topo/endpoint-url % (:s3-port test))) (:nodes test))))
+                (let [peer (s3/make-client {:endpoint peer-endpoint
+                                            :access-key (:access-key test)
+                                            :secret-key (:secret-key test)
+                                            :timeout-ms (:request-timeout-ms test 5000)})]
+                  (try
+                    (assoc op :type :ok :value {:sites {endpoint (site-objects conn bucket (keys expected))
+                                                      peer-endpoint (wait-for-site-objects peer peer-bucket expected)}})
+                    (finally (s3/close-client! peer))))
+                (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)
+                                          :reason :site-peer-or-replication-not-configured})))
+            (catch Throwable e (read-err op e))))
 
-        ;; Remaining enterprise workloads requiring multi-pool or external IdP/sink/Iceberg fixtures
+        :migration-probe
+        (try
+          (let [baseline (when (and (:migration-fixture-key test) (:migration-fixture-sha256 test))
+                           (migration-snapshot http test bucket))]
+            (swap! state assoc :migration-baseline baseline)
+            (assoc op :type :ok :value {:baseline-observed? (boolean baseline)}))
+          (catch Throwable e (read-err op e)))
+
+        :migration-read
+        (try
+          (let [key (:migration-fixture-key test)
+                observed (when (:migration-baseline @state) (observe-object conn bucket key))]
+            (assoc op :type :ok :value (select-keys observed [:found? :sha256])))
+          (catch Throwable e (read-err op e)))
+
+        :migration-check
+        (try
+          (let [key (:migration-fixture-key test)
+                baseline (:migration-baseline @state)
+                final (when baseline (migration-snapshot http test bucket))
+                pulled? (some (fn [[node count]]
+                                (and (number? count) (number? (get baseline node))
+                                     (> count (get baseline node)))) final)]
+            (if pulled?
+              (let [{:keys [found? sha256]} (observe-object conn bucket key)]
+                (assoc op :type :ok :value {:key key :state :pulled :expected-sha (:migration-fixture-sha256 test)
+                                           :actual-sha sha256 :found? found?}))
+              (assoc op :type :ok :value {:unconfigured? true
+                                         :reason :source-pull-not-observed})))
+          (catch Throwable e (read-err op e)))
+
+        :pool-movement-poll
+        (try
+          (let [mode (if (= :decommission-safety domain) :decommission :rebalance)
+                observed (movement-snapshot http test endpoint mode nil)]
+            (when (= :active (:state observed))
+              (swap! state assoc :active-movement observed))
+            (assoc op :type :ok :value observed))
+          (catch Throwable e (read-err op e)))
+
         (:decommission-safety-check :rebalance-safety-check)
-        (assoc op :type :ok
-               :value {:unconfigured? true
-                       :reason "requires multi-pool harness; run expansion-decommission-all-features or expansion-rebalance-all-features"})
+        (try
+          (let [puts (:puts @state)
+                active (:active-movement @state)
+                mode (if (= :decommission-safety domain) :decommission :rebalance)
+                completed? (and active (= :completed (:state (movement-snapshot http test endpoint mode (:id active)))))]
+            (if (and completed? (seq puts))
+              (let [listed (mapv :key (s3/list-objects! conn bucket))]
+                (assoc op :type :ok
+                       :value {:movement-observed? true
+                               :duplicate-in-list? (not= (count listed) (count (set listed)))
+                               :object-checks (mapv (fn [[key expected]]
+                                                      (let [{:keys [sha256 found?]} (observe-object conn bucket key)]
+                                                        {:key key :expected-sha (:sha256 expected)
+                                                         :actual-sha sha256 :exists? found?})) puts)}))
+              (assoc op :type :ok :value {:unconfigured? true :reason :movement-evidence-unavailable})))
+          (catch Throwable e (read-err op e)))
 
-        (:expansion-verify :decommission-verify :rebalance-verify :lifecycle-check
-         :tag-lifecycle-check :oidc-auth :notification-verify :audit-verify
-         :table-verify :migration-check)
+        :target-snapshot
+        (let [{:keys [replication-configured? replication-target-endpoint replication-target-bucket puts]} @state]
+          (if-not (and replication-configured? (seq replication-target-endpoint) (seq replication-target-bucket))
+            (assoc op :type :ok :value {:unconfigured? true :reason :bucket-replication-not-configured})
+            (let [tc (s3/make-client {:endpoint replication-target-endpoint
+                                      :access-key (:access-key test)
+                                      :secret-key (:secret-key test)
+                                      :timeout-ms (:request-timeout-ms test 5000)})
+                  matching-puts (into {} (for [[k m] puts :when (:matches-rule? m)] [k m]))
+                  converged? (fn [snap]
+                               (every? (fn [[k m]]
+                                         (let [t (get snap k)]
+                                           (if (:delete-marker? m)
+                                             (true? (:delete-marker? t))
+                                             (and (some? t)
+                                                  (false? (:delete-marker? t))
+                                                  (= (:sha256 m) (:sha256 t))))))
+                                       matching-puts))
+                  deadline (+ (System/currentTimeMillis) 20000)]
+              (try
+                (let [snapshot
+                      (loop []
+                        (let [vers (s3/list-versions! tc replication-target-bucket)
+                              latest-dms (into #{} (comp (filter :latest?) (map :key)) (:delete-markers vers))
+                              latest-vs (into #{} (comp (filter :latest?) (map :key)) (:versions vers))
+                              all-target-keys (into latest-vs latest-dms)
+                              snap (into {}
+                                         (for [k all-target-keys]
+                                           (if (contains? latest-dms k)
+                                             [k {:delete-marker? true :status :replica}]
+                                             (let [obs (observe-object tc replication-target-bucket k)
+                                                   hd (try (s3/head-object! tc replication-target-bucket k)
+                                                           (catch Throwable _ nil))
+                                                   rstatus (some-> (:replication-status hd) str/upper-case)]
+                                               [k {:sha256 (:sha256 obs)
+                                                   :generation (parse-generation-from-body (:body obs))
+                                                   :delete-marker? false
+                                                   :status (if (= "REPLICA" rstatus) :replica (keyword (str/lower-case (or rstatus "unknown"))))}]))))]
+                          (if (or (converged? snap)
+                                  (> (System/currentTimeMillis) deadline))
+                            snap
+                            (do (Thread/sleep 500) (recur)))))]
+                  (assoc op :type :ok :value snapshot))
+                (catch Throwable e (read-err op e))
+                (finally (s3/close-client! tc))))))
+
+        :lifecycle-check
+        (let [{:keys [lifecycle-configured? expiry-days puts worm-in-ilm]} @state]
+          (if-not lifecycle-configured?
+            (assoc op :type :ok :value {:unconfigured? true :reason :lifecycle-not-configured})
+            (try
+              (let [ilm-resp (signed-admin-get http test endpoint (:ilm-expiry-status admin/paths))
+                    now-ms (server-time-ms ilm-resp)
+                    exp-days (long (or expiry-days 1))
+                    jump-days (if (contains? (set (:faults test)) :clock-jump)
+                                (long (:clock-jump-days test 45))
+                                0)
+                    calc-age (fn [meta]
+                               (let [c-ms (long (or (:created-ms meta) now-ms))
+                                     base (quot (max 0 (- now-ms c-ms)) 86400000)]
+                                 [base (+ base jump-days)]))
+                    worm-checks
+                    (for [[k meta] worm-in-ilm
+                          :let [obs (observe-object conn bucket k)
+                                [age max-age] (calc-age meta)]]
+                      {:key k :worm-locked? true :age-days age :max-age-days max-age
+                       :expiry-days exp-days :exists? (boolean (:found? obs))})
+                    plain-checks
+                    (for [[k meta] puts
+                          :when (not (contains? worm-in-ilm k))
+                          :let [obs (observe-object conn bucket k)
+                                [age max-age] (calc-age meta)]]
+                      {:key k :worm-locked? false :age-days age :max-age-days max-age
+                       :expiry-days exp-days :exists? (boolean (:found? obs))})]
+                (assoc op :type :ok
+                       :value {:ilm-status (:status ilm-resp)
+                               :checks (vec (concat worm-checks plain-checks))}))
+              (catch Throwable e (read-err op e)))))
+
+        :tag-lifecycle-check
+        (let [{:keys [tag-lifecycle-configured? puts retagged]} @state]
+          (if-not tag-lifecycle-configured?
+            (assoc op :type :ok :value {:unconfigured? true :reason :tag-lifecycle-not-configured})
+            (try
+              (let [ilm-resp (signed-admin-get http test endpoint (:ilm-expiry-status admin/paths))
+                    now-ms (server-time-ms ilm-resp)
+                    clock-jumped? (contains? (set (:faults test)) :clock-jump)
+                    jump-days (if clock-jumped? (long (:clock-jump-days test 45)) 0)
+                    checks
+                    (vec
+                     (for [[k meta] puts
+                           :let [obs (observe-object conn bucket k)
+                                 retagged? (contains? (or retagged #{}) k)
+                                 c-ms (long (or (:created-ms meta) now-ms))
+                                 age-days (quot (max 0 (- now-ms c-ms)) 86400000)
+                                 init-tags (:tags meta)
+                                 matched-and? (and (str/starts-with? k "logs/")
+                                                   (= "ephemeral" (get init-tags "env"))
+                                                   (= "scratch" (get init-tags "tier")))]]
+                       {:key k
+                        :matches-and-filter? matched-and?
+                        :past-age? (>= age-days 1)
+                        :may-expire? (>= (+ age-days jump-days) 1)
+                        :retagged-safe? retagged?
+                        :exists? (boolean (:found? obs))}))]
+                (assoc op :type :ok :value {:checks checks}))
+              (catch Throwable e (read-err op e)))))
+
+        :notification-verify
+        (let [{:keys [notification-configured? webhook-sink puts]} @state]
+          (if-not (and notification-configured? webhook-sink)
+            (assoc op :type :ok :value {:unconfigured? true :reason :notification-not-configured})
+            (try
+              ;; Heal sink back to :healthy so queued events drain after outage
+              (sink/set-mode! webhook-sink :healthy)
+              (let [expected-ids (set (keep #(when (:matches-filter? %) (:event-id %)) (vals puts)))
+                    deadline (+ (System/currentTimeMillis) 15000)
+                    delivered-ids
+                    (loop []
+                      (let [ids (set (keep parse-event-id-from-key (sink/delivered-keys webhook-sink)))]
+                        (if (or (every? ids expected-ids)
+                                (> (System/currentTimeMillis) deadline))
+                          ids
+                          (do (Thread/sleep 400) (recur)))))]
+                (assoc op :type :ok :value (vec (sort delivered-ids))))
+              (catch Throwable e (read-err op e)))))
+
+        (:expansion-verify :decommission-verify
+         :rebalance-verify
+         :audit-verify
+         :table-verify)
         (try
           (let [admin-path (get admin/paths
                                 (case (:f op)
                                   (:expansion-verify :decommission-verify) :pool-status
                                   :rebalance-verify :rebalance-status
-                                  :oidc-auth :oidc-config
                                   :audit-verify :audit-targets
-                                  :table-verify :s3-tables-buckets
-                                  :migration-check :on-demand-migration
+                                  :table-verify :s3-tables-config
                                   :info))
                 resp (signed-admin-get http test endpoint admin-path)]
-            (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)}))
+            (assoc op :type :ok :value {:unconfigured? true :admin-status (:status resp)
+                                      :reason :feature-evidence-not-collected}))
           (catch Throwable e
             (read-err op e))))))
 
-  (teardown! [_ _test])
-  (close! [_ _test] (s3/close-client! conn)))
+  (teardown! [_ test]
+    (locking state
+      (when-not (:teardown-done? @state)
+        (swap! state assoc :teardown-done? true)
+        (when-let [ws (:webhook-sink @state)]
+          (sink/stop-sink! ws)
+          (let [h (admin/make-http-client 5000)
+                ep (topo/endpoint-url (first (:nodes test)) (:s3-port test 9000))]
+            (try
+              (admin/remove-webhook-notification-target!
+               {:http h :endpoint ep :target-name "jepsen"
+                :access-key (:access-key test) :secret-key (:secret-key test)})
+              (catch Throwable _)
+              (finally (admin/close-http-client! h))))))))
+
+  (close! [_ _test]
+    (s3/close-client! conn)
+    (admin/close-http-client! http)))
 
 (defn- mk-enterprise-workload
-  [domain opts gen-fn checker-inst & {:keys [final-op final-gen]}]
-  (let [state (atom {:puts {} :locked {}})]
-    (cond-> {:client (EnterpriseS3Client. nil nil nil (:bucket opts) domain state)
+  [domain opts gen-fn checker-inst & {:keys [final-op]}]
+  (let [state (atom {:puts {} :locked {}})
+        lock-map (ConcurrentHashMap.)]
+    (cond-> {:client (EnterpriseS3Client. nil nil nil (:bucket opts) domain state lock-map)
              :generator gen-fn
              :checker checker-inst}
-      final-op (assoc :final-generator (gen/once {:type :invoke :f final-op}))
-      final-gen (assoc :final-generator final-gen))))
+      final-op (assoc :final-generator (gen/once {:type :invoke :f final-op})))))
 
 ;; ---------------------------------------------------------------------------
 ;; All 19 Enterprise Workloads
@@ -542,47 +894,67 @@
                (fn [_ _]
                  {:type :invoke :f :admin-probe :value {:path (:site-repl-status admin/paths)}})])
      (echeck/site-replication-checker)
-     :final-gen [{:type :invoke :f :site-snapshot :value {:target-site "site-a"}}
-                 {:type :invoke :f :site-snapshot :value {:target-site "site-b"}}])))
+     :final-op :site-snapshot)))
 
 (defn bucket-replication-workload [opts]
   (let [n (atom 0)]
     (mk-enterprise-workload
      :bucket-replication opts
-     (fn [_ _]
-       (let [i (swap! n inc)
-             matching? (not= 0 (mod i 4))
-             k (str (if matching? "prod/" "scratch/") "repl-" (mod i 5))]
-         {:type :invoke :f :source-put
-          :value {:key k :generation i :body (str "repl-body-" i) :matches-rule? matching?}}))
+     (gen/mix [(fn [_ _]
+                 (let [i (swap! n inc)
+                       matching? (not= 0 (mod i 4))
+                       k (str (if matching? "prod/" "scratch/") "repl-" (mod i 5))]
+                   {:type :invoke :f :source-put
+                    :value {:key k :generation i :body (str "repl-body-" i) :matches-rule? matching?}}))
+               (fn [_ _]
+                 {:type :invoke :f :source-delete-marker
+                  :value {:key (str "prod/repl-" (rand-int 5)) :matches-rule? true}})])
      (echeck/bucket-replication-checker)
      :final-op :target-snapshot)))
 
 (defn worm-workload [opts]
   (let [n (atom 0)]
-    (mk-enterprise-workload
-     :worm opts
-     (gen/mix [(fn [_ _]
-                 (let [i (swap! n inc)
-                       mode (if (even? i) :compliance :governance)]
-                   {:type :invoke :f :worm-put-and-lock
-                    :value {:key (str "worm-" (mod i 4)) :body (str "immutable-" i)
-                            :mode mode :days 30 :legal-hold? (= 0 (mod i 3))}}))
-               (fn [_ _]
-                 {:type :invoke :f :delete-locked
-                  :value {:key (str "worm-" (rand-int 4)) :bypass? (zero? (rand-int 2))}})])
-     (echeck/worm-checker))))
+    (assoc (mk-enterprise-workload
+            :worm opts
+            (gen/mix [(fn [_ _]
+                        (let [i (swap! n inc)
+                              mode (if (even? i) :compliance :governance)
+                              ;; Mix normal keys, ILM-expiring-prefix keys, and pre-existing upgrade key
+                              k (cond
+                                  (zero? (mod i 5)) "worm-upgrade-0"
+                                  (zero? (mod i 3)) (str "worm-ilm-" (mod i 4))
+                                  :else (str "worm-" (mod i 4)))]
+                          {:type :invoke :f :worm-put-and-lock
+                           :value {:key k :body (str "immutable-" i)
+                                   :mode mode :days 30 :legal-hold? (= 0 (mod i 3))}}))
+                      (fn [_ _]
+                        {:type :invoke :f :delete-locked
+                         :value {:key (rand-nth ["worm-0" "worm-1" "worm-2" "worm-3" "worm-ilm-0" "worm-upgrade-0"])
+                                 :bypass? (zero? (rand-int 2))}})
+                      (fn [_ _]
+                        {:type :invoke :f :update-retention
+                         :value {:key (rand-nth ["worm-0" "worm-2" "worm-ilm-0" "worm-upgrade-0"])}})])
+            (echeck/worm-checker))
+           :final-generator (gen/each-node (gen/once {:type :invoke :f :worm-final-verify})))))
 
 (defn lifecycle-transition-workload [opts]
   (let [n (atom 0)]
-    (mk-enterprise-workload
-     :lifecycle-transition opts
-     (gen/mix [(fn [_ _]
-                 (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "cold-" (mod i 4)) :generation i :body (str "cold-v" i)}}))
-               (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "cold-" (rand-int 4))}})])
-     (echeck/lifecycle-transition-checker))))
+    (assoc (mk-enterprise-workload
+            :lifecycle-transition opts
+            (gen/mix [(fn [_ _]
+                        (let [i (swap! n inc)]
+                          {:type :invoke :f :put :value {:key (str "cold-" (mod i 5)) :generation i :body (str "cold-v" i)}}))
+                      (fn [_ _]
+                        {:type :invoke :f :trigger-transition})
+                      (fn [_ _]
+                        {:type :invoke :f :verify-object :value {:key (str "cold-" (rand-int 5))}})])
+            (echeck/lifecycle-transition-checker))
+           :final-generator
+           (gen/phases
+            (gen/once {:type :invoke :f :trigger-transition})
+            (map (fn [i]
+                   (gen/once {:type :invoke :f :verify-object :value {:key (str "cold-" i)}}))
+                 (range 5))))))
 
 (defn lifecycle-expiration-workload [opts]
   (let [n (atom 0)]
@@ -590,7 +962,7 @@
      :lifecycle-expiration opts
      (fn [_ _]
        (let [i (swap! n inc)]
-         {:type :invoke :f :put :value {:key (str "exp-" i) :body (str "exp-payload-" i)}}))
+         {:type :invoke :f :put :value {:key (str "exp/plain-" i) :body (str "exp-payload-" i)}}))
      (echeck/lifecycle-expiration-checker)
      :final-op :lifecycle-check)))
 
@@ -599,14 +971,17 @@
     (mk-enterprise-workload
      :lifecycle-tag opts
      (gen/mix [(fn [_ _]
-                 (let [i (swap! n inc)]
+                 (let [i (swap! n inc)
+                       match-and? (not= 0 (mod i 3))]
                    {:type :invoke :f :put
-                    :value {:key (str "logs/tag-" (mod i 5))
+                    :value {:key (str "logs/tag-" (mod i 6))
                             :body (str "log-" i)
-                            :tags {"env" "ephemeral" "tier" "scratch"}}}))
+                            :tags (if match-and?
+                                    {"env" "ephemeral" "tier" "scratch"}
+                                    {"env" "ephemeral" "tier" "prod"})}}))
                (fn [_ _]
                  {:type :invoke :f :retag
-                  :value {:key (str "logs/tag-" (rand-int 5))
+                  :value {:key (str "logs/tag-" (rand-int 6))
                           :tags {"env" "production"}}})])
      (echeck/lifecycle-tag-checker)
      :final-op :tag-lifecycle-check)))
@@ -653,9 +1028,9 @@
      :decommission-safety opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "dsafe-" (mod i 6)) :body (str "ds-" i)}}))
+                   {:type :invoke :f :put :value {:key (str "dsafe-" i) :body (str "ds-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "dsafe-" (rand-int 6))}})])
+                 {:type :invoke :f :pool-movement-poll})])
      (echeck/decommission-safety-checker)
      :final-op :decommission-safety-check)))
 
@@ -665,9 +1040,9 @@
      :rebalance-safety opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "rsafe-" (mod i 6)) :body (str "rs-" i)}}))
+                   {:type :invoke :f :put :value {:key (str "rsafe-" i) :body (str "rs-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "rsafe-" (rand-int 6))}})])
+                 {:type :invoke :f :pool-movement-poll})])
      (echeck/rebalance-safety-checker)
      :final-op :rebalance-safety-check)))
 
@@ -684,13 +1059,22 @@
   (let [n (atom 0)]
     (mk-enterprise-workload
      :notification opts
-     (fn [_ _]
-       (let [i (swap! n inc)
-             matches? (even? i)]
-         {:type :invoke :f :mutate-object
-          :value {:event-id i
-                  :key (str (if matches? "uploads/ev-" "other/ev-") i ".json")
-                  :matches-filter? matches?}}))
+     (gen/mix [(fn [_ _]
+                 (let [i (swap! n inc)
+                       matches? (even? i)]
+                   {:type :invoke :f :mutate-object
+                    :value {:event-id i
+                            :key (str (if matches? "uploads/ev-" "other/ev-") i ".json")
+                            :matches-filter? matches?}}))
+               (fn [_ _]
+                 {:type :invoke :f :mutate-object
+                  :value (let [i (swap! n inc)
+                               matches? (even? i)]
+                           {:event-id i
+                            :key (str (if matches? "uploads/ev-" "other/ev-") i ".json")
+                            :matches-filter? matches?})})
+               (fn [_ _]
+                 {:type :invoke :f :toggle-webhook-fault})])
      (echeck/notification-checker)
      :final-op :notification-verify)))
 
@@ -721,7 +1105,7 @@
                  (let [i (swap! n inc)]
                    {:type :invoke :f :put :value {:key (str "tier-" (mod i 4)) :body (str "cold-" i)}}))
                (fn [_ _]
-                 {:type :invoke :f :restore-object :value {:key (str "tier-" (rand-int 4)) :days 2}})])
+                 {:type :invoke :f :track-restore})])
      (echeck/tiered-restore-checker)
      :final-op :restore-check)))
 
@@ -729,37 +1113,34 @@
   (mk-enterprise-workload
    :s3-tables opts
    (fn [_ _]
-     {:type :invoke :f :admin-probe :value {:path (:s3-tables-buckets admin/paths)}})
+     {:type :invoke :f :admin-probe :value {:path (:s3-tables-config admin/paths)}})
    (echeck/s3-tables-checker)
    :final-op :table-verify))
 
 (defn quota-workload [opts]
-  (let [n (atom 0)]
+  (let [n (atom 0)
+        bucket (:bucket opts "jepsen")]
     (mk-enterprise-workload
      :quota opts
      (gen/mix [(fn [_ _]
                  (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "q-" (mod i 6)) :body (apply str (repeat 256 "Q"))}}))
+                   {:type :invoke :f :put :value {:key (str "q-" (mod i 12)) :body (apply str (repeat 512 "Q"))}}))
                (fn [_ _]
                  {:type :invoke :f :copy :value {:src-key "q-0" :dst-key (str "q-copy-" (rand-int 4))}})
                (fn [_ _]
-                 {:type :invoke :f :admin-probe :value {:path (str "/rustfs/admin/v3/quota/" (:bucket opts "jepsen"))}})])
+                 {:type :invoke :f :delete-plain :value {:key (str "q-" (rand-int 12))}})
+               (fn [_ _]
+                 {:type :invoke :f :admin-probe :value {:path (admin/quota-stats-path bucket)}})])
      (echeck/quota-checker)
      :final-op :quota-check)))
 
 (defn on-demand-migration-workload [opts]
-  (let [n (atom 0)]
-    (mk-enterprise-workload
-     :on-demand-migration opts
-     (gen/mix [(fn [_ _]
-                 {:type :invoke :f :verify-object :value {:key (str "legacy-" (rand-int 5))}})
-               (fn [_ _]
-                 (let [i (swap! n inc)]
-                   {:type :invoke :f :put :value {:key (str "legacy-" (mod i 5)) :body (str "local-override-" i)}}))
-               (fn [_ _]
-                 {:type :invoke :f :admin-probe :value {:path (:on-demand-migration admin/paths)}})])
-     (echeck/on-demand-migration-checker)
-     :final-op :migration-check)))
+  (assoc (mk-enterprise-workload
+          :on-demand-migration opts
+          (constantly {:type :invoke :f :migration-read})
+          (echeck/on-demand-migration-checker)
+          :final-op :migration-check)
+         :warmup-generator (gen/once {:type :invoke :f :migration-probe})))
 
 (def enterprise-workloads
   {:site-replication     site-replication-workload

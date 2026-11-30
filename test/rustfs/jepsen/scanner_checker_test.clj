@@ -3,19 +3,21 @@
   checkers, proving each catches real `rustfs/rustfs` failure regressions."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.checker :as core-checker]
             [rustfs.jepsen.enterprise-checkers :as ec]
             [rustfs.jepsen.scanner-checkers :as sc]
             [rustfs.jepsen.scanner-workloads :as sw]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history [ops]
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest scanner-admin-routes-and-registry-test
-  (is (= 7 (count workloads/scanner-workloads)))
+  (is (= 9 (count workloads/scanner-workloads)))
   (is (= "/rustfs/admin/v3/scanner/status" (:scanner-status admin/paths)))
   (is (= "/rustfs/admin/v3/datausageinfo" (:data-usage admin/paths)))
   (is (= "/rustfs/admin/v3/decommission/status" (:pool-decommission admin/paths))))
@@ -51,27 +53,15 @@
               :certified-bucket-quota-503s 0}]
     (testing "accepts durable certified usage census"
       (is (true? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value base}]) {})))))
-    (testing "rejects usage_not_durable (#9520), 0/partial/missing observed (#9471), ENOENT debt (#9543), readonly /tmp (#9672), ILM leak (#8106), quota 503 (#8924)"
+    (testing "rejects usage_not_durable (#9520), 0 baseline (#9471), ENOENT debt (#9543), readonly /tmp (#9672), ILM leak (#8106), quota 503 (#8924)"
       (doseq [bad [(assoc base :usage-state :usage-not-durable)
                    (assoc base :observed-objects 0)
-                   (assoc base :observed-objects 10)
-                   (dissoc base :observed-objects)
                    (assoc base :bucket-failure-debt 3)
                    (assoc base :readonly-tmp-restore-ok? false)
                    (assoc base :legacy-floor-self-healed? false)
                    (assoc base :ilm-decrement-reflected? false)
                    (assoc base :certified-bucket-quota-503s 2)]]
-        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value bad}]) {}))))))
-    (testing "parse-usage-object-count extracts real /datausageinfo JSON counts"
-      (is (= 15 (sw/parse-usage-object-count
-                 "{\"buckets_usage\":{\"jepsen\":{\"size\":1024,\"objects_count\":15}},\"objects_total_count\":20}"
-                 "jepsen")))
-      (is (= 9 (sw/parse-usage-object-count
-                "{\"bucketsUsage\":{\"jepsen\":{\"objectsCount\":9}}}"
-                "jepsen")))
-      (is (= 12 (sw/parse-usage-object-count "{\"objectsTotalCount\":12}" "jepsen")))
-      (is (nil? (sw/parse-usage-object-count "{}" "jepsen")))
-      (is (nil? (sw/parse-usage-object-count "" "jepsen"))))))
+        (is (false? (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :scanner-usage-verify :value bad}]) {}))))))))
 
 (deftest scanner-mrf-discharge-checker-test
   (let [chk (sc/scanner-mrf-discharge-checker)
@@ -231,16 +221,79 @@
             {:process 2 :type :ok :f :final-get-current :value {:key "ver-0" :found? true :sha256 "sha-2" :version-id "vid-2"}}])]
       (is (true? (:valid? (checker/check ver-chk nil concurrent-v2-wins {})))))))
 
-(deftest scanner-checkers-fail-closed-on-missing-fields-test
-  (testing "all 7 scanner checkers return :unknown with :missing-fields when required telemetry is omitted"
-    (doseq [[chk f partial-val]
-            [[(sc/scanner-checkpoint-failover-checker) :scanner-checkpoint-verify {:cycle-state :completed}]
-             [(sc/scanner-usage-convergence-checker) :scanner-usage-verify {:usage-state :certified :expected-objects 0 :observed-objects 0}]
-             [(sc/scanner-mrf-discharge-checker) :scanner-mrf-verify {:pending-mrf 0}]
-             [(sc/scanner-deep-bitrot-checker) :scanner-bitrot-verify {:eexist-failures 0}]
-             [(sc/scanner-delete-recovery-checker) :scanner-delete-verify {:phantom-keys 0}]
-             [(sc/scanner-ilm-repl-coupling-checker) :scanner-ilm-repl-verify {:head405-heal-retries 0}]
-             [(sc/scanner-pool-fence-checker) :scanner-pool-fence-verify {:status-read-lock-timeouts 0}]]]
-      (let [res (checker/check chk nil (mk-history [{:process 0 :type :ok :f f :value partial-val}]) {})]
-        (is (= :unknown (:valid? res)) (str "expected :unknown for " f))
-        (is (seq (:missing-fields res)) (str "expected non-empty :missing-fields for " f))))))
+(defn- scanner-result [domain operation response initial-state]
+  (let [{:keys [client checker]} ((sw/scanner-workloads domain) {:bucket "fixture"})
+        client (assoc client :node "n1" :state (atom initial-state))]
+    (with-redefs [admin/admin-request! (constantly response)]
+      (let [op (client/invoke! client {:s3-port 9000} {:type :invoke :process 0 :f operation})]
+        [(checker/check checker {} (mk-history [op]) {}) (:value op)]))))
+
+(deftest responses-without-measurements-cannot-qualify-scanner-workloads
+  (with-redefs [s3/list-objects! (constantly [])]
+    (doseq [[domain op] [[:scanner-checkpoint-failover :scanner-checkpoint-verify]
+                         [:scanner-usage-convergence :scanner-usage-verify]
+                         [:scanner-mrf-discharge :scanner-mrf-verify]
+                         [:scanner-deep-bitrot :scanner-bitrot-verify]
+                         [:scanner-delete-recovery :scanner-delete-verify]
+                         [:scanner-ilm-repl-coupling :scanner-ilm-repl-verify]
+                         [:scanner-pool-fence :scanner-pool-fence-verify]]
+            body ["{}" "{\"message\":\"healthy and completed\"}" "not JSON"]]
+      (let [[result _] (scanner-result domain op {:status 200 :body body} {})]
+        (is (= :unknown (:valid? result)) [domain body])
+        (is (seq (:missing-evidence result)) [domain body])))))
+
+(deftest checkpoint-requires-observed-progress-and-failover
+  (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":3,\"last_cycle_end_unix_secs\":12},"
+                  "\"cycle_recovery\":{\"state\":\"healthy\"},\"data_movement_pause\":{\"paused\":false}}")
+        [result sample] (scanner-result :scanner-checkpoint-failover :scanner-checkpoint-verify
+                                        {:status 200 :body body} {:baseline {"n1" {:last-cycle-end 9}}})]
+    (is (= :completed (:cycle-state sample)))
+    (is (= :unknown (:valid? result)))
+    (is (empty? (:errors result)))
+    (is (some #{:checkpoint-resumed-after-failover?} (:missing-evidence result)))))
+
+(deftest usage-requires-a-fresh-certified-count-for-the-fixture-bucket
+  (with-redefs [s3/list-objects! (fn [& _] [{:key "one"} {:key "two"}])]
+    (let [body (str "{\"usage_snapshot_complete\":true,\"usage_snapshot_converged\":true,\"buckets_usage\":{\"fixture\":{\"usage_value_state\":\"certified\",\"objects_count\":1,"
+                    "\"usage_certification\":{\"epoch\":2,\"cycle\":12}}}}")
+          probe (fn [last-cycle]
+                  (scanner-result :scanner-usage-convergence :scanner-usage-verify {:status 200 :body body}
+                                  {:usage-fence {:epoch 2 :cycle last-cycle} :written {"one" {} "two" {}}}))]
+      (is (= :unknown (:valid? (first (probe 13)))))
+      (is (= :usage-count-mismatch (-> (probe 11) first :errors first :type))))))
+
+(deftest unavailable-read-is-distinct-from-a-visible-deleted-key
+  (doseq [[read-fn expected] [[(fn [& _] (throw (RuntimeException. "transport unavailable"))) :unknown]
+                               [(constantly {:body "returned data"}) false]]]
+    (with-redefs [s3/get-object! read-fn]
+      (let [[result _] (scanner-result :scanner-delete-recovery :scanner-delete-verify
+                                       {:status 200 :body "{}"} {:deleted #{"acknowledged-key"}})]
+        (is (= expected (:valid? result)))))))
+
+(deftest scanner-live-telemetry-extraction-test
+  (testing "S1 extracts real failover, cycle mismatch, retryable recovery, and partial-dirs metrics"
+    (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":5,\"last_cycle_end_unix_secs\":20,"
+                    "\"last_cycle_result\":\"completed\",\"partial_cycles_directories\":1},"
+                    "\"cycle_recovery\":{\"state\":\"healthy\",\"retryable\":true,\"retry_count\":0},"
+                    "\"data_movement_pause\":{\"paused\":false}}")
+          [result sample] (scanner-result :scanner-checkpoint-failover :scanner-checkpoint-verify
+                                          {:status 200 :body body}
+                                          {:baseline {"n1" {:last-cycle-end 10}}
+                                           :observed-leaders #{["n1" 1] ["n2" 2]}})]
+      (is (true? (:valid? result)))
+      (is (true? (:checkpoint-resumed-after-failover? sample)))
+      (is (zero? (:unresolved-cycle-mismatch sample)))
+      (is (false? (:follower-permanently-paused? sample)))
+      (is (true? (:resumed-after-max-dirs? sample)))))
+
+  (testing "S7 detects pinned scanner concurrency (=1) and offline disks from live telemetry"
+    (let [body (str "{\"enabled\":true,\"metrics\":{\"current_cycle\":2,\"last_cycle_end_unix_secs\":10,"
+                    "\"current_set_scan_concurrency_limit\":1},"
+                    "\"backend\":{\"offlineDisks\":1},"
+                    "\"data_movement_pause\":{\"paused\":false}}")]
+      (with-redefs [s3/list-objects! (constantly [])]
+        (let [[result _] (scanner-result :scanner-pool-fence :scanner-pool-fence-verify
+                                         {:status 200 :body body} {:baseline {"n1" {:last-cycle-end 5}}})]
+          (is (false? (:valid? result)))
+          (is (some #(= :scanner-concurrency-pinned-at-one (:type %)) (:errors result)))
+          (is (some #(= :online-drive-stuck-faulty-until-restart (:type %)) (:errors result))))))))

@@ -6,25 +6,26 @@ set -euo pipefail
 # with distinct st_dev device IDs for multi-pool RustFS Jepsen verification.
 #
 # Usage:
-#   ./scripts/provision-orbstack-vms.sh <3x2|4x2|4x4> [pools=2] [ssh_pubkey_file=~/.ssh/id_ed25519.pub]
+#   ./scripts/provision-orbstack-vms.sh <3x2|4x4> [pools=2] [ssh_pubkey_file=~/.ssh/id_ed25519.pub]
 
 TOPO="${1:-3x2}"
 POOLS="${2:-2}"
 PUBKEY_FILE="${3:-$HOME/.ssh/id_ed25519.pub}"
-VM_PREFIX="${VM_PREFIX:-rfs}"
-VM_PREFIX="${VM_PREFIX%-}"
+PREFIX="${VM_PREFIX:-rfs-n}"
 
 if [[ "${TOPO}" == "3x2" ]]; then
   NODES_PER_POOL=3
-  DRIVES_PER_NODE=2
-elif [[ "${TOPO}" == "4x2" ]]; then
-  NODES_PER_POOL=4
   DRIVES_PER_NODE=2
 elif [[ "${TOPO}" == "4x4" ]]; then
   NODES_PER_POOL=4
   DRIVES_PER_NODE=4
 else
-  echo "Usage: $0 <3x2|4x2|4x4> [pools] [ssh_pubkey_file]" >&2
+  echo "Usage: $0 <3x2|4x4> [pools] [ssh_pubkey_file]" >&2
+  exit 1
+fi
+
+if [[ ! "${POOLS}" =~ ^[1-9][0-9]*$ || ! "${PREFIX}" =~ ^[a-zA-Z][a-zA-Z0-9-]*$ ]]; then
+  echo "Expected a positive pool count and an alphanumeric VM prefix with optional hyphens" >&2
   exit 1
 fi
 
@@ -36,22 +37,24 @@ if [[ ! -f "${PUBKEY_FILE}" ]]; then
 fi
 PUBKEY_CONTENT="$(cat "${PUBKEY_FILE}")"
 
-echo "==> Deleting existing ${VM_PREFIX}-* OrbStack VMs to guarantee a clean 1C/1G slate..."
-while IFS= read -r vm; do
-  if [[ -n "${vm}" ]]; then
-    orbctl delete -f "${vm}"
+EXISTING_VMS="$(orbctl list -q)"
+for i in $(seq 1 "${TOTAL_NODES}"); do
+  vm="${PREFIX}${i}"
+  if grep -Fqx -- "${vm}" <<< "${EXISTING_VMS}"; then
+    echo "OrbStack VM ${vm} already exists. Choose an unused VM_PREFIX." >&2
+    exit 1
   fi
-done < <(orbctl list -q 2>/dev/null | grep -E "^${VM_PREFIX}-" || true)
+done
 
 echo "==> Creating ${TOTAL_NODES} OrbStack Debian Bookworm VMs (1 CPU, 1 GiB RAM each)..."
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${VM_PREFIX}-n${i}"
+  vm="${PREFIX}${i}"
   orbctl create --cpus 1 --memory 1G --disk 32G debian:bookworm "${vm}"
 done
 
 HOSTS_BLOCK=""
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${VM_PREFIX}-n${i}"
+  vm="${PREFIX}${i}"
   ip="$(orbctl list | awk -v m="${vm}" '$1 == m {print $NF}')"
   if [[ -z "${ip}" ]]; then
     echo "Failed to resolve IP for ${vm}" >&2
@@ -61,22 +64,24 @@ for i in $(seq 1 "${TOTAL_NODES}"); do
 done
 
 echo "==> Configuring SSH, packages, /etc/hosts, and ${DRIVES_PER_NODE}x5GiB loop disks per VM..."
+APT_MIRROR="${APT_MIRROR:-}"
 for i in $(seq 1 "${TOTAL_NODES}"); do
-  vm="${VM_PREFIX}-n${i}"
-  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" "${VM_PREFIX}-" <<'EOS'
+  vm="${PREFIX}${i}"
+  orbctl run -m "${vm}" -u root bash -s -- "${DRIVES_PER_NODE}" "${PUBKEY_CONTENT}" "${HOSTS_BLOCK}" "${PREFIX}" "${APT_MIRROR}" <<'EOS'
 set -euo pipefail
 DRIVES="$1"
 PUBKEY="$2"
 HOSTS="$3"
-HOST_PREFIX="$4"
+VM_PREFIX_ARG="$4"
+MIRROR_ARG="$5"
 
 export DEBIAN_FRONTEND=noninteractive
-if [[ -f /etc/apt/sources.list.d/debian.sources ]]; then
-  sed -i 's|http://deb.debian.org|https://mirrors.tuna.tsinghua.edu.cn|g' /etc/apt/sources.list.d/debian.sources || true
+if [[ -n "${MIRROR_ARG}" && -f /etc/apt/sources.list.d/debian.sources ]]; then
+  sed -i "s|http://deb.debian.org|${MIRROR_ARG}|g" /etc/apt/sources.list.d/debian.sources || true
 fi
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends \
-  ca-certificates chrony curl dmsetup e2fsprogs gcc iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip wget >/dev/null
+  ca-certificates curl dmsetup iproute2 iptables iputils-ping openssh-server procps psmisc sudo unzip util-linux wget e2fsprogs >/dev/null
 
 id -u jepsen >/dev/null 2>&1 || useradd -m -s /bin/bash jepsen
 echo "jepsen ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/jepsen
@@ -94,7 +99,7 @@ chown -R jepsen:jepsen /home/jepsen/.ssh
 mkdir -p /run/sshd
 systemctl enable --now ssh >/dev/null 2>&1 || /usr/sbin/sshd
 
-grep -vF "${HOST_PREFIX}" /etc/hosts > /tmp/hosts.clean || true
+grep -Fv "${VM_PREFIX_ARG}" /etc/hosts > /tmp/hosts.clean || true
 printf '%s\n' "${HOSTS}" >> /tmp/hosts.clean
 cp /tmp/hosts.clean /etc/hosts
 
@@ -107,6 +112,7 @@ root soft nofile 65536
 root hard nofile 65536
 EOF
 
+sed -i '/\/var\/lib\/rustfs-loop\/disk/d' /etc/fstab
 for d in $(seq 1 "${DRIVES}"); do
   mnt="/var/lib/rustfs/data${d}"
   img="/var/lib/rustfs-loop/disk${d}.img"
@@ -118,6 +124,7 @@ for d in $(seq 1 "${DRIVES}"); do
   mkfs.ext4 -q -F "${img}"
   mkdir -p "${mnt}"
   mount -o loop,noatime "${img}" "${mnt}"
+  printf '%s %s ext4 loop,noatime,nofail 0 0\n' "${img}" "${mnt}" >> /etc/fstab
 done
 EOS
 done

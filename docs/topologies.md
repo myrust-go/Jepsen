@@ -43,3 +43,5 @@ Mirroring `rustfs/rustfs/crates/ecstore`:
 ## Important: Never Reuse Volumes Across Topologies
 
 RustFS persists cluster erasure geometry inside `format.json` on each drive. Always wipe volumes when switching between `4x4`, `3x2`, and `4x2` (`./scripts/up.sh` handles this automatically via `docker compose down -v`).
+
+The OrbStack provisioning script requires an unused set of VM names. It checks the requested names before creating any machines and leaves existing machines untouched. Set `VM_PREFIX` to use a separate namespace for another test cluster.

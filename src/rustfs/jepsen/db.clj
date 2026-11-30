@@ -4,16 +4,13 @@
   Supports:
     - Installing official RustFS GitHub release archives (pinned SHA-256 for
       1.0.7 linux x86_64/aarch64 musl & gnu zips)
-    - Deploying a prebuilt local RustFS binary (`--local-binary` or
-      `--upgrade-from-binary` / `--upgrade-to-binary` for live rolling upgrades)
-    - Bootstrapping auxiliary peer (`--peer-nodes`) and cold-tier (`--tier-node`)
-      RustFS clusters on the `2site` multi-cluster Docker/VM topology
+    - Deploying a prebuilt local RustFS binary (`--local-binary`)
     - Starting/stopping `rustfs server` via `start-stop-daemon` (avoiding
       systemd `ProtectClock=true` and `Restart=always` which interfere with
       Jepsen clock & kill nemeses)
     - Implementing `db/DB`, `db/Kill`, `db/Pause`, and `db/LogFiles`"
   (:require [clojure.string :as str]
-            [clojure.tools.logging :refer [info warn]]
+            [clojure.tools.logging :refer [info]]
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
@@ -53,7 +50,8 @@
 
 (defn install-release!
   [test]
-  (if-let [local-bin (or (:upgrade-from-binary test) (:local-binary test))]
+  (if-let [local-bin (or (when (= :rolling-upgrade (:workload test)) (:upgrade-from-binary test))
+                         (:local-binary test))]
     (do
       (info "Uploading local RustFS binary" local-bin)
       (c/upload local-bin binary-path)
@@ -136,41 +134,92 @@
 
 (defn active-cluster-nodes
   [test]
-  (let [per-pool (:nodes (get topo/topologies (:topology test)))
-        cnt (* per-pool (active-pool-count test))]
-    (vec (take cnt (:nodes test)))))
+  (if-let [spec (get topo/topologies (:topology test))]
+    (let [cnt (* (:nodes spec) (active-pool-count test))]
+      (vec (take cnt (:nodes test))))
+    (vec (:nodes test))))
 
 (defn node-in-active-pools?
   [test node]
-  (contains? (set (map topo/node-name (active-cluster-nodes test)))
-             (topo/node-name node)))
+  (if (and (:topology test) (seq (:nodes test)))
+    (contains? (set (map topo/node-name (active-cluster-nodes test)))
+               (topo/node-name node))
+    true))
 
-(defn start-node-with-volumes!
-  "Launch `rustfs server` on `node` with an explicit `volumes` layout string."
-  [test node volumes rpc-secret]
-  (let [bypass? (should-bypass-disk-check? (data-device-ids! test))
-        sse-master (:sse-s3-master-key test default-sse-s3-master-key)]
+(defn- normalize-env-map
+  "Normalize an environment map so keys are keywords and non-nil values are
+  strings. Entries with `nil` values are preserved as `:remove` tombstones so
+  higher-precedence layers can unset lower-precedence overrides."
+  [m]
+  (when (map? m)
+    (reduce-kv (fn [acc k v]
+                 (let [ek (if (keyword? k) k (keyword (str k)))]
+                   (assoc acc ek (when (some? v) (str v)))))
+               {}
+               m)))
+
+(defn- apply-env-layer
+  [base layer]
+  (reduce-kv (fn [acc k v]
+               (if (nil? v)
+                 (dissoc acc k)
+                 (assoc acc k v)))
+             base
+             (or (normalize-env-map layer) {})))
+
+(defn node-rpc-secret
+  "Derive the internode `RUSTFS_RPC_SECRET` for `node`. In dual-site topologies
+  (`:dual-3x2`), Site A and Site B run as independent clusters with distinct
+  RPC secrets so they never cross-authenticate as one cluster."
+  [test node]
+  (let [rpc-secret (:rpc-secret test default-rpc-secret)]
     (when (or (str/blank? rpc-secret)
               (= "rustfsadmin" rpc-secret))
       (throw (ex-info "RUSTFS_RPC_SECRET must be non-empty and must not be the default rustfsadmin credential."
                       {:node node})))
+    (if (topo/dual-site? (:topology test))
+      (let [site (or (topo/node-site test node) :site-a)]
+        (str rpc-secret "-" (name site)))
+      rpc-secret)))
+
+(defn build-node-env
+  "Construct the complete environment map for `rustfs server` on `node`,
+  layering in ascending precedence:
+    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
+    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
+    3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
+    4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
+  [test node volumes bypass?]
+  (let [rpc-secret (node-rpc-secret test node)
+        base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
+                          :RUSTFS_SECRET_KEY_FILE secret-key-file
+                          :RUSTFS_RPC_SECRET rpc-secret
+                          :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
+                          :RUSTFS_VOLUMES volumes
+                          :RUSTFS_CONSOLE_ENABLE "false"
+                          :RUSTFS_REGION "us-east-1"
+                          :RUST_LOG (:rust-log test "info")}
+                   (= :sse-s3 (:sse-mode test))
+                   (assoc :RUSTFS_SSE_S3_MASTER_KEY default-sse-s3-master-key)
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
+    (-> base-env
+        (apply-env-layer (:workload-db-env test))
+        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+        (apply-env-layer (:rustfs-env test)))))
+
+(defn- start-node-with-volumes! [test node volumes]
+  (let [bypass? (should-bypass-disk-check? (data-device-ids! test))
+        final-env (build-node-env test node volumes bypass?)]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with RUSTFS_VOLUMES=" volumes)
+    (info node "starting rustfs server"
+          (when (topo/dual-site? (:topology test))
+            (str "site=" (name (or (topo/node-site test node) :site-a))))
+          "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
     (c/sudo daemon-user
       (cu/start-daemon!
-       {:env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
-                      :RUSTFS_SECRET_KEY_FILE secret-key-file
-                      :RUSTFS_RPC_SECRET rpc-secret
-                      :RUSTFS_SSE_S3_MASTER_KEY sse-master
-                      :RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET "true"
-                      :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
-                      :RUSTFS_VOLUMES volumes
-                      :RUSTFS_CONSOLE_ENABLE "false"
-                      :RUSTFS_REGION "us-east-1"
-                      :RUST_LOG (:rust-log test "info")}
-               bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))
+       {:env final-env
         :logfile log-file
         :pidfile pid-file
         :chdir "/var/lib/rustfs"
@@ -182,9 +231,8 @@
   [test node]
   (let [pools (active-pool-count test)
         active-nodes (active-cluster-nodes test)
-        volumes (topo/volumes-arg active-nodes (:topology test) (:s3-port test) pools)
-        rpc-secret (:rpc-secret test default-rpc-secret)]
-    (start-node-with-volumes! test node volumes rpc-secret)))
+        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)]
+    (start-node-with-volumes! test node volumes)))
 
 (defn- signal-node!
   [& args]
@@ -200,7 +248,11 @@
   ;; Jepsen calls teardown before the service user has necessarily been created.
   (when (cu/exists? pid-file)
     (signal-node! :--retry "KILL/5")
-    (c/exec :rm :-f pid-file)))
+    (c/exec :rm :-f pid-file))
+  ;; Guard against orphaned rustfs processes whose pidfile was removed or stale.
+  (try
+    (c/exec :pkill :-KILL :-u daemon-user :-x "rustfs" (c/lit "||") :true)
+    (catch Throwable _)))
 
 (defn wait-ready!
   ([test node]
@@ -230,22 +282,66 @@
        (finally
          (s3/close-client! client))))))
 
-(defn deploy-binary-and-restart!
-  "Rolling-upgrade / live-rollback primitive: stop `rustfs` on `node`, install
-  `local-bin` to `/usr/local/bin/rustfs`, start `rustfs`, and wait for S3 readiness."
-  [test node local-bin label]
-  (info node "rolling" label "binary swap ->" local-bin)
+(defn binary-sha256 [path]
+  (let [md (java.security.MessageDigest/getInstance "SHA-256")]
+    (with-open [in (java.io.BufferedInputStream. (java.io.FileInputStream. (str path)))]
+      (let [buf (byte-array 65536)]
+        (loop []
+          (let [n (.read in buf)]
+            (when (pos? n) (.update md buf 0 n) (recur))))))
+    (apply str (map #(format "%02x" (bit-and 255 %)) (.digest md)))))
+
+(defn deploy-binary-and-restart! [test node local-bin old-sha target-sha]
   (c/on-nodes test [node]
-              (fn [t n]
-                (c/su
-                 (stop-node! t n)
-                 (c/upload local-bin binary-path)
-                 (c/exec :chmod "0755" binary-path)
-                 (let [sha (-> (c/exec :sha256sum binary-path) (str/split #"\s+") first)]
-                   (start-node! t n)
-                   sha))))
-  (wait-ready! test node (:ready-timeout-sec test 60))
-  {:node node :label label :binary local-bin})
+    (fn [t n]
+      (c/su
+       (let [staged (str binary-path ".jepsen-next")
+             digest (fn [path] (first (str/split (c/exec :sha256sum path) #"\s+")))]
+         (when-not (= old-sha (digest binary-path))
+           (throw (ex-info "Unexpected binary before roll" {:node n :expected old-sha})))
+         (try
+           (c/upload local-bin staged)
+           (when-not (= target-sha (digest staged))
+             (throw (ex-info "Staged binary checksum mismatch" {:node n})))
+           (c/exec :chmod "0755" staged)
+           (stop-node! t n)
+           (c/exec :mv :-f staged binary-path)
+           (start-node! t n)
+           (finally (c/exec :rm :-f staged)))))))
+  (wait-ready! test node)
+  {:node node :from old-sha :to target-sha})
+
+(defn reconfigure-and-restart-cluster!
+  "Update `:dynamic-env-atom` with `env-updates` (merging by default, or
+  replacing when `:replace? true`), cleanly restart active RustFS nodes without
+  touching data directories or format.json UUIDs, and wait for S3 readiness
+  across every restarted node.
+
+  Used by multi-phase tests such as `:scanner-foreground-sla` to transition
+  in-place from Phase 1 (Scanner Off) to Phase 2 (Scanner Active All-6)."
+  ([test env-updates]
+   (reconfigure-and-restart-cluster! test env-updates {}))
+  ([test env-updates {:keys [replace? nodes]}]
+   (let [normalized (or (normalize-env-map env-updates) {})
+         env-atom (or (:dynamic-env-atom test) (atom {}))
+         _ (if replace?
+             (reset! env-atom normalized)
+             (swap! env-atom merge normalized))
+         test' (assoc test :dynamic-env-atom env-atom)
+         target-nodes (vec (or (seq nodes) (active-cluster-nodes test')))]
+     (info "Reconfiguring RustFS cluster env=" @env-atom "and restarting nodes" target-nodes)
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (stop-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (start-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (wait-ready! t n)))
+     {:reconfigured? true
+      :nodes target-nodes
+      :env @env-atom})))
 
 (defn expand-cluster-pools!
   "Live-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
@@ -267,51 +363,33 @@
                   (wait-ready! t n)))
     :expanded))
 
-(defn setup-auxiliary-clusters!
-  "Bootstrap optional `2site` peer cluster (`--peer-nodes`) and remote cold-tier
-  node (`--tier-node`) once from coordinator setup."
-  [test]
-  (when-let [peer-nodes (seq (:peer-nodes test))]
-    (let [peer-vec (vec peer-nodes)
-          peer-vols (topo/volumes-arg peer-vec (:topology test) (:s3-port test) 1)
-          peer-rpc (str (:rpc-secret test default-rpc-secret) "-peer")]
-      (info "Bootstrapping auxiliary peer cluster across" peer-vec "volumes=" peer-vols)
-      (c/on-nodes (assoc test :nodes peer-vec) peer-vec
-                  (fn [t n]
-                    (c/su
-                     (install-release! t)
-                     (prepare-drives! t)
-                     (start-node-with-volumes! t n peer-vols peer-rpc))))
-      (doseq [pn peer-vec]
-        (wait-ready! test pn))))
-  (when-let [tier-node (some-> (:tier-node test) str/trim not-empty)]
-    (let [drives (:drives-per-node (get topo/topologies (:topology test)))
-          tier-vols (format "/var/lib/rustfs/data{1...%d}" drives)
-          tier-rpc (str (:rpc-secret test default-rpc-secret) "-tier")]
-      (info "Bootstrapping auxiliary cold-tier node" tier-node "volumes=" tier-vols)
-      (c/on-nodes (assoc test :nodes [tier-node]) [tier-node]
-                  (fn [t n]
-                    (c/su
-                     (install-release! t)
-                     (prepare-drives! t)
-                     (start-node-with-volumes! t n tier-vols tier-rpc))))
-      (wait-ready! test tier-node))))
+(defn- auxiliary-clusters [test]
+  (let [port (:s3-port test)
+        peers (:peer-nodes test)
+        tier (:tier-node test)
+        secret (:rpc-secret test default-rpc-secret)]
+    (concat
+     (when (seq peers)
+       [{:nodes peers :volumes (topo/volumes-arg peers (:topology test) port 1)
+         :rpc-secret (str secret "-peer")}])
+     (when (seq tier)
+       [{:nodes [tier] :volumes (topo/data-dir 1) :rpc-secret (str secret "-tier")}]))))
 
-(defn teardown-auxiliary-clusters!
-  [test]
-  (let [aux-nodes (vec (concat (:peer-nodes test)
-                               (when-let [tn (some-> (:tier-node test) str/trim not-empty)]
-                                 [tn])))]
-    (when (seq aux-nodes)
-      (c/on-nodes (assoc test :nodes aux-nodes) aux-nodes
-                  (fn [t n]
-                    (c/su
-                     (stop-node! t n)
-                     (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
-                       (doseq [i (range 1 (inc drives))]
-                         (let [dir (topo/data-dir i)]
-                           (try (c/exec :chmod "0755" dir) (catch Throwable _))
-                           (try (c/exec :find dir :-mindepth 1 :-delete) (catch Throwable _)))))))))))
+(defn- auxiliary-lifecycle! [test start?]
+  (doseq [{:keys [nodes volumes rpc-secret]} (auxiliary-clusters test)]
+    ;; Jepsen maintains cached control sessions only for primary test nodes.
+    ;; These dedicated fixture hosts are outside the client and fault scheduler.
+    (doseq [n nodes]
+      (c/on n
+        (c/su
+         (if start?
+           (let [t (assoc test :rpc-secret rpc-secret)]
+             (install-release! t)
+             (prepare-drives! t)
+             (start-node-with-volumes! t n volumes))
+           (stop-node! test n)))))
+    (when start?
+      (doseq [n nodes] (wait-ready! test n)))))
 
 (defn db
   "Construct the Jepsen DB implementation for RustFS."
@@ -326,18 +404,18 @@
          (start-node! test node)))
       (when (node-in-active-pools? test node)
         (wait-ready! test node))
-      (when (= (topo/node-name node) (topo/node-name (first (:nodes test))))
-        (setup-auxiliary-clusters! test)))
+      (when (= node (first (:nodes test))) (auxiliary-lifecycle! test true)))
 
     (teardown! [_ test node]
-      (when (= (topo/node-name node) (topo/node-name (first (:nodes test))))
-        (try (teardown-auxiliary-clusters! test) (catch Throwable e (warn e "Auxiliary cluster teardown warning"))))
+      (when (= node (first (:nodes test))) (auxiliary-lifecycle! test false))
       (c/su
        (stop-node! test node)
        (let [drives (:drives-per-node (get topo/topologies (:topology test)))]
          (doseq [i (range 1 (inc drives))]
            (let [dir (topo/data-dir i)]
              (try (c/exec :chmod "0755" dir) (catch Throwable _))
+             (try (c/exec :rm :-f (str dir "/.jepsen-enospc-balloon")) (catch Throwable _))
+             (try (c/exec :rm :-f (str dir "/.jepsen-slow-disk-load") (str dir "/.jepsen-slow-disk.pid")) (catch Throwable _))
              (try (c/exec :find dir :-mindepth 1 :-delete) (catch Throwable _)))))))
 
     db/LogFiles
@@ -346,29 +424,37 @@
 
     db/Kill
     (start! [_ test node]
-      (c/su
-       (start-node! test node)
-       (try
-         (c/exec :pgrep :-u daemon-user :-x "rustfs")
-         (catch Throwable e
-           (warn e node "rustfs daemon not yet visible via pgrep right after start"))))
-      ;; Cap readiness wait at 5s non-fatally so an active partition never blocks
-      ;; the nemesis thread for 60s.
-      (try
-        (wait-ready! test node 5)
-        (catch Throwable e
-          (warn e node "restarted (process launched) but readiness probe timed out during active fault")))
-      :started)
+      ;; The nemesis worker must remain free to heal overlapping faults.
+      ;; Setup and the post-heal readiness barrier verify the S3 API.
+      ;; Never start inactive Pool 1 nodes before live pool expansion.
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su (start-node! test node))
+          :started)
+        :inactive-pool-node))
 
     (kill! [_ test node]
-      (c/su (stop-node! test node))
-      :killed)
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su (stop-node! test node))
+          :killed)
+        :inactive-pool-node))
 
     db/Pause
-    (pause! [_ _test node]
-      (signal-node! :--signal :STOP)
-      :paused)
+    (pause! [_ test node]
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su
+           (when (cu/exists? pid-file)
+             (signal-node! :--signal :STOP)))
+          :paused)
+        :inactive-pool-node))
 
-    (resume! [_ _test node]
-      (signal-node! :--signal :CONT)
-      :resumed)))
+    (resume! [_ test node]
+      (if (node-in-active-pools? test node)
+        (do
+          (c/su
+           (when (cu/exists? pid-file)
+             (signal-node! :--signal :CONT)))
+          :resumed)
+        :inactive-pool-node))))

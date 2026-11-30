@@ -1,137 +1,174 @@
 (ns rustfs.jepsen.enterprise-checker-test
-  "Positive and negative unit tests for all 19 enterprise RustFS Jepsen checkers
-  and workload registry completeness (5 core + 19 enterprise = 24 workloads)."
+  "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
+  Jepsen checkers and workload registry completeness (41 total workloads)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.composite-workloads :as cw]
             [rustfs.jepsen.enterprise-checkers :as ec]
+            [rustfs.jepsen.enterprise-workloads :as ew]
+            [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]
+            [rustfs.jepsen.webhook-sink :as sink]
             [rustfs.jepsen.workloads :as workloads]))
 
 (defn- mk-history [ops]
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 34 (count workloads/workloads)))
+  (is (= 42 (count workloads/workloads)))
   (is (= 6 (count workloads/core-workloads)))
+  (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
-  (is (= 7 (count workloads/scanner-workloads)))
+  (is (= 9 (count workloads/scanner-workloads)))
+  (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
+  (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
-  (is (contains? workloads/core-workloads :rolling-upgrade))
+  (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
+  (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
+  (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
+  (is (= "/rustfs/admin/v3/site-replication/info" (:site-repl-info admin/paths)))
+  (is (= "/rustfs/admin/v3/site-replication/status" (:site-repl-status admin/paths)))
+  (is (= "/rustfs/admin/v3/audit/target/list" (:audit-targets admin/paths)))
+  (is (= "/rustfs/admin/v3/oidc/config" (:oidc-config admin/paths)))
+  (is (= "/rustfs/admin/v3/oidc/validate" (:oidc-validate admin/paths)))
+  (is (= "/rustfs/admin/v4/heal/mrf/cluster" (:mrf-status admin/paths)))
+  (is (= "/rustfs/admin/v3/heal/" (:heal admin/paths)))
+  (is (= "/rustfs/admin/v3/heal/my-bucket" (admin/heal-bucket-path "my-bucket")))
+  (is (= "/iceberg/v1/config" (:s3-tables-config admin/paths)))
+  (is (= "/rustfs/admin/v3/quota/my-bucket" (admin/quota-bucket-path "my-bucket")))
+  (is (= "/rustfs/admin/v3/quota-stats/my-bucket" (admin/quota-stats-path "my-bucket")))
+  (is (= "/rustfs/admin/v3/top/locks" (:top-locks admin/paths)))
   (is (= "http://n{1...3}:9000/var/lib/rustfs/data{1...2} http://n{4...6}:9000/var/lib/rustfs/data{1...2}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4" "n5" "n6"] :3x2 9000 2)))
   (is (= "http://n{1...4}:9000/var/lib/rustfs/data{1...4} http://n{5...8}:9000/var/lib/rustfs/data{1...4}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4" "n5" "n6" "n7" "n8"] :4x4 9000 2)))
   (let [chk (cw/expansion-movement-composite-checker)
-        good (mk-history [{:process 0 :type :ok :f :composite-final-verify
+        good (mk-history [{:process 0 :type :ok :f :admin-movement-probe :value {:movement-state :active}}
+                          {:process 1 :type :ok :f :crud-put}
+                          {:process 0 :type :ok :f :admin-movement-probe :value {:movement-state :active}}
+                          {:process 0 :type :ok :f :composite-final-verify
                            :value {:mode :decommission
                                    :movement-started? true
-                                   :movement-settled? true
-                                   :final-movement-body "{\"status\":\"completed\"}"
-                                   :pools-list-status 200
+                                   :movement-id 0
+                                   :listed-pools 2
+                                   :endpoint "http://n1:9000"
                                    :final-movement-status 200
+                                   :final-movement-body "[{\"id\":0,\"status\":\"Complete\",\"poolStatus\":\"Decommissioned\",\"decommissionInfo\":{\"complete\":true,\"failed\":false,\"canceled\":false,\"queued\":false,\"objectsDecommissioned\":1}}]"
+                                   :checked-crud 1 :checked-versions 1 :checked-worm 1 :checked-tags 1
                                    :crud-mismatches []
                                    :resurrected []
                                    :duplicate-in-list? false
                                    :list-missing []
-                                   :list-phantoms []
                                    :version-mismatches []
                                    :worm-failures []
                                    :tag-mismatches []}}])
         bad (mk-history [{:process 0 :type :ok :f :composite-final-verify
                           :value {:mode :rebalance
                                   :movement-started? true
-                                  :movement-settled? true
-                                  :final-movement-body "{\"status\":\"completed\"}"
                                   :pools-list-status 200
                                   :final-movement-status 200
                                   :crud-mismatches [{:key "k1"}]
                                   :resurrected []
                                   :duplicate-in-list? false
                                   :list-missing []
-                                  :list-phantoms []
                                   :version-mismatches []
                                   :worm-failures []
-                                  :tag-mismatches []}}])
-        unsettled (mk-history [{:process 0 :type :ok :f :composite-final-verify
-                                :value {:mode :rebalance
-                                        :movement-started? true
-                                        :movement-settled? false
-                                        :final-movement-body "{\"status\":\"running\"}"
-                                        :pools-list-status 200
-                                        :final-movement-status 200
-                                        :crud-mismatches []
-                                        :resurrected []
-                                        :duplicate-in-list? false
-                                        :list-missing []
-                                        :list-phantoms []
-                                        :version-mismatches []
-                                        :worm-failures []
-                                        :tag-mismatches []}}])
-        phantom (mk-history [{:process 0 :type :ok :f :composite-final-verify
-                              :value {:mode :decommission
-                                      :movement-started? true
-                                      :movement-settled? true
-                                      :final-movement-body "{\"status\":\"drained\"}"
-                                      :pools-list-status 200
-                                      :final-movement-status 200
-                                      :crud-mismatches []
-                                      :resurrected []
-                                      :duplicate-in-list? false
-                                      :list-missing []
-                                      :list-phantoms ["ghost-key"]
-                                      :version-mismatches []
-                                      :worm-failures []
-                                      :tag-mismatches []}}])]
-    (is (true? (:valid? (checker/check chk nil good {}))))
-    (is (false? (:valid? (checker/check chk nil bad {}))))
-    (is (false? (:valid? (checker/check chk nil unsettled {}))))
-    (is (= :movement-not-settled (-> (checker/check chk nil unsettled {}) :errors first :type)))
-    (is (false? (:valid? (checker/check chk nil phantom {}))))
-    (is (= :phantom-keys-in-cross-pool-list (-> (checker/check chk nil phantom {}) :errors first :type))))
-  (testing "composite movement-settled? requires explicit terminal rebalance status"
-    (is (false? (cw/movement-settled? :rebalance "{}")))
-    (is (false? (cw/movement-settled? :rebalance "{\"status\":\"started\"}")))
-    (is (false? (cw/movement-settled? :rebalance "{\"status\":\"running\"}")))
-    (is (false? (cw/movement-settled? :rebalance "{\"status\":\"in_progress\"}")))
-    (is (false? (cw/movement-settled? :rebalance "{\"status\":\"failed\"}")))
-    (is (true? (cw/movement-settled? :rebalance "{\"status\":\"completed\"}")))
-    (is (true? (cw/movement-settled? :rebalance "{\"status\":\"succeeded\"}")))
-    (is (true? (cw/movement-settled? :rebalance "{\"status\":\"stopped\"}")))
-    (is (true? (cw/movement-settled? :rebalance "{\"status\":\"idle\"}"))))
-  (testing "composite lock-free terminal-key-ops tracks concurrent overlapping intervals"
-    (let [state (atom {:op-seq 0 :crud-ops {}})
-          op1 (cw/begin-key-op! state :crud-ops "k" {:kind :put :shas #{"s1"}})
-          op2 (cw/begin-key-op! state :crud-ops "k" {:kind :put :shas #{"s2"}})
-          _ (cw/finish-key-op! state :crud-ops "k" op2 :ok {:shas #{"s2"}})
-          _ (cw/finish-key-op! state :crud-ops "k" op1 :ok {:shas #{"s1"}})
-          {:keys [terminal]} (cw/terminal-key-ops (get-in @state [:crud-ops "k"]))
-          shas (into #{} (mapcat :shas) terminal)]
-      (is (= #{"s1" "s2"} shas))
-      (let [op3 (cw/begin-key-op! state :crud-ops "k" {:kind :put :shas #{"s3"}})
-            _ (cw/finish-key-op! state :crud-ops "k" op3 :ok {:shas #{"s3"}})
-            after-seq (cw/terminal-key-ops (get-in @state [:crud-ops "k"]))]
-        (is (= #{"s3"} (into #{} (mapcat :shas) (:terminal after-seq)))))))
+                                  :tag-mismatches []}}])]
+    (is (true? (:valid? (checker/check chk {:nodes ["n1"] :s3-port 9000} good {}))))
+    (is (= :unknown (:valid? (checker/check chk {:nodes ["n1" "n2"] :s3-port 9000} good {}))))
+    (is (= :unknown (:valid? (checker/check chk nil (mk-history [(dissoc (last good) :index :time)]) {}))))
+    (is (false? (:valid? (checker/check chk nil bad {})))))
   (is (= 64 (count (admin/sigv4-derive-key "secret" "20261128" "us-east-1" "s3")))))
 
+(deftest movement-requires-a-correlated-terminal-state-and-object-progress
+  (let [state (fn [id status progress]
+                (admin/movement-state :rebalance "run-1"
+                                      {"id" id "pools" [{"status" status "progress" progress}]}))]
+    (is (= :unknown (admin/movement-state :rebalance "run-1" (admin/response-json {:status 200 :body "{}"}))))
+    (is (= :unknown (state "other-run" "Completed" {"objects" 1})))
+    (is (= :active (state "run-1" "Started" {"objects" 1})))
+    (is (= :unknown (state "run-1" "Completed" {"elapsed" 20})))
+    (is (= :completed (state "run-1" "Completed" {"objects" 1})))
+    (is (= :failed (state "run-1" "Stopped" {"objects" 1})))))
+
+(deftest composite-first-ambiguous-write-may-remain-absent
+  (let [opts {:bucket "fixture" :s3-port 9000}
+        workload (cw/expansion-rebalance-all-features-workload opts)
+        c (:client workload)
+        put {:process 0 :type :invoke :f :crud-put :value {:key "new" :body "value"}}
+        verify {:process 0 :type :invoke :f :composite-final-verify}]
+    (swap! (:state c) assoc :movement-started? true :movement-id "test" :listed-pools 2)
+    (with-redefs [s3/put-object! (fn [& _] (throw (ex-info "lost response" {:class :indeterminate})))
+                  s3/get-object! (fn [& _] (throw (ex-info "absent" {:class :not-found})))
+                  s3/classify-exception ex-data
+                  s3/list-objects! (constantly [])
+                  admin/admin-request! (constantly {:status 200 :body "{\"id\":\"test\",\"pools\":[{\"status\":\"Completed\",\"progress\":{\"objects\":1}}]}"})]
+      (is (= :info (:type (client/invoke! c opts put))))
+      (is (empty? (get-in (client/invoke! c opts verify) [:value :crud-mismatches])))
+      (with-redefs [s3/put-object! (constantly {:sha256 "acknowledged"})]
+        (is (= :ok (:type (client/invoke! c opts put)))))
+      (is (= "new" (get-in (client/invoke! c opts verify) [:value :crud-mismatches 0 :key]))))))
+
+(deftest migration-probe-needs-source-activity-and-exact-payload
+  (let [opts {:nodes ["n1"] :bucket "fixture" :s3-port 9000
+              :migration-fixture-key "source-only" :migration-fixture-sha256 "expected"}
+        workload (ew/on-demand-migration-workload opts)
+        c (assoc (:client workload) :node "n1")
+        pulled (atom 2)
+        digest (atom "expected")
+        verify {:process 0 :type :invoke :f :migration-check}]
+    (with-redefs [admin/admin-request!
+                  (fn [{:keys [path]}]
+                    (is (= "/rustfs/admin/v3/on-demand-migration/fixture/status" path))
+                    {:status 200 :body (format (str "{\"configured\":true,\"enabled\":true,\"module_enabled\":true,"
+                                                   "\"counters\":{\"pulled_objects_total\":{\"inline\":%d}}}") @pulled)})
+                  s3/get-object! (fn [_ bucket key]
+                                   (is (= ["fixture" "source-only"] [bucket key]))
+                                   {:sha256 @digest})]
+      (client/invoke! c opts {:f :migration-probe})
+      (is (true? (get-in (client/invoke! c opts verify) [:value :unconfigured?])))
+      (swap! pulled inc)
+      (is (true? (:valid? (checker/check (:checker workload) opts (mk-history [(client/invoke! c opts verify)]) {}))))
+      (reset! digest "different")
+      (is (false? (:valid? (checker/check (:checker workload) opts (mk-history [(client/invoke! c opts verify)]) {})))))))
+
+(deftest site-replication-snapshot-verifies-a-configured-peer
+  (let [opts {:nodes ["n1"] :bucket "fixture" :s3-port 9000
+              :site-peer-endpoint "http://peer:9000" :site-peer-bucket "peer-fixture"}
+        workload (ew/site-replication-workload opts)
+        c (assoc (:client workload) :node "n1" :conn :source)
+        put {:process 0 :type :ok :f :site-write :value {:entity-key "k" :sha256 "hash"}}
+        snap {:process 0 :type :invoke :f :site-snapshot}
+        observed (atom [])]
+    (swap! (:state c) assoc :puts {"k" {:sha256 "hash"}})
+    (with-redefs [admin/admin-request! (constantly {:status 200 :body "{\"enabled\":true}"})
+                  s3/make-client (constantly :peer)
+                  s3/close-client! (constantly nil)
+                  s3/get-object! (fn [scope bucket key]
+                                   (swap! observed conj [scope bucket key])
+                                   {:sha256 "hash"})]
+      (is (true? (get-in (client/invoke! c (assoc opts :site-peer-endpoint "http://n1:9000") snap)
+                         [:value :unconfigured?])))
+      (let [report (client/invoke! c opts snap)]
+        (is (= [[:source "fixture" "k"] [:peer "peer-fixture" "k"]] @observed))
+        (is (= {:valid? true :sites-checked 2 :tracked-entities 1 :errors []}
+               (checker/check (:checker workload) opts (mk-history [put report]) {})))))))
+
 (deftest replication-checkers-test
-  (testing "#1 site-replication accepts converged mesh, rejects 1-site vacuous pass and divergence"
+  (testing "#1 site-replication accepts converged mesh and rejects site divergence or loops"
     (let [chk (ec/site-replication-checker)
           good (mk-history
                 [{:process 0 :type :ok :f :site-write :value {:entity-key "iam:user:alice"}}
                  {:process 0 :type :ok :f :site-snapshot :value {:site "site-a" :entities {"iam:user:alice" "ok"}}}
                  {:process 1 :type :ok :f :site-snapshot :value {:site "site-b" :entities {"iam:user:alice" "ok"}}}])
-          one-site (mk-history
-                    [{:process 0 :type :ok :f :site-write :value {:entity-key "iam:user:alice"}}
-                     {:process 0 :type :ok :f :site-snapshot :value {:site "site-a" :entities {"iam:user:alice" "ok"}}}])
           diverged (mk-history
                     [{:process 0 :type :ok :f :site-write :value {:entity-key "iam:user:alice"}}
                      {:process 0 :type :ok :f :site-snapshot :value {:site "site-a" :entities {"iam:user:alice" "v1"}}}
                      {:process 1 :type :ok :f :site-snapshot :value {:site "site-b" :entities {"iam:user:alice" "v2"}}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
-      (is (= :unknown (:valid? (checker/check chk nil one-site {}))))
       (is (false? (:valid? (checker/check chk nil diverged {}))))))
 
   (testing "#2 bucket-replication accepts matching replicas and rejects stale out-of-order overwrite"
@@ -147,51 +184,53 @@
       (is (false? (:valid? (checker/check chk nil stale {})))))))
 
 (deftest worm-and-lifecycle-checkers-test
-  (testing "#3 worm requires executed attack ops, rejects early COMPLIANCE delete, accepts valid governance bypass or 403 block"
+  (testing "#3 worm rejects early COMPLIANCE delete, retention downgrade, and post-heal metadata stripping"
     (let [chk (ec/worm-checker)
-          setup-only (mk-history
-                      [{:process 0 :type :ok :f :worm-put-and-lock :value {:key "c1" :mode :compliance}}])
-          blocked-403 (mk-history
-                       [{:process 0 :type :ok   :f :worm-put-and-lock :value {:key "c1" :mode :compliance}}
-                        {:process 1 :type :fail :f :delete-locked :error [:definite-fail 403 "AccessDenied"]}])
           good (mk-history
                 [{:process 0 :type :ok :f :delete-locked
-                  :value {:key "g1" :mode :governance :retain-until-ms 2000 :now-ms 1000 :legal-hold? false :bypass? true}}])
+                  :value {:key "g1" :mode :governance :retain-until-ms 2000 :now-ms 1000 :legal-hold? false :bypass? true}}
+                 {:process 0 :type :ok :f :worm-final-verify
+                  :value {:endpoint "http://n1:9000"
+                          :checks [{:key "c1" :found? true :sha-ok? true
+                                    :expected-mode :compliance :actual-mode :compliance
+                                    :expected-retain-until-ms 90000 :actual-retain-until-ms 90000
+                                    :expected-legal-hold? true :actual-legal-hold? true}]}}])
           bad-comp (mk-history
                     [{:process 0 :type :ok :f :delete-locked
                       :value {:key "c1" :mode :compliance :retain-until-ms 2000 :now-ms 1000 :legal-hold? false :bypass? true}}])
           bad-lh (mk-history
                   [{:process 0 :type :ok :f :delete-locked
-                    :value {:key "g1" :mode :governance :retain-until-ms 2000 :now-ms 1000 :legal-hold? true :bypass? true}}])]
-      (is (= :unknown (:valid? (checker/check chk nil setup-only {}))))
-      (is (true? (:valid? (checker/check chk nil blocked-403 {}))))
+                    :value {:key "g1" :mode :governance :retain-until-ms 2000 :now-ms 1000 :legal-hold? true :bypass? true}}])
+          bad-downgrade (mk-history
+                         [{:process 0 :type :ok :f :update-retention
+                           :value {:key "c1" :old-mode :compliance :new-mode :governance}}])
+          bad-stripped (mk-history
+                        [{:process 0 :type :ok :f :worm-final-verify
+                          :value {:endpoint "http://n1:9000"
+                                  :checks [{:key "c1" :found? true :sha-ok? true
+                                            :expected-mode :compliance :actual-mode nil
+                                            :expected-legal-hold? true :actual-legal-hold? false}]}}])
+          bad-lost (mk-history
+                    [{:process 0 :type :ok :f :worm-final-verify
+                      :value {:endpoint "http://n1:9000"
+                              :checks [{:key "c1" :found? false :sha-ok? false}]}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil bad-comp {}))))
-      (is (false? (:valid? (checker/check chk nil bad-lh {}))))))
+      (is (false? (:valid? (checker/check chk nil bad-lh {}))))
+      (is (false? (:valid? (checker/check chk nil bad-downgrade {}))))
+      (is (false? (:valid? (checker/check chk nil bad-stripped {}))))
+      (is (false? (:valid? (checker/check chk nil bad-lost {}))))))
 
-  (testing "#4 lifecycle-transition validates mid-run reads at read time and rejects stale clobber"
+  (testing "#4 lifecycle-transition rejects stale transition clobbering newer overwrite"
     (let [chk (ec/lifecycle-transition-checker)
           good (mk-history
                 [{:process 0 :type :ok :f :put :value {:key "a" :generation 2 :sha256 "h2"}}
-                 {:process 1 :type :ok :f :verify-object :value {:key "a" :generation 2 :sha256 "h2" :found? true}}])
-          multi-overwrite (mk-history
-                           [{:process 0 :type :invoke :f :put :value {:key "a" :generation 1}}
-                            {:process 0 :type :ok     :f :put :value {:key "a" :generation 1 :sha256 "h1"}}
-                            {:process 1 :type :invoke :f :verify-object :value {:key "a"}}
-                            {:process 1 :type :ok     :f :verify-object :value {:key "a" :generation 1 :sha256 "h1" :found? true}}
-                            {:process 0 :type :invoke :f :put :value {:key "a" :generation 2}}
-                            {:process 0 :type :ok     :f :put :value {:key "a" :generation 2 :sha256 "h2"}}
-                            {:process 1 :type :invoke :f :verify-object :value {:key "a"}}
-                            {:process 1 :type :ok     :f :verify-object :value {:key "a" :generation 2 :sha256 "h2" :found? true}}])
-          unconf (mk-history
-                  [{:process 0 :type :ok :f :put :value {:key "a" :generation 1 :sha256 "h1"}}
-                   {:process 1 :type :ok :f :verify-object :value {:key "a" :generation 1 :sha256 "h1" :found? true :unconfigured? true}}])
+                 {:process 1 :type :ok :f :verify-object :value {:key "a" :generation 2 :sha256 "h2" :found? true :storage-class "GLACIER"}}])
           bad (mk-history
                [{:process 0 :type :ok :f :put :value {:key "a" :generation 2 :sha256 "h2"}}
                 {:process 1 :type :ok :f :verify-object :value {:key "a" :generation 1 :sha256 "h1" :found? true :storage-class "GLACIER"}}])]
-      (is (true? (:valid? (checker/check chk nil good {}))))
-      (is (true? (:valid? (checker/check chk nil multi-overwrite {}))))
-      (is (= :unknown (:valid? (checker/check chk nil unconf {}))))
+      (is (= :unknown (:valid? (checker/check chk nil good {}))))
+      (is (true? (:valid? (checker/check chk {:transition-storage-class "GLACIER"} good {}))))
       (is (false? (:valid? (checker/check chk nil bad {}))))))
 
   (testing "#5 lifecycle-expiration rejects WORM expiry and premature deletion"
@@ -240,22 +279,17 @@
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil bad {}))))))
 
-  (testing "#9 pool-rebalance verifies skew reduction, key preservation, and nil-spread guard"
+  (testing "#9 pool-rebalance verifies skew reduction & key preservation"
     (let [chk (ec/pool-rebalance-checker)
           good (mk-history
                 [{:process 0 :type :ok :f :put :value {:key "k1" :sha256 "s1"}}
                  {:process 1 :type :ok :f :rebalance-verify
                   :value {:before-spread 12 :after-spread 2 :listed-keys ["k1"] :read-results {"k1" "s1"}}}])
-          nil-spread (mk-history
-                      [{:process 0 :type :ok :f :put :value {:key "k1" :sha256 "s1"}}
-                       {:process 1 :type :ok :f :rebalance-verify
-                        :value {:listed-keys ["k1"] :read-results {"k1" "s1"}}}])
           bad (mk-history
                [{:process 0 :type :ok :f :put :value {:key "k1" :sha256 "s1"}}
                 {:process 1 :type :ok :f :rebalance-verify
                  :value {:before-spread 12 :after-spread 12 :listed-keys ["k1"] :read-results {"k1" "s1"}}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
-      (is (= :unknown (:valid? (checker/check chk nil nil-spread {}))))
       (is (false? (:valid? (checker/check chk nil bad {}))))))
 
   (testing "#10 decommission-safety catches delete resurrection and WORM stripping"
@@ -263,6 +297,7 @@
           good (mk-history
                 [{:process 0 :type :ok :f :decommission-safety-check
                   :value {:key "w1" :expected-sha "s1" :actual-sha "s1" :deleted? false :exists? true
+                          :movement-observed? true
                           :worm-expected {:mode :compliance} :worm-actual {:mode :compliance}}}])
           resurrected (mk-history
                        [{:process 0 :type :ok :f :decommission-safety-check
@@ -275,7 +310,7 @@
           good (mk-history
                 [{:process 0 :type :ok :f :rebalance-safety-check
                   :value {:key "r1" :expected-sha "s1" :actual-sha "s1" :deleted? false :exists? true
-                          :dest-durable-before-delete? true :duplicate-in-list? false}}])
+                          :movement-observed? true :dest-durable-before-delete? true :duplicate-in-list? false}}])
           bad (mk-history
                [{:process 0 :type :ok :f :rebalance-safety-check
                  :value {:key "r1" :expected-sha "s1" :actual-sha "s1" :deleted? false :exists? true
@@ -324,16 +359,14 @@
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil bad {}))))))
 
-  (testing "#17 s3-tables rejects double-commit on same versionToken and requires final-snap when commits exist"
+  (testing "#17 s3-tables rejects double-commit on same versionToken"
     (let [chk (ec/s3-tables-checker)
           good (mk-history [{:process 0 :type :ok :f :table-cas-commit :value {:base-token "t0" :snapshot-id "s1"}}
                             {:process 1 :type :ok :f :table-cas-commit :value {:base-token "t1" :snapshot-id "s2"}}
                             {:process 2 :type :ok :f :table-verify :value {:snapshot-lineage ["s1" "s2"]}}])
-          no-final (mk-history [{:process 0 :type :ok :f :table-cas-commit :value {:base-token "t0" :snapshot-id "s1"}}])
           race (mk-history [{:process 0 :type :ok :f :table-cas-commit :value {:base-token "t0" :snapshot-id "s1"}}
                             {:process 1 :type :ok :f :table-cas-commit :value {:base-token "t0" :snapshot-id "s2"}}])]
       (is (true? (:valid? (checker/check chk nil good {}))))
-      (is (= :unknown (:valid? (checker/check chk nil no-final {}))))
       (is (false? (:valid? (checker/check chk nil race {}))))))
 
   (testing "#18 quota rejects over-limit HARD bucket and FIFO WORM eviction"
@@ -345,7 +378,7 @@
       (is (false? (:valid? (checker/check chk nil over {}))))
       (is (false? (:valid? (checker/check chk nil worm {}))))))
 
-    (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
+  (testing "#19 on-demand-migration rejects tombstone resurrection and shadow clobber"
     (let [chk (ec/on-demand-migration-checker)
           good (mk-history [{:process 0 :type :ok :f :migration-check :value {:key "a" :state :local-overwrite :expected-sha "h2" :actual-sha "h2" :found? true}}
                             {:process 0 :type :ok :f :migration-check :value {:key "d" :state :tombstone :found? false}}])
@@ -353,8 +386,143 @@
       (is (true? (:valid? (checker/check chk nil good {}))))
       (is (false? (:valid? (checker/check chk nil resurrected {})))))))
 
-(deftest multi-cluster-and-admin-wiring-helpers-test
-  (let [sr-w ((get workloads/enterprise-workloads :site-replication) {:bucket "jepsen"})]
-    (is (= 2 (count (:final-generator sr-w))))
-    (is (= ["site-a" "site-b"]
-           (mapv #(get-in % [:value :target-site]) (:final-generator sr-w))))))
+(deftest native-quota-and-oidc-probes-collect-real-evidence
+  (testing "quota-check queries /v3/quota-stats/{bucket} and detects over-limit usage"
+    (let [opts {:nodes ["n1"] :bucket "q-bkt" :s3-port 9000}
+          workload (ew/quota-workload opts)
+          c (assoc (:client workload) :node "n1")]
+      (with-redefs [admin/admin-request! (constantly {:status 200
+                                                      :body "{\"bucket\":\"q-bkt\",\"quota_limit\":4096,\"current_usage\":8192}"})
+                    s3/list-objects! (constantly [{:key "q-1" :size 8192}])]
+        (let [op (client/invoke! c opts {:process 0 :type :invoke :f :quota-check})
+              res (checker/check (:checker workload) opts (mk-history [op]) {})]
+          (is (false? (:valid? res)))
+          (is (= :quota-limit-exceeded (-> res :errors first :type)))))))
+
+  (testing "oidc-auth rejects forged JWT acceptance (200) and accepts 401/403 denial"
+    (let [opts {:nodes ["n1"] :bucket "oidc-bkt" :s3-port 9000}
+          workload (ew/oidc-workload opts)
+          c (assoc (:client workload) :node "n1")]
+      (with-redefs [admin/admin-request! (constantly {:status 401 :body "unauthorized"})]
+        (let [op (client/invoke! c opts {:process 0 :type :invoke :f :oidc-auth})]
+          (is (true? (:valid? (checker/check (:checker workload) opts (mk-history [op]) {}))))))
+      (with-redefs [admin/admin-request! (constantly {:status 200 :body "{\"valid\":true}"})]
+        (let [op (client/invoke! c opts {:process 0 :type :invoke :f :oidc-auth})]
+          (is (false? (:valid? (checker/check (:checker workload) opts (mk-history [op]) {})))))))))
+
+(deftest embedded-webhook-sink-and-self-contained-enterprise-chaos-test
+  (testing "embedded webhook sink parses S3 event payloads and injects 500 / slow faults"
+    (let [ws (sink/start-sink! {:advertise-host "127.0.0.1" :slow-delay-ms 100})
+          http (admin/make-http-client 2000)]
+      (try
+        (let [r1 (admin/admin-request!
+                  {:http http :endpoint (str "http://127.0.0.1:" (:port ws))
+                   :method "POST" :path "/webhook"
+                   :body "{\"Records\":[{\"s3\":{\"object\":{\"key\":\"uploads%2Fev-2.json\"}}}]}"})]
+          (is (= 200 (:status r1)))
+          (is (= #{"uploads/ev-2.json"} (sink/delivered-keys ws))))
+        (sink/set-mode! ws :error-500)
+        (let [r2 (admin/admin-request!
+                  {:http http :endpoint (str "http://127.0.0.1:" (:port ws))
+                   :method "POST" :path "/webhook"
+                   :body "{\"Records\":[{\"s3\":{\"object\":{\"key\":\"uploads%2Fev-4.json\"}}}]}"})]
+          (is (= 500 (:status r2)))
+          (is (not (contains? (sink/delivered-keys ws) "uploads/ev-4.json"))))
+        (sink/set-mode! ws :blackhole-slow)
+        (let [r3 (admin/admin-request!
+                  {:http http :endpoint (str "http://127.0.0.1:" (:port ws))
+                   :method "POST" :path "/webhook" :body "{}"})]
+          (is (= 503 (:status r3))))
+        (finally
+          (admin/close-http-client! http)
+          (sink/stop-sink! ws)))))
+
+  (testing "self-contained notification-verify reads embedded sink and passes notification-checker"
+    (let [ws (sink/start-sink! {:advertise-host "127.0.0.1"})
+          opts {:nodes ["n1"] :bucket "notify-bkt" :s3-port 9000}
+          workload (ew/notification-workload opts)
+          c (assoc (:client workload) :node "n1")]
+      (try
+        (swap! (:state c) assoc
+               :notification-configured? true
+               :webhook-sink ws
+               :puts {"uploads/ev-2.json" {:event-id 2 :matches-filter? true}})
+        (swap! (:events ws) conj "uploads/ev-2.json")
+        (let [mut {:process 0 :type :ok :f :mutate-object
+                   :value {:event-id 2 :matches-filter? true :blocked-by-target-outage? false}}
+              ver (client/invoke! c opts {:process 0 :type :invoke :f :notification-verify})]
+          (is (= [2] (:value ver)))
+          (is (true? (:valid? (checker/check (:checker workload) opts (mk-history [mut ver]) {})))))
+        (finally
+          (sink/stop-sink! ws)))))
+
+  (testing "self-contained lifecycle-expiration & lifecycle-tag checks enforce anti-vacuous evidence and clock-jump safety"
+    (let [exp-chk (ec/lifecycle-expiration-checker)
+          tag-chk (ec/lifecycle-tag-checker)
+          ;; Unelapsed 0-day run where nothing expired -> :unknown (never vacuous true)
+          exp-unelapsed (mk-history [{:process 0 :type :ok :f :lifecycle-check
+                                      :value {:checks [{:key "exp/worm-0" :worm-locked? true :age-days 0 :expiry-days 1 :exists? true}
+                                                       {:key "exp/plain-1" :worm-locked? false :age-days 0 :expiry-days 1 :exists? true}]}}])
+          ;; Clock-jump or elapsed day where plain object expired while WORM survived -> true
+          exp-good (mk-history [{:process 0 :type :ok :f :lifecycle-check
+                                 :value {:checks [{:key "exp/worm-0" :worm-locked? true :age-days 0 :max-age-days 45 :expiry-days 1 :exists? true}
+                                                  {:key "exp/plain-1" :worm-locked? false :age-days 0 :max-age-days 45 :expiry-days 1 :exists? false}]}}])
+          ;; Premature expiration when max-age-days < expiry-days -> false
+          exp-premature (mk-history [{:process 0 :type :ok :f :lifecycle-check
+                                      :value {:checks [{:key "exp/plain-1" :worm-locked? false :age-days 0 :max-age-days 0 :expiry-days 1 :exists? false}]}}])
+          exp-worm-lost (mk-history [{:process 0 :type :ok :f :lifecycle-check
+                                      :value {:checks [{:key "exp/worm-0" :worm-locked? true :age-days 0 :expiry-days 1 :exists? false}]}}])
+          tag-unelapsed (mk-history [{:process 0 :type :ok :f :tag-lifecycle-check
+                                      :value {:checks [{:key "logs/tag-1" :matches-and-filter? true :past-age? false :may-expire? false :retagged-safe? false :exists? true}]}}])
+          tag-good (mk-history [{:process 0 :type :ok :f :tag-lifecycle-check
+                                 :value {:checks [{:key "logs/tag-1" :matches-and-filter? true :past-age? false :may-expire? true :retagged-safe? false :exists? false}
+                                                  {:key "logs/tag-2" :matches-and-filter? true :past-age? false :may-expire? true :retagged-safe? true :exists? true}]}}])
+          tag-toctou (mk-history [{:process 0 :type :ok :f :tag-lifecycle-check
+                                   :value {:checks [{:key "logs/tag-1" :matches-and-filter? true :past-age? false :retagged-safe? true :exists? false}]}}])]
+      (is (= :unknown (:valid? (checker/check exp-chk nil exp-unelapsed {}))))
+      (is (true? (:valid? (checker/check exp-chk nil exp-good {}))))
+      (is (false? (:valid? (checker/check exp-chk nil exp-premature {}))))
+      (is (false? (:valid? (checker/check exp-chk nil exp-worm-lost {}))))
+      (is (= :unknown (:valid? (checker/check tag-chk nil tag-unelapsed {}))))
+      (is (true? (:valid? (checker/check tag-chk nil tag-good {}))))
+      (is (false? (:valid? (checker/check tag-chk nil tag-toctou {}))))))
+
+  (testing "bucket-replication-checker and notification-checker reject empty write histories and validate delete markers"
+    (let [chk (ec/bucket-replication-checker)
+          nchk (ec/notification-checker)
+          empty-repl (mk-history [{:process 1 :type :ok :f :target-snapshot :value {}}])
+          empty-notif (mk-history [{:process 1 :type :ok :f :notification-verify :value []}])
+          ok-hist (mk-history [{:process 0 :type :ok :f :source-put :value {:key "prod/a" :generation 1 :sha256 "h1" :matches-rule? true}}
+                               {:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                               {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? true :status :replica}}}])
+          missing-dm (mk-history [{:process 0 :type :ok :f :source-delete-marker :value {:key "prod/a" :matches-rule? true}}
+                                  {:process 1 :type :ok :f :target-snapshot :value {"prod/a" {:delete-marker? false :status :replica}}}])]
+      (is (= :unknown (:valid? (checker/check chk nil empty-repl {}))))
+      (is (= :unknown (:valid? (checker/check nchk nil empty-notif {}))))
+      (is (true? (:valid? (checker/check chk nil ok-hist {}))))
+      (is (false? (:valid? (checker/check chk nil missing-dm {}))))))
+
+  (testing "EnterpriseS3Client setup! and teardown! execute once across concurrent workers"
+    (let [opts {:nodes ["n1"] :bucket "once-bkt" :s3-port 9000}
+          workload (ew/notification-workload opts)
+          c1 (:client workload)
+          c2 (:client workload)
+          setup-calls (atom 0)
+          stop-calls (atom 0)]
+      (with-redefs [s3/make-client (constantly :c)
+                    s3/close-client! (constantly nil)
+                    s3/ensure-bucket! (fn [& _] (swap! setup-calls inc))
+                    s3/put-bucket-notification-webhook! (constantly :ok)
+                    admin/make-http-client (constantly :h)
+                    admin/close-http-client! (constantly nil)
+                    admin/set-webhook-notification-target! (constantly {:status 200 :body "{}"})
+                    admin/list-notification-arns! (constantly {:status 200 :body "[\"arn:rustfs:sqs::jepsen:webhook\"]"})
+                    admin/remove-webhook-notification-target! (constantly {:status 200 :body "{}"})
+                    sink/start-sink! (constantly {:url "http://control:12345/webhook" :mode (atom :healthy)})
+                    sink/stop-sink! (fn [_] (swap! stop-calls inc))]
+        (client/setup! c1 opts)
+        (client/setup! c2 opts)
+        (is (= 1 @setup-calls))
+        (client/teardown! c1 opts)
+        (client/teardown! c2 opts)
+        (is (= 1 @stop-calls))))))

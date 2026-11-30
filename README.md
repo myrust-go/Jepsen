@@ -4,45 +4,55 @@
 
 **RustFS Jepsen** is the official [Jepsen](https://jepsen.io/) distributed verification suite for [RustFS](https://github.com/rustfs/rustfs). It deploys real multi-node RustFS erasure-coded clusters over SSH, drives concurrent S3 client traffic via the official AWS SDK v2, injects adversarial network, process, packet, drive, and clock faults, and verifies histories with **Knossos** and **Elle**.
 
-## Workloads & Verified Properties (34 Total)
+## Workloads & Verified Properties
 
-The suite comprises **34 workloads** across four suites (`--suite core|enterprise|scanner|composite|all`):
-- **6 Core workloads** (`register`, `append`, `versioned`, `multipart`, `list`, `rolling-upgrade`) — run end-to-end on any standalone cluster, with optional `--sse-mode {none,sse-s3,sse-c,sse-kms}` (`--kms-key-id`) encryption verification across reads, writes, CAS, multipart, and server-side copies.
-- **19 Enterprise workloads** — verify WORM, active-active site & bucket replication (wired end-to-end via `--peer-endpoint` / `2site`), lifecycle, pool operations, OIDC, notifications, audit, remote cold-tiering & restore (wired end-to-end via `--tier-endpoint` / `2site`), S3 Tables, bucket capacity quota (`HARD` enforcement via Admin v3), and on-demand migration. Workloads whose external IdP/sink/Iceberg fixtures are omitted fail closed with `:valid? :unknown` rather than emitting vacuous passes.
-- **7 Scanner workloads** — target `crates/scanner` checkpointing, usage census, MRF discharge, deep bitrot healing, delete recovery, ILM/replication coupling, and pool fencing; checkers fail closed (`:valid? :unknown` with `:missing-fields`) when required telemetry is absent.
-- **2 Composite multi-pool workloads** (`expansion-decommission-all-features`, `expansion-rebalance-all-features`) — perform live single-pool → multi-pool cluster expansion (`3x2 -> 6x2`, `4x4 -> 8x4`) with concurrent lock-free S3 CRUD/CAS/multipart/versioning/WORM/tagging (and optional SSE encryption) during decommission or rebalance.
-
-| Core Workload | Consistency Engine | Operations | Verified Properties |
+| Workload | Consistency Engine | Operations | Verified Properties |
 |---|---|---|---|
-| `register` | **Knossos** (`checker/linearizable`) + `payload-integrity-checker` | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Strict linearizability, atomic conditional writes, zero empty/corrupt 200 OK reads |
-| `append` | **Elle** (`elle.list-append`) + `payload-integrity-checker` | Conditional S3 read-modify-write list append | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) and payload integrity |
-| `versioned` | Custom durability checker | S3 versioned `PutObject`, `GetObject(VersionId)`, delete marker, `ListObjectVersions` | Unique non-empty `VersionId`, versions survive delete markers, SHA-256 payload integrity (including indeterminate writes), duplicate-free final listing, current object never vanishes without a delete marker |
-| `multipart` | Custom atomicity & leak checker | `CreateMultipartUpload`, parallel out-of-order `>= 3`-part `UploadPart` (5 MiB non-final parts + part overwrite), concurrent `Abort` vs `Complete` races, `ListMultipartUploads` | All-or-nothing visibility, aborted race isolation, mid-run & post-heal freshness, exact SHA-256 integrity, 0 leaked in-progress uploads |
-| `list` | Custom convergence checker | Concurrent `PutObject`, `DeleteObject`, post-heal `ListObjectsV2` | Every committed live key present, zero resurrected deleted keys, zero phantom or duplicate keys |
-| `rolling-upgrade` | **Knossos** + `multipart-checker` + `rolling-upgrade-checker` | Concurrent linearizable register + 3-part multipart traffic during node-by-node `OLD -> NEW` upgrade & `NEW -> OLD` live rollback | Zero linearizability violations, zero multipart corruption/leaks, and clean rolling forward/rollback binary compatibility |
+| `register` | **Knossos** | `PutObject`, `GetObject`, `DeleteObject`, conditional `If-Match` / `If-None-Match` CAS | Per-object linearizability, strict HTTP 200 payload corruption detection, and conditional writes/conflicts |
+| `append` | **Elle** (`elle.list-append`) | Conditional S3 read-modify-write list append | Strict serializability (G0, G1a, G1b, G1c, G-single, G2-item) with anti-vacuous append coverage & strict payload parsing |
+| `versioned` | Custom durability checker | Versioned `PutObject`, `GetObject(VersionId)`, delete marker, `DeleteObject(VersionId)`, `ListObjectVersions` | Unique non-empty `VersionId`, zero lost/resurrected versions, single `isLatest`, SHA-256 integrity, cross-node listing convergence |
+| `multipart` | Custom atomicity checker | `CreateMultipartUpload`, out-of-order `UploadPart` (≥5 MiB), `CompleteMultipartUpload`, explicit `AbortMultipartUpload`, concurrent `GetObject` | All-or-nothing visibility (aborted uploads never visible), mid-run real-time freshness, exact cross-node post-heal SHA-256 |
+| `list` | Custom convergence checker | Concurrent `PutObject` (overwrites & nested prefixes), `DeleteObject`, mid-run & cross-node post-heal `ListObjectsV2` | Every committed live key present, zero resurrected/phantom/duplicate keys, full cross-node listing convergence |
+| `rolling-upgrade` | Knossos and multipart checks | Apply a new Linux binary one node at a time, then roll back | Register and multipart histories across upgrade and rollback waves |
+
+Core clients accept `--sse-mode none|sse-s3|sse-c|sse-kms`. Set `--kms-key-id` for a specific KMS key. Supply the two release binaries with `--upgrade-from-binary` and `--upgrade-to-binary` for `rolling-upgrade`.
+
+Plus 6 dedicated distributed storage-engine chaos workloads (`--suite storage`):
+- `crash-recovery`: Mixed inline + non-inline EC-striped durability under simultaneous full-cluster `SIGKILL` (`:crash-all`)
+- `bitrot-heal`: Non-inline `part.*` bit-flip / 1-byte tail truncation / `xl.meta` corruption + cross-stripe `Range` GET parity reconstruction + verified physical on-disk deep heal (`scanMode=2`)
+- `batch-delete`: S3 `DeleteObjects` batch atomicity and mixed WORM-locked batch protection
+- `dlock-cache-coherence`: `HeadObject`/`GetObject`/`Range` triple coherence, cross-node overwrite cache coherence, and post-heal `/rustfs/admin/v3/top/locks` leak checks
+- `bucket-lifecycle`: Concurrent `CreateBucket`/`DeleteBucket`, `BucketNotEmpty` protection, deleted-bucket non-resurrection (`#9647`), and clean recreate
+- `hdd-slow-disk`: Single-drive HDD gray-failure (`:slow-disk`) tail-latency, zero-loss durability, and Scanner `disk_io_budget` backpressure & concurrency recovery
 
 ## Nemesis Fault Matrix
 
-Powered by `jepsen.nemesis.combined` plus RustFS permission & kernel block-layer gray-failure drive nemeses (default `--faults`: `partition,kill,pause,packet,drive`):
+Powered by `jepsen.nemesis.combined` and RustFS storage and network nemeses:
 
-- `partition`: Isolated single node, random halves (`:halves`), majority/minority split, and majorities ring via `iptables`.
-- `kill`: `SIGKILL` and restart of single or minority `rustfs` processes via `start-stop-daemon` (bypassing systemd `Restart=always`).
+- `partition`: Random halves, majorities ring, and isolated single node via `iptables`.
+- `asymmetric-partition`: One-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the S3/RPC port.
+- `kill`: `SIGKILL` and restart of `rustfs` processes via `start-stop-daemon` (configurable `--kill-targets`).
+- `crash-all`: Simultaneous full-cluster `SIGKILL` power-loss simulation + restart of all active nodes.
 - `pause`: `SIGSTOP` / `SIGCONT` process stalls simulating long GC / kernel I/O freezes.
-- `packet`: `tc netem` latency jitter (100ms ± 40ms), 15% packet loss, 5% duplicate, 1% corrupt, and 10% reorder.
-- `drive`: Deny new path access to one drive for the unprivileged RustFS process, then restore the directory's previous permissions.
-- `slow-drive`: Kernel `dm-delay` gray-failure disk I/O latency on Linux loop/block devices (cleanly falling back to `tc netem` node delay in unprivileged containers).
-- `flakey-drive`: Kernel `dm-flakey` intermittent `EIO` (`error_writes`) block-device error injection on Linux VMs with guaranteed remount restoration in `teardown!`.
+- `packet`: `tc netem` latency jitter (100ms ± 40ms), 15% loss, 20% reorder (with 50ms delay), 5% duplicate, and 2% corruption.
+- `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.
+- `drive-ro`: Read-only drive (`chmod 0555`) inducing quorum write-asymmetry while the drive still serves stale reads.
+- `slow-drive` and `flakey-drive` use device-mapper on dedicated Linux drive mounts to introduce latency or intermittent write errors.
+- `slow-disk`: Degraded HDD gray-failure throttling on a single drive via Linux `cgroup v2 io.max` (`--slow-disk-mbps`, `--slow-disk-iops`) or drive-local direct-IO saturation fallback.
+- `bitrot`: Bounded on-disk `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`) + deep heal (`POST /rustfs/admin/v3/heal/{bucket}`).
+- `disk-full`: Bounded `ENOSPC` balloon exhaustion on one drive (`--enospc-max-mb`) + cleanup, testing degraded writes and `ENOSPC` `DeleteObject` (`#9461`).
 - `clock`: Wall-clock skew bumps (enabled on independent Linux VMs / bare-metal nodes; omitted in shared-kernel Docker).
+- `clock-jump`: Large forward wall-clock jump (`--clock-jump-days`, default +45d, independent VMs only) targeting WORM COMPLIANCE retention and ILM expiration.
 
 ## Official Topologies
 
-| Topology | Nodes × Drives | Total Drives | Parity | Read Quorum (`R`) | Write Quorum (`W`) | `RUSTFS_VOLUMES` / Deployment Layout |
+| Topology | Nodes × Drives | Total Drives | Parity | Read Quorum (`R`) | Write Quorum (`W`) | `RUSTFS_VOLUMES` Expansion |
 |---|---:|---:|---:|---:|---:|---|
 | `4x4` | 4 × 4 | 16 | 4 | 12 | 12 | `http://n{1...4}:9000/var/lib/rustfs/data{1...4}` |
 | `3x2` | 3 × 2 | 6 | 3 | 3 | 4 | `http://n{1...3}:9000/var/lib/rustfs/data{1...2}` |
 | `4x2` | 4 × 2 | 8 | 4 | 4 | 5 | `http://n{1...4}:9000/var/lib/rustfs/data{1...2}` |
-| `6x2` (Docker multi-pool) | (3+3) × 2 | 12 | 3/pool | 3/pool | 4/pool | 2-pool `3x2 + 3x2` (`n1..n6`) for `--suite composite` |
-| `2site` (Docker dual-site) | 2 × (3 × 2) + 1 | 14 | 3/site | 3/site | 4/site | `site-a` (`n1..n3`) + `site-b` (`site-b-n1..3`) + `cold-tier` |
+
+The `6x2` Docker topology provisions two `3x2` pools. The `2site` topology provisions two separate `3x2` clusters and a cold-tier host. The `dual-3x2` scanner topology provisions the two sites used by the scanner suite.
 
 The DB harness always exports a shared `RUSTFS_RPC_SECRET` (`--rpc-secret`, default `jepsen-rpc-secret`). RustFS will not derive internode RPC authentication when either root credential is still the public default `rustfsadmin`, which is what this suite uses. It sets `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true` only when every data directory on a node has the same `st_dev` (the Docker one-volume-per-node layout). Separate disks keep RustFS's physical-disk independence check on.
 
@@ -57,7 +67,7 @@ lein test
 lein run test --help
 ```
 
-### 2. Run Against a Docker Cluster (`4x4`, `3x2`, or `4x2`)
+### 2. Run Against a Docker Cluster (`4x4` or `3x2`)
 
 ```bash
 export JEPSEN_SSH_PUBKEY="$(cat ~/.ssh/id_ed25519.pub)"
@@ -78,7 +88,7 @@ docker exec -it rustfs-jepsen-control \
     --username jepsen \
     --ssh-private-key /root/.ssh/id_ed25519
 
-# Or run all 5 workloads sequentially
+# Or run the core suite sequentially
 docker exec -it rustfs-jepsen-control ./scripts/run-suite.sh 4x4
 
 # Tear down and switch to 3x2 (volumes are wiped so format.json is never reused)
@@ -99,14 +109,14 @@ lein run test \
 ### 4. Inspecting Results
 
 Jepsen stores every run under `store/rustfs-<topology>-<workload>/latest/`:
-- `results.edn` — top-level `:valid?` (`true` = passed, `false` = consistency violation, `:unknown` = inconclusive)
+- `results.edn` — overall `:valid?` and the results of each checker. Read the workload, statistics and nemesis results before attributing an aggregate outcome to RustFS.
 - `timeline.html` — interactive operation concurrency timeline
 - `latency-raw.png` / `rate.png` — latency & throughput plots annotated with nemesis windows
 - `n*/rustfs.log` — collected RustFS server logs from every cluster node
 
 ## Documentation
 
-- [Complete 34-Workload Coverage Matrix (6 Core + 19 Enterprise + 7 Scanner + 2 Composite)](docs/coverage-matrix.md)
+- [Workload Coverage Matrix and Fixture Requirements](docs/coverage-matrix.md)
 - [Topologies & Quorum Math](docs/topologies.md)
 - [Fault Model, VM Clock Skew & Result Analysis](docs/fault-model.md)
 - [Deterministic Simulation Testing Companion (`rustfs/DST`)](https://github.com/rustfs/DST)

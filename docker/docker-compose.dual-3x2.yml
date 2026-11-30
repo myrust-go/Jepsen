@@ -1,0 +1,94 @@
+# Official dual-3x2 RustFS Jepsen dual-site topology:
+#   - Site A: a1..a3 (3 nodes x 2 drives = 6 drives, EC:3, R=3, W=4)
+#   - Site B: b1..b3 (3 nodes x 2 drives = 6 drives, EC:3, R=3, W=4)
+# Self-contained dual-cluster setup for site replication, cross-site bucket
+# replication, WAN partition/clog faults, and all-6 scanner concurrency tests.
+
+x-rustfs-node: &rustfs-node
+  build:
+    context: .
+    dockerfile: Dockerfile
+  cap_add:
+    - NET_ADMIN
+    - SYS_PTRACE
+  environment:
+    JEPSEN_SSH_PUBKEY: ${JEPSEN_SSH_PUBKEY:?Set JEPSEN_SSH_PUBKEY to your SSH public key}
+    RUSTFS_DRIVES_PER_NODE: "2"
+  mem_limit: 2g
+  cpus: "1.0"
+  networks:
+    - jepsen-net
+
+services:
+  a1:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-a1
+    hostname: a1
+    volumes:
+      - a1-data:/var/lib/rustfs
+
+  a2:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-a2
+    hostname: a2
+    volumes:
+      - a2-data:/var/lib/rustfs
+
+  a3:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-a3
+    hostname: a3
+    volumes:
+      - a3-data:/var/lib/rustfs
+
+  b1:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-b1
+    hostname: b1
+    volumes:
+      - b1-data:/var/lib/rustfs
+
+  b2:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-b2
+    hostname: b2
+    volumes:
+      - b2-data:/var/lib/rustfs
+
+  b3:
+    <<: *rustfs-node
+    container_name: rustfs-jepsen-b3
+    hostname: b3
+    volumes:
+      - b3-data:/var/lib/rustfs
+
+  control:
+    build:
+      context: ..
+      dockerfile: docker/control.Dockerfile
+    container_name: rustfs-jepsen-control
+    hostname: control
+    depends_on:
+      - a1
+      - a2
+      - a3
+      - b1
+      - b2
+      - b3
+    volumes:
+      - ..:/jepsen
+      - ${JEPSEN_SSH_KEY_DIR:-~/.ssh}:/root/.ssh:ro
+    networks:
+      - jepsen-net
+
+networks:
+  jepsen-net:
+    driver: bridge
+
+volumes:
+  a1-data:
+  a2-data:
+  a3-data:
+  b1-data:
+  b2-data:
+  b3-data:

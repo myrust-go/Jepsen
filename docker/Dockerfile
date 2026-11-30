@@ -17,8 +17,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       net-tools \
       openssh-server \
       procps \
+      psmisc \
       sudo \
       unzip \
+      util-linux \
       wget \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/sshd /var/lib/rustfs /var/log/rustfs \

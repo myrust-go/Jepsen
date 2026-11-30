@@ -1,23 +1,41 @@
 (ns rustfs.jepsen.admin
-  "RustFS Admin v3 (`/rustfs/admin/v3/...`), S3 Bucket Replication / Lifecycle XML,
-  STS/OIDC, and S3 Tables REST helper client with full AWS Signature Version 4
-  (`AWS4-HMAC-SHA256`) request signing."
+  "RustFS Admin v3 (`/rustfs/admin/v3/...`), STS/OIDC, and S3 Tables REST
+  helper client with full AWS Signature Version 4 (`AWS4-HMAC-SHA256`) request
+  signing."
   (:require [clojure.string :as str])
-  (:import [java.io ByteArrayOutputStream]
-           [java.net URI]
+  (:import [java.net URI URLEncoder]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.time Duration Instant ZoneOffset ZonedDateTime]
            [java.time.format DateTimeFormatter]
            [javax.crypto Mac]
-           [javax.crypto.spec SecretKeySpec]))
+           [javax.crypto.spec SecretKeySpec]
+           [software.amazon.awssdk.protocols.jsoncore JsonNode JsonNodeParser]))
 
 (def ^:private amz-date-fmt
   (DateTimeFormatter/ofPattern "yyyyMMdd'T'HHmmss'Z'"))
 
 (def ^:private date-stamp-fmt
   (DateTimeFormatter/ofPattern "yyyyMMdd"))
+
+(def ^:private json-parser (JsonNodeParser/create))
+
+(defn- json-value [^JsonNode node]
+  (cond
+    (.isObject node) (into {} (map (fn [[k v]] [k (json-value v)])) (.asObject node))
+    (.isArray node) (mapv json-value (.asArray node))
+    (.isString node) (.asString node)
+    (.isBoolean node) (.asBoolean node)
+    (.isNumber node) (bigdec (.asNumber node))))
+
+(defn response-json
+  "Decode JSON evidence from a successful Admin HTTP response."
+  [{:keys [status body]}]
+  (when (and (number? status) (<= 200 status 299) (string? body))
+    (try
+      (json-value (.parse json-parser ^String body))
+      (catch RuntimeException _ nil))))
 
 (defn- hmac-sha256
   ^bytes [^bytes key ^String data]
@@ -49,44 +67,25 @@
   [secret-key date-stamp region service]
   (hex-bytes (sigv4-derive-key-bytes secret-key date-stamp region service)))
 
-(defn- percent-decode
-  "Decode `%XX` sequences in a raw query component without turning `+` into space."
-  [^String s]
-  (let [n (.length s)
-        out (ByteArrayOutputStream. n)]
-    (loop [i 0]
-      (if (< i n)
-        (let [ch (.charAt s i)]
-          (if (and (= ch \%) (<= (+ i 3) n))
-            (let [hi (Character/digit (.charAt s (inc i)) 16)
-                  lo (Character/digit (.charAt s (+ i 2)) 16)]
-              (if (and (>= hi 0) (>= lo 0))
-                (do (.write out (+ (* 16 hi) lo))
-                    (recur (+ i 3)))
-                (do (.write out (int ch))
-                    (recur (inc i)))))
-            (let [bs (.getBytes (String/valueOf ch) StandardCharsets/UTF_8)]
-              (.write out bs 0 (alength bs))
-              (recur (inc i)))))
-        (String. (.toByteArray out) StandardCharsets/UTF_8)))))
-
 (defn sigv4-uri-encode
-  "AWS SigV4 RFC 3986 percent-encoding (unreserved: A-Z a-z 0-9 - _ . ~)."
-  [^String s]
-  (let [bytes (.getBytes (percent-decode (or s "")) StandardCharsets/UTF_8)
-        sb (StringBuilder. (* 2 (alength bytes)))]
-    (dotimes [i (alength bytes)]
-      (let [b (bit-and (aget bytes i) 0xff)]
-        (if (or (<= 0x41 b 0x5a) ; A-Z
-                (<= 0x61 b 0x7a) ; a-z
-                (<= 0x30 b 0x39) ; 0-9
-                (= b 0x2d)       ; -
-                (= b 0x5f)       ; _
-                (= b 0x2e)       ; .
-                (= b 0x7e))      ; ~
-          (.append sb (char b))
-          (.append sb (format "%%%02X" b)))))
-    (.toString sb)))
+  "Canonicalize one raw query component, preserving percent-encoded bytes."
+  [raw]
+  (let [s (or raw "")
+        bytes (java.io.ByteArrayOutputStream.)]
+    (loop [i 0]
+      (when (< i (count s))
+        (if (= \% (.charAt ^String s i))
+          (let [octet (Integer/parseInt (subs s (inc i) (+ i 3)) 16)]
+            (.write bytes octet)
+            (recur (+ i 3)))
+          (let [cp (.codePointAt ^String s i)
+                bs (.getBytes (String. (Character/toChars cp)) StandardCharsets/UTF_8)]
+            (.write bytes bs 0 (alength bs))
+            (recur (+ i (Character/charCount cp)))))))
+    (apply str (map (fn [v] (let [b (bit-and v 255)]
+                              (if (or (<= 65 b 90) (<= 97 b 122) (<= 48 b 57) (#{45 46 95 126} b))
+                                (char b) (format "%%%02X" b))))
+                    (.toByteArray bytes)))))
 
 (defn canonical-query-string
   "Build AWS SigV4 canonical query string with RFC 3986 percent-encoded keys
@@ -103,10 +102,6 @@
          (map (fn [[k v]] (str k "=" v)))
          (str/join "&"))))
 
-(defn- normalize-header-value
-  [v]
-  (-> (str v) str/trim (str/replace #"[ \t]+" " ")))
-
 (defn- host-header
   [^URI uri]
   (let [h (.getHost uri)
@@ -117,6 +112,10 @@
             (and (= scheme "https") (= p 443)))
       h
       (str h ":" p))))
+
+(defn- normalize-header-value
+  [v]
+  (-> (str v) str/trim (str/replace #"[ \t]+" " ")))
 
 (defn sign-sigv4-headers
   "Compute AWS SigV4 authentication headers (`x-amz-date`, `x-amz-content-sha256`,
@@ -176,36 +175,46 @@
       (.connectTimeout (Duration/ofMillis (or timeout-ms 5000)))
       (.build)))
 
+(defn close-http-client!
+  "Close a `java.net.http.HttpClient` when running on JDK 21+ (`AutoCloseable`),
+  safely no-oping on JDK 17."
+  [http]
+  (when (instance? java.lang.AutoCloseable http)
+    (try (.close ^java.lang.AutoCloseable http) (catch Throwable _))))
+
+(defn- body-publisher
+  [body]
+  (cond
+    (nil? body) (HttpRequest$BodyPublishers/noBody)
+    (bytes? body) (if (zero? (alength ^bytes body))
+                    (HttpRequest$BodyPublishers/noBody)
+                    (HttpRequest$BodyPublishers/ofByteArray ^bytes body))
+    (str/blank? (str body)) (HttpRequest$BodyPublishers/noBody)
+    :else (HttpRequest$BodyPublishers/ofString (str body) StandardCharsets/UTF_8)))
+
 (defn admin-request!
-  "Issue a SigV4-authenticated HTTP request to a RustFS Admin v3 / STS / S3
-  Tables REST endpoint. Returns {:status int :body string :headers map}."
+  "Issue a SigV4-authenticated HTTP request to a RustFS Admin v3/v4, STS, or
+  Iceberg Table Catalog REST endpoint. Returns {:status int :body string :headers map}."
   [{:keys [^HttpClient http endpoint method path body headers access-key secret-key region service timeout-ms]
     :or {method "GET" body "" headers {} region "us-east-1" service "s3" timeout-ms 5000}}]
   (let [url (str (str/replace endpoint #"/$" "") path)
         uri (URI/create url)
+        norm-headers (into {} (map (fn [[k v]] [(str/lower-case (name k)) (str v)])) headers)
         sig-headers (if (and (not (str/blank? access-key))
                              (not (str/blank? secret-key)))
                       (sign-sigv4-headers {:method method
                                            :uri uri
                                            :body body
-                                           :headers headers
+                                           :headers norm-headers
                                            :access-key access-key
                                            :secret-key secret-key
                                            :region region
                                            :service service})
                       {})
-        cleaned-headers (into {}
-                              (remove (fn [[k _]]
-                                        (contains? #{"host" "x-amz-date" "x-amz-content-sha256" "authorization"}
-                                                   (str/lower-case (str k)))))
-                              headers)
-        merged-headers (merge cleaned-headers sig-headers)
+        merged-headers (merge norm-headers sig-headers)
         b (-> (HttpRequest/newBuilder uri)
               (.timeout (Duration/ofMillis timeout-ms))
-              (.method (str/upper-case method)
-                       (if (str/blank? body)
-                         (HttpRequest$BodyPublishers/noBody)
-                         (HttpRequest$BodyPublishers/ofString body StandardCharsets/UTF_8))))
+              (.method (str/upper-case method) (body-publisher body)))
         _ (doseq [[k v] merged-headers]
             (.header b (str k) (str v)))
         resp (.send http (.build b) (HttpResponse$BodyHandlers/ofString StandardCharsets/UTF_8))]
@@ -214,246 +223,868 @@
      :headers (into {} (map (fn [[k v]] [(str/lower-case k) (vec v)])
                             (.map (.headers resp))))}))
 
-;; Canonical RustFS Admin v3 API endpoint routes
+;; Canonical RustFS Admin v3/v4 & Iceberg Table Catalog routes
+;; Cross-verified against `rustfs/src/admin/route_registration_test.rs`.
 (def paths
   {:info                    "/rustfs/admin/v3/info"
+   :storage-info            "/rustfs/admin/v3/storageinfo"
+   :health-info             "/rustfs/admin/v3/healthinfo"
    :pools-list              "/rustfs/admin/v3/pools/list"
    :pools-status            "/rustfs/admin/v3/pools/status"
    :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
    :pool-cancel             "/rustfs/admin/v3/pools/cancel"
    :pool-clear              "/rustfs/admin/v3/pools/clear"
-   :site-repl-add           "/rustfs/admin/v3/site-replication/add"
    :site-repl-status        "/rustfs/admin/v3/site-replication/status"
    :site-repl-info          "/rustfs/admin/v3/site-replication/info"
-   :set-remote-target       "/rustfs/admin/v3/set-remote-target"
-   :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
-   :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
+   :site-repl-add           "/rustfs/admin/v3/site-replication/add"
+   :site-repl-remove        "/rustfs/admin/v3/site-replication/remove"
+   :site-repl-resync        "/rustfs/admin/v3/site-replication/resync/op"
+   :metrics-cluster         "/rustfs/v2/metrics/cluster"
    :pool-decommission       "/rustfs/admin/v3/decommission/status"
    :pool-status             "/rustfs/admin/v3/decommission/status"
    :rebalance-start         "/rustfs/admin/v3/rebalance/start"
    :rebalance-stop          "/rustfs/admin/v3/rebalance/stop"
    :rebalance-status        "/rustfs/admin/v3/rebalance/status"
    :tier                    "/rustfs/admin/v3/tier"
-   :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
+   :tier-stats              "/rustfs/admin/v3/tier-stats"
    :quota                   "/rustfs/admin/v3/get-bucket-quota"
-   :audit-targets           "/rustfs/admin/v3/arn"
-   :oidc-config             "/rustfs/admin/v3/info"
+   :set-bucket-quota        "/rustfs/admin/v3/set-bucket-quota"
+   :audit-targets           "/rustfs/admin/v3/audit/target/list"
+   :notification-arns       "/rustfs/admin/v3/target/arns"
+   :notification-targets    "/rustfs/admin/v3/target/list"
+   :oidc-config             "/rustfs/admin/v3/oidc/config"
+   :oidc-providers          "/rustfs/admin/v3/oidc/providers"
+   :oidc-validate           "/rustfs/admin/v3/oidc/validate"
    :on-demand-migration     "/rustfs/admin/v3/on-demand-migration"
-   :s3-tables-buckets       "/buckets"
+   :set-remote-target       "/rustfs/admin/v3/set-remote-target"
+   :list-remote-targets     "/rustfs/admin/v3/list-remote-targets"
+   :remove-remote-target    "/rustfs/admin/v3/remove-remote-target"
+   :replication-metrics     "/rustfs/admin/v3/replicationmetrics"
+   :replication-mrf         "/rustfs/admin/v3/replication/mrf"
+   :ilm-transition-run      "/rustfs/admin/v3/ilm/transition/run"
+   :s3-tables-config        "/iceberg/v1/config"
+   :s3-tables-buckets       "/iceberg/v1/buckets"
    :scanner-status          "/rustfs/admin/v3/scanner/status"
+   :ilm-expiry-status       "/rustfs/admin/v3/ilm/expiry/status"
    :data-usage              "/rustfs/admin/v3/datausageinfo"
-   :heal                    "/rustfs/admin/v3/heal"
-   :mrf-status              "/rustfs/admin/v3/heal"
+   :heal                    "/rustfs/admin/v3/heal/"
+   :background-heal-status  "/rustfs/admin/v3/background-heal/status"
+   :mrf-status              "/rustfs/admin/v4/heal/mrf/cluster"
+   :mrf-responsibilities    "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
    :delete-recovery         "/rustfs/admin/v3/scanner/status"
-   :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"})
+   :bucket-quota-usage      "/rustfs/admin/v3/get-bucket-quota"
+   :top-locks               "/rustfs/admin/v3/top/locks"
+   :object-data-cache-stats "/rustfs/admin/v3/object-data-cache/stats"
+   :object-data-cache-flush "/rustfs/admin/v3/object-data-cache/flush"})
 
-(defn- json-escape
-  [s]
-  (-> (str (or s ""))
-      (str/replace "\\" "\\\\")
-      (str/replace "\"" "\\\"")))
+(defn- encode-segment [s]
+  (URLEncoder/encode ^String (str s) StandardCharsets/UTF_8))
 
-(defn- extract-arn
-  [body]
-  (let [s (str/trim (str body))]
-    (or (second (re-find #"\"arn\"\s*:\s*\"([^\"]+)\"" s))
-        (second (re-find #"^\"(arn:[^\"]+)\"$" s))
-        (when (str/starts-with? s "arn:") s))))
+(defn migration-status-path [bucket]
+  (str (:on-demand-migration paths) "/" (encode-segment bucket) "/status"))
 
-(defn configure-site-replication!
-  "Configure active-active site replication between `local-endpoint` (`site-a`)
-  and `peer-endpoint` (`site-b`) via `/rustfs/admin/v3/site-replication/add`."
-  [{:keys [http local-endpoint peer-endpoint access-key secret-key timeout-ms]
-    :or {timeout-ms 15000}}]
-  (let [info-resp (admin-request! {:http http
-                                   :endpoint local-endpoint
-                                   :method "GET"
-                                   :path (:site-repl-info paths)
-                                   :access-key access-key
-                                   :secret-key secret-key
-                                   :timeout-ms timeout-ms})]
-    (if (and (<= 200 (:status info-resp) 299)
-             (str/includes? (str (:body info-resp)) "\"enabled\":true"))
-      {:configured? true :status (:status info-resp)}
-      (let [payload (format "[{\"name\":\"site-a\",\"endpoints\":\"%s\",\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"skipTlsVerify\":false,\"caCertPem\":\"\"},{\"name\":\"site-b\",\"endpoints\":\"%s\",\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"skipTlsVerify\":false,\"caCertPem\":\"\"}]"
-                            (json-escape local-endpoint)
-                            (json-escape access-key)
-                            (json-escape secret-key)
-                            (json-escape peer-endpoint)
-                            (json-escape access-key)
-                            (json-escape secret-key))
-            add-resp (admin-request! {:http http
-                                      :endpoint local-endpoint
-                                      :method "PUT"
-                                      :path (str (:site-repl-add paths) "?replicateILMExpiry=false")
-                                      :headers {"Content-Type" "application/json"}
-                                      :body payload
-                                      :access-key access-key
-                                      :secret-key secret-key
-                                      :timeout-ms timeout-ms})]
-        {:configured? (<= 200 (:status add-resp) 299)
-         :status (:status add-resp)
-         :body (:body add-resp)}))))
+(defn heal-bucket-path
+  "Build `POST /rustfs/admin/v3/heal/{bucket}` (with optional prefix)."
+  ([bucket]
+   (str "/rustfs/admin/v3/heal/" (encode-segment bucket)))
+  ([bucket prefix]
+   (if (str/blank? prefix)
+     (heal-bucket-path bucket)
+     (str "/rustfs/admin/v3/heal/" (encode-segment bucket) "/" prefix))))
 
-(defn configure-bucket-replication!
-  "Register `peer-endpoint`/`target-bucket` via `set-remote-target` and install
-  an S3 `ReplicationConfiguration` rule filtering `prefix` on `source-bucket`."
-  [{:keys [http local-endpoint peer-endpoint source-bucket target-bucket prefix access-key secret-key timeout-ms]
-    :or {prefix "" timeout-ms 15000}}]
-  (let [^URI peer-uri (URI/create (if (str/includes? (str peer-endpoint) "://")
-                                    (str peer-endpoint)
-                                    (str "http://" peer-endpoint)))
-        secure? (= "https" (str/lower-case (or (.getScheme peer-uri) "http")))
-        hp (host-header peer-uri)
-        target-json (format "{\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},\"targetbucket\":\"%s\",\"secure\":%s,\"skipTlsVerify\":false,\"type\":\"replication\"}"
-                            (json-escape hp)
-                            (json-escape access-key)
-                            (json-escape secret-key)
-                            (json-escape target-bucket)
-                            (if secure? "true" "false"))
-        t-resp (admin-request! {:http http
-                                :endpoint local-endpoint
-                                :method "PUT"
-                                :path (str (:set-remote-target paths) "?bucket=" (sigv4-uri-encode source-bucket))
-                                :headers {"Content-Type" "application/json"}
-                                :body target-json
-                                :access-key access-key
-                                :secret-key secret-key
-                                :timeout-ms timeout-ms})
-        arn (when (<= 200 (:status t-resp) 299)
-              (extract-arn (:body t-resp)))]
-    (if (str/blank? arn)
-      {:configured? false :status (:status t-resp) :body (:body t-resp)}
-      (let [xml-rule (str "<ReplicationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-                          "<Role></Role>"
-                          "<Rule><ID>jepsen-bucket-repl</ID><Priority>1</Priority><Status>Enabled</Status>"
-                          "<Filter><Prefix>" prefix "</Prefix></Filter>"
-                          "<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>"
-                          "<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
-                          "<Destination><Bucket>" arn "</Bucket></Destination>"
-                          "</Rule></ReplicationConfiguration>")
-            r-resp (admin-request! {:http http
-                                    :endpoint local-endpoint
-                                    :method "PUT"
-                                    :path (str "/" source-bucket "?replication=")
-                                    :headers {"Content-Type" "application/xml"}
-                                    :body xml-rule
-                                    :access-key access-key
-                                    :secret-key secret-key
-                                    :timeout-ms timeout-ms})]
-        {:configured? (<= 200 (:status r-resp) 299)
-         :arn arn
-         :status (:status r-resp)
-         :body (:body r-resp)}))))
+(defn quota-bucket-path [bucket]
+  (str "/rustfs/admin/v3/quota/" (encode-segment bucket)))
 
-(defn configure-remote-tier!
-  "Register a remote RustFS S3 cold-tier backend (`tier-name`) on `local-endpoint`
-  via `PUT /rustfs/admin/v3/tier` (idempotent when `tier-name` is already present)."
-  [{:keys [http local-endpoint tier-endpoint tier-name cold-bucket prefix access-key secret-key timeout-ms]
-    :or {prefix "tiered/" timeout-ms 15000}}]
-  (let [list-resp (admin-request! {:http http
-                                   :endpoint local-endpoint
-                                   :method "GET"
-                                   :path (:tier paths)
-                                   :access-key access-key
-                                   :secret-key secret-key
-                                   :timeout-ms timeout-ms})]
-    (if (and (<= 200 (:status list-resp) 299)
-             (str/includes? (str (:body list-resp)) (str "\"" tier-name "\"")))
-      {:configured? true :tier-name tier-name :status (:status list-resp)}
-      (let [tier-json (format "{\"type\":\"rustfs\",\"rustfs\":{\"name\":\"%s\",\"endpoint\":\"%s\",\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"bucket\":\"%s\",\"prefix\":\"%s\",\"region\":\"\",\"storageClass\":\"\"}}"
-                              (json-escape tier-name)
-                              (json-escape tier-endpoint)
-                              (json-escape access-key)
-                              (json-escape secret-key)
-                              (json-escape cold-bucket)
-                              (json-escape prefix))
-            put-resp (admin-request! {:http http
-                                      :endpoint local-endpoint
-                                      :method "PUT"
-                                      :path (:tier paths)
-                                      :headers {"Content-Type" "application/json"}
-                                      :body tier-json
-                                      :access-key access-key
-                                      :secret-key secret-key
-                                      :timeout-ms timeout-ms})
-            already? (str/includes? (str (:body put-resp)) "TierBackendInUse")]
-        {:configured? (or (<= 200 (:status put-resp) 299) already?)
-         :tier-name tier-name
-         :status (:status put-resp)
-         :body (:body put-resp)}))))
+(defn quota-stats-path [bucket]
+  (str "/rustfs/admin/v3/quota-stats/" (encode-segment bucket)))
 
-(defn put-bucket-lifecycle-transition!
-  "Install an S3 `LifecycleConfiguration` rule transitioning objects matching
-  `prefix` in `bucket` to `storage-class` after `days` days."
-  [{:keys [http endpoint bucket rule-id prefix storage-class days access-key secret-key timeout-ms]
-    :or {rule-id "jepsen-tier-rule" prefix "" days 0 timeout-ms 10000}}]
-  (let [xml-body (str "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-                      "<Rule><ID>" rule-id "</ID><Status>Enabled</Status>"
-                      "<Filter><Prefix>" prefix "</Prefix></Filter>"
-                      "<Transition><Days>" (long days) "</Days>"
-                      "<StorageClass>" storage-class "</StorageClass></Transition>"
-                      "</Rule></LifecycleConfiguration>")
-        resp (admin-request! {:http http
-                              :endpoint endpoint
-                              :method "PUT"
-                              :path (str "/" bucket "?lifecycle=")
-                              :headers {"Content-Type" "application/xml"}
-                              :body xml-body
-                              :access-key access-key
-                              :secret-key secret-key
-                              :timeout-ms timeout-ms})]
-    {:configured? (<= 200 (:status resp) 299)
-     :status (:status resp)
-     :body (:body resp)}))
+(defn quota-check-path [bucket]
+  (str "/rustfs/admin/v3/quota-check/" (encode-segment bucket)))
 
-(defn trigger-ilm-transition!
-  "Best-effort trigger of immediate ILM cold-tier transition on `bucket`."
-  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
-    :or {timeout-ms 10000}}]
-  (try
+(defn get-bucket-quota-path [bucket]
+  (str (:quota paths) "?bucket=" (encode-segment bucket)))
+
+(defn table-bucket-path [warehouse]
+  (str (:s3-tables-buckets paths) "/" (encode-segment warehouse)))
+
+(defn trigger-bucket-heal!
+  "Trigger `POST /rustfs/admin/v3/heal/{bucket}` with deep bitrot scan (`scanMode: 2`)
+  or normal scan (`scanMode: 1`)."
+  [{:keys [http endpoint bucket prefix scan-mode recursive? dry-run? access-key secret-key timeout-ms]
+    :or {scan-mode 2 recursive? true dry-run? false timeout-ms 30000}}]
+  (let [body (format "{\"recursive\":%s,\"dryRun\":%s,\"remove\":false,\"recreate\":false,\"scanMode\":%d,\"updateParity\":false,\"nolock\":false}"
+                     (boolean recursive?) (boolean dry-run?) (long scan-mode))]
     (admin-request! {:http http
                      :endpoint endpoint
                      :method "POST"
-                     :path (str (:ilm-transition-run paths) "?bucket=" (sigv4-uri-encode bucket))
+                     :path (heal-bucket-path bucket prefix)
+                     :body body
+                     :headers {"content-type" "application/json"}
                      :access-key access-key
                      :secret-key secret-key
-                     :timeout-ms timeout-ms})
-    (catch Throwable _
-      {:status 0 :body ""})))
+                     :timeout-ms timeout-ms})))
 
-(defn configure-bucket-quota!
-  "Configure a `HARD` or `FIFO` capacity quota (`quota-bytes`) on `bucket` via
-  `PUT /rustfs/admin/v3/quota/<bucket>` (falling back to `set-bucket-quota`)."
+(defn set-bucket-quota!
+  "Configure a bucket quota via `PUT /rustfs/admin/v3/quota/{bucket}`."
   [{:keys [http endpoint bucket quota-bytes quota-type access-key secret-key timeout-ms]
-    :or {quota-type "HARD" timeout-ms 10000}}]
-  (let [payload (format "{\"quota\":%d,\"quota_type\":\"%s\"}"
-                        (long quota-bytes)
-                        (json-escape quota-type))
-        r1 (admin-request! {:http http
-                            :endpoint endpoint
-                            :method "PUT"
-                            :path (str "/rustfs/admin/v3/quota/" (sigv4-uri-encode bucket))
-                            :headers {"Content-Type" "application/json"}
-                            :body payload
-                            :access-key access-key
-                            :secret-key secret-key
-                            :timeout-ms timeout-ms})]
-    (if (<= 200 (:status r1) 299)
-      {:configured? true :limit-bytes (long quota-bytes) :status (:status r1)}
-      (let [r2 (admin-request! {:http http
-                                :endpoint endpoint
-                                :method "PUT"
-                                :path (str "/rustfs/admin/v3/set-bucket-quota?bucket=" (sigv4-uri-encode bucket))
-                                :headers {"Content-Type" "application/json"}
-                                :body payload
-                                :access-key access-key
-                                :secret-key secret-key
-                                :timeout-ms timeout-ms})]
-        {:configured? (<= 200 (:status r2) 299)
-         :limit-bytes (long quota-bytes)
-         :status (:status r2)
-         :body (:body r2)}))))
+    :or {quota-type "hard" timeout-ms 10000}}]
+  (let [body (format "{\"quota\":%d,\"quota_type\":\"%s\"}" (long quota-bytes) (name quota-type))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (quota-bucket-path bucket)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-bucket-quota-stats!
+  "Read bucket quota usage statistics via `GET /rustfs/admin/v3/quota-stats/{bucket}`."
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (quota-stats-path bucket)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn get-top-locks!
+  "Inspect active distributed locks via `GET /rustfs/admin/v3/top/locks`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:top-locks paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn get-object-data-cache-stats!
+  "Inspect object data cache telemetry via `GET /rustfs/admin/v3/object-data-cache/stats`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:object-data-cache-stats paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn validate-oidc-token!
+  "Submit a JWT token to `POST /rustfs/admin/v3/oidc/validate` to verify fail-closed validation."
+  [{:keys [http endpoint token provider-id access-key secret-key timeout-ms]
+    :or {provider-id "default" timeout-ms 5000}}]
+  (let [body (format "{\"provider_id\":\"%s\",\"token\":\"%s\"}" provider-id token)]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (:oidc-validate paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn- json-escape
+  [s]
+  (-> (str s)
+      (str/replace "\\" "\\\\")
+      (str/replace "\"" "\\\"")))
+
+(defn notification-target-path
+  [target-type target-name]
+  (str "/rustfs/admin/v3/target/" (encode-segment target-type) "/" (encode-segment target-name)))
+
+(defn set-webhook-notification-target!
+  "Register or update a RustFS `notify_webhook` target via
+  `PUT /rustfs/admin/v3/target/notify_webhook/{target_name}`."
+  [{:keys [http endpoint target-name webhook-url queue-limit access-key secret-key timeout-ms]
+    :or {target-name "jepsen" queue-limit 10000 timeout-ms 10000}}]
+  (let [body (format "{\"key_values\":[{\"key\":\"enable\",\"value\":\"on\"},{\"key\":\"endpoint\",\"value\":\"%s\"},{\"key\":\"queue_limit\",\"value\":\"%d\"}]}"
+                     (json-escape webhook-url) (long queue-limit))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (notification-target-path "notify_webhook" target-name)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn remove-webhook-notification-target!
+  [{:keys [http endpoint target-name access-key secret-key timeout-ms]
+    :or {target-name "jepsen" timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "DELETE"
+                   :path (notification-target-path "notify_webhook" target-name)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn list-notification-arns!
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:notification-arns paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn set-remote-replication-target!
+  "Register a bucket replication target via `PUT /rustfs/admin/v3/set-remote-target?bucket=<src>`."
+  [{:keys [http endpoint source-bucket target-bucket target-endpoint target-access-key target-secret-key
+           region sync? access-key secret-key timeout-ms]
+    :or {region "us-east-1" sync? false timeout-ms 10000}}]
+  (let [body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
+                          "\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},"
+                          "\"type\":\"replication\",\"region\":\"%s\",\"path\":\"auto\",\"api\":\"s3v4\","
+                          "\"secure\":false,\"replicationSync\":%s}")
+                     (json-escape source-bucket)
+                     (json-escape target-bucket)
+                     (json-escape target-endpoint)
+                     (json-escape target-access-key)
+                     (json-escape target-secret-key)
+                     (json-escape region)
+                     (boolean sync?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (str (:set-remote-target paths) "?bucket=" (encode-segment source-bucket))
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-replication-metrics!
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (str (:replication-metrics paths) "?bucket=" (encode-segment bucket))
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn add-s3-tier!
+  "Register a remote S3 cold storage tier via `PUT /rustfs/admin/v3/tier`."
+  [{:keys [http endpoint tier-name target-endpoint target-bucket prefix target-access-key target-secret-key
+           region access-key secret-key timeout-ms]
+    :or {prefix "cold/" region "us-east-1" timeout-ms 10000}}]
+  (let [body (format (str "{\"type\":\"s3\",\"name\":\"%s\",\"s3\":{\"name\":\"%s\",\"endpoint\":\"%s\","
+                          "\"accessKey\":\"%s\",\"secretKey\":\"%s\",\"bucket\":\"%s\","
+                          "\"prefix\":\"%s\",\"region\":\"%s\"}}")
+                     (json-escape tier-name)
+                     (json-escape tier-name)
+                     (json-escape target-endpoint)
+                     (json-escape target-access-key)
+                     (json-escape target-secret-key)
+                     (json-escape target-bucket)
+                     (json-escape prefix)
+                     (json-escape region))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:tier paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn trigger-ilm-transition-run!
+  "Trigger synchronous or asynchronous ILM transition execution via
+  `POST /rustfs/admin/v3/ilm/transition/run?bucket=<bucket>&tier=<tier>&async=false`."
+  [{:keys [http endpoint bucket prefix tier async? access-key secret-key timeout-ms]
+    :or {async? false timeout-ms 30000}}]
+  (let [qs (->> (cond-> [(str "bucket=" (encode-segment bucket))
+                         (str "async=" (boolean async?))]
+                  (seq prefix) (conj (str "prefix=" (encode-segment prefix)))
+                  (seq tier) (conj (str "tier=" (encode-segment tier))))
+                (str/join "&"))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path (str (:ilm-transition-run paths) "?" qs)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn get-storage-info!
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:storage-info paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn site-replication-add!
+  "Bootstrap or add peer sites into a RustFS site-replication peer group via
+  `PUT /rustfs/admin/v3/site-replication/add`.
+  `sites` is a sequence of `{:name :endpoints (or :endpoint) :access-key :secret-key :deployment-id}` maps.
+  Serializes `\"endpoints\"` to match RustFS `PeerSite` (`#[serde(rename = \"endpoints\", default)]`)."
+  [{:keys [http endpoint sites access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (let [entries (mapv (fn [{:keys [name endpoints endpoint deployment-id access-key secret-key]}]
+                        (let [raw-eps (or endpoints endpoint "")
+                              eps (if (sequential? raw-eps)
+                                    (str/join "," raw-eps)
+                                    (str raw-eps))]
+                          (str "{\"name\":\"" (json-escape name) "\","
+                               "\"endpoints\":\"" (json-escape eps) "\","
+                               (when (seq (str deployment-id))
+                                 (str "\"deploymentId\":\"" (json-escape deployment-id) "\","))
+                               "\"accessKey\":\"" (json-escape access-key) "\","
+                               "\"secretKey\":\"" (json-escape secret-key) "\"}")))
+                      sites)
+        body (str "[" (str/join "," entries) "]")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-add paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-response-ok?
+  "Return true iff a `site-replication-add!` / `site-replication-resync!` HTTP
+  response returned 2xx AND its JSON body (when non-empty) did not report
+  `\"success\": false` or a non-empty `\"error\"`/`\"errorDetail\"`."
+  [{:keys [status body] :as resp}]
+  (let [http-ok? (and (number? status) (<= 200 status 299))
+        trimmed (str/trim (str (or body "")))]
+    (boolean
+     (and http-ok?
+          (if (empty? trimmed)
+            true
+            (let [doc (response-json resp)]
+              (cond
+                (map? doc)
+                (and (not (false? (get doc "success")))
+                     (str/blank? (str (or (get doc "error")
+                                          (get doc "errorDetail")
+                                          (get doc "error_detail")
+                                          ""))))
+                (some? doc) true
+                :else false)))))))
+
+(defn site-replication-remove!
+  "Remove one or more sites (or `:all? true`) from site replication via
+  `PUT /rustfs/admin/v3/site-replication/remove`."
+  [{:keys [http endpoint sites all? access-key secret-key timeout-ms]
+    :or {all? false timeout-ms 15000}}]
+  (let [site-arr (str "[" (str/join "," (map #(str "\"" (json-escape %) "\"") (or sites []))) "]")
+        body (format "{\"sites\":%s,\"all\":%s}" site-arr (boolean all?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-remove paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-resync!
+  "Trigger, query, or cancel a site-replication resync via
+  `PUT /rustfs/admin/v3/site-replication/resync/op?operation=<op>` with a
+  `PeerInfo` JSON payload (`{\"deploymentId\": ..., \"endpoint\": ...}`)."
+  [{:keys [http endpoint operation action peer peer-info deployment-id peer-endpoint
+           site-name sites buckets access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (let [op (or operation action "start")
+        peer-map (or peer
+                     peer-info
+                     (when (and (sequential? sites) (map? (first sites))) (first sites))
+                     {})
+        dep-id (or deployment-id
+                   (:deployment-id peer-map)
+                   (get peer-map "deploymentId")
+                   "")
+        target-ep (or peer-endpoint
+                      (:endpoint peer-map)
+                      (:endpoints peer-map)
+                      (get peer-map "endpoint")
+                      (get peer-map "endpoints")
+                      (when (and (sequential? sites) (string? (first sites))) (first sites))
+                      "")
+        resolved-name (or site-name (:name peer-map) (get peer-map "name"))
+        qs (->> (cond-> []
+                  (seq (str op)) (conj (str "operation=" (encode-segment op)))
+                  (seq buckets) (conj (str "buckets=" (encode-segment (str/join "," buckets)))))
+                (str/join "&"))
+        path (if (seq qs)
+               (str (:site-repl-resync paths) "?" qs)
+               (:site-repl-resync paths))
+        body (str "{\"deploymentId\":\"" (json-escape dep-id) "\","
+                  "\"endpoint\":\"" (json-escape target-ep) "\""
+                  (when (seq (str resolved-name))
+                    (str ",\"name\":\"" (json-escape resolved-name) "\""))
+                  (when (seq buckets)
+                    (str ",\"buckets\":["
+                         (str/join "," (map #(str "\"" (json-escape %) "\"") buckets))
+                         "]"))
+                  "}")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path path
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-status!
+  "Fetch `GET /rustfs/admin/v3/site-replication/status`."
+  [{:keys [http endpoint buckets? users? policies? groups? access-key secret-key timeout-ms]
+    :or {buckets? true users? false policies? false groups? false timeout-ms 5000}}]
+  (let [qs (format "buckets=%s&users=%s&policies=%s&groups=%s"
+                   (boolean buckets?) (boolean users?) (boolean policies?) (boolean groups?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path (str (:site-repl-status paths) "?" qs)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-info!
+  "Fetch `GET /rustfs/admin/v3/site-replication/info`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:site-repl-info paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scanner-status!
+  "Fetch `GET /rustfs/admin/v3/scanner/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:scanner-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn data-usage!
+  "Fetch `GET /rustfs/admin/v3/datausageinfo`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:data-usage paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn- opt-long
+  [v]
+  (cond
+    (number? v) (long v)
+    (string? v) (try (Long/parseLong (str/trim v)) (catch Throwable _ nil))
+    :else nil))
+
+(defn- first-opt-long
+  [m ks]
+  (some #(when (contains? m %) (opt-long (get m %))) ks))
+
+(defn background-heal-status!
+  "Fetch `POST /rustfs/admin/v3/background-heal/status` (registered only on POST in RustFS)."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "POST"
+                   :path (:background-heal-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn parse-background-heal-status
+  "Decode RustFS `POST /rustfs/admin/v3/background-heal/status` response (or
+  decoded JSON map) with camelCase fields (`healQueueLength`, `healActiveTasks`,
+  `healOperations`) and snake_case / legacy test fallbacks when present.
+  Returns `nil` when HTTP status is non-2xx or no recognized heal status fields exist."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [q-len (first-opt-long doc ["healQueueLength" "heal_queue_length"])
+            active (first-opt-long doc ["healActiveTasks" "heal_active_tasks"])
+            raw-ops (or (get doc "healOperations") (get doc "heal_operations"))
+            ops (cond
+                  (number? raw-ops) (long raw-ops)
+                  (sequential? raw-ops) (count raw-ops)
+                  :else (opt-long raw-ops))
+            healed (first-opt-long doc ["healed_items" "items_healed"])
+            rr (first-opt-long doc ["read_repair_count"])
+            eexist (first-opt-long doc ["eexist_failures"])]
+        (when (some some? [q-len active ops healed rr eexist])
+          {:queue-length q-len
+           :active-tasks active
+           :operations ops
+           :healed-items healed
+           :read-repair-count rr
+           :eexist-failures eexist})))))
+
+(defn mrf-status!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn mrf-responsibilities!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster/responsibilities`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-responsibilities paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn- active-mrf-responsibility?
+  [item]
+  (if (map? item)
+    (let [st (str/lower-case (str (or (get item "state") (get item "status") "")))]
+      (not (contains? #{"discharged" "completed" "done" "healed"} st)))
+    true))
+
+(defn- extract-node-mrf-summary-count
+  [node-entry]
+  (when (map? node-entry)
+    (let [reply (get node-entry "reply")
+          summary (cond
+                    (map? (get reply "summary")) (get reply "summary")
+                    (map? (get node-entry "summary")) (get node-entry "summary")
+                    (map? reply) reply
+                    :else nil)
+          node-resps (when (map? reply) (get reply "responsibilities"))]
+      (cond
+        (map? summary)
+        (let [p (first-opt-long summary ["pending" "pending_count" "pendingCount"])
+              q (first-opt-long summary ["queued" "queued_count" "queuedCount"])
+              inf (first-opt-long summary ["in_flight" "inFlight" "in_flight_count" "inFlightCount"])
+              ent (first-opt-long summary ["entries" "total" "total_entries" "count"])]
+          (when (some some? [p q inf ent])
+            (max (long (or ent 0))
+                 (+ (max (long (or p 0)) (long (or q 0)))
+                    (long (or inf 0))))))
+
+        (sequential? node-resps)
+        (count (filter active-mrf-responsibility? node-resps))
+
+        :else nil))))
+
+(defn extract-mrf-pending-count
+  "Extract cluster MRF pending/queued count from RustFS `/v4/heal/mrf/cluster`
+  `Observation` (`nodes[].reply.summary` and `snapshot.responsibilities`),
+  falling back to top-level `\"pending_count\"`/`\"total_pending\"` when present.
+  Returns `nil` when `resp-or-doc` is unreachable, non-2xx, or contains no MRF observation."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [nodes (get doc "nodes")
+            node-counts (when (sequential? nodes)
+                          (vec (keep extract-node-mrf-summary-count nodes)))
+            nodes-sum (when (seq node-counts)
+                        (reduce + 0 node-counts))
+            snap-resps (cond
+                         (sequential? (get-in doc ["snapshot" "responsibilities"]))
+                         (get-in doc ["snapshot" "responsibilities"])
+                         (sequential? (get doc "responsibilities"))
+                         (get doc "responsibilities")
+                         :else nil)
+            resp-count (when (some? snap-resps)
+                         (count (filter active-mrf-responsibility? snap-resps)))
+            top-pending (first-opt-long doc ["pending_count" "total_pending" "pendingCount" "totalPending"])]
+        (cond
+          (and (some? nodes-sum) (some? resp-count)) (max nodes-sum resp-count)
+          (some? nodes-sum) nodes-sum
+          (some? resp-count) resp-count
+          (some? top-pending) top-pending
+          :else nil)))))
+
+(defn replication-mrf-path
+  "Build `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>[&aggregate=true]`."
+  ([bucket]
+   (replication-mrf-path bucket true))
+  ([bucket aggregate?]
+   (let [qs (->> (cond-> []
+                   (seq (str bucket)) (conj (str "bucket=" (encode-segment bucket)))
+                   aggregate? (conj "aggregate=true"))
+                 (str/join "&"))]
+     (if (seq qs)
+       (str (:replication-mrf paths) "?" qs)
+       (:replication-mrf paths)))))
+
+(defn replication-mrf!
+  "Fetch `GET /rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=<bool>`.
+  RustFS requires `:bucket` (returning 400 Bad Request when omitted). Defaults
+  `:aggregate?` to `true` when querying summary counts."
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}
+    :as opts}]
+  (let [aggregate? (if (contains? opts :aggregate?)
+                     (boolean (:aggregate? opts))
+                     true)]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path (replication-mrf-path bucket aggregate?)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(def ^:private mrf-ndjson-entry-keys
+  #{"bucket" "Bucket" "object" "Object" "key" "Key" "arn" "Arn"
+    "target" "Target" "retryCount" "RetryCount" "retry_count"
+    "op" "Op" "operation" "versionId" "VersionId"})
+
+(defn- parse-mrf-aggregate-map
+  [m]
+  (let [queued (first-opt-long m ["QueuedCount" "queuedCount" "queued_count"])
+        pending-raw (first-opt-long m ["PendingCount" "TotalPendingCount"
+                                       "pendingCount" "totalPendingCount"
+                                       "pending_count" "total_pending"])
+        failed (first-opt-long m ["TotalFailedCount" "FailedCount"
+                                  "totalFailedCount" "failedCount"
+                                  "total_failed_count" "failed_count"])
+        in-flight (first-opt-long m ["InFlightCount" "inFlightCount" "in_flight_count"])
+        head405 (first-opt-long m ["Head405Retries" "head405Retries" "head405_retries"])]
+    (cond
+      (some some? [queued pending-raw failed in-flight head405])
+      (let [q (long (or queued pending-raw 0))
+            p (long (or pending-raw queued 0))
+            f (long (or failed 0))
+            inf (long (or in-flight 0))]
+        {:pending p
+         :queued q
+         :failed f
+         :in-flight inf
+         :total (+ (max p q) f inf)
+         :head405-retries head405})
+
+      (some #(contains? m %) mrf-ndjson-entry-keys)
+      (let [rc (or (first-opt-long m ["FailedCount" "failedCount" "failed_count"
+                                      "RetryCount" "retryCount" "retry_count"])
+                   0)
+            f (if (or (true? (get m "failed")) (pos? rc)) 1 0)]
+        {:pending 1
+         :queued 1
+         :failed f
+         :in-flight 0
+         :total 1
+         :ndjson-lines 1
+         :head405-retries nil})
+
+      :else nil)))
+
+(defn- parse-mrf-entry-list
+  [entries]
+  (let [n (count entries)
+        failed (count (filter (fn [e]
+                                (and (map? e)
+                                     (or (true? (get e "failed"))
+                                         (pos? (long (or (first-opt-long e ["FailedCount" "failedCount" "failed_count"
+                                                                            "RetryCount" "retryCount" "retry_count"])
+                                                         0))))))
+                              entries))]
+    {:pending n
+     :queued n
+     :failed failed
+     :in-flight 0
+     :total n
+     :ndjson-lines n
+     :head405-retries nil}))
+
+(defn parse-replication-mrf-counts
+  "Parse RustFS `/rustfs/admin/v3/replication/mrf` output in either aggregate
+  mode (`TotalFailedCount`, `QueuedCount`, `PendingCount`, `FailedCount` or
+  snake_case equivalents) or streaming NDJSON mode (one JSON record per line).
+  Returns `nil` (NEVER `0`) when HTTP status is non-2xx, JSON is malformed, or an
+  unrelated object without MRF count/entry keys is returned."
+  [resp-or-doc]
+  (cond
+    (nil? resp-or-doc) nil
+
+    (and (map? resp-or-doc) (contains? resp-or-doc :status))
+    (let [{:keys [status body]} resp-or-doc]
+      (when (and (number? status) (<= 200 status 299))
+        (let [trimmed (str/trim (str (or body "")))]
+          (if (empty? trimmed)
+            {:pending 0 :queued 0 :failed 0 :in-flight 0 :total 0 :ndjson-lines 0 :head405-retries nil}
+            (let [lines (->> (str/split-lines trimmed)
+                             (map str/trim)
+                             (remove str/blank?)
+                             vec)
+                  ndjson-multi? (and (> (count lines) 1)
+                                     (every? #(and (str/starts-with? % "{")
+                                                   (str/ends-with? % "}"))
+                                             lines))]
+              (if ndjson-multi?
+                (let [parsed (try
+                               (mapv #(json-value (.parse json-parser ^String %)) lines)
+                               (catch RuntimeException _ nil))]
+                  (when (and (seq parsed) (every? map? parsed))
+                    (parse-mrf-entry-list parsed)))
+                (when (or (and (str/starts-with? trimmed "{") (str/ends-with? trimmed "}"))
+                          (and (str/starts-with? trimmed "[") (str/ends-with? trimmed "]")))
+                  (let [single (try
+                                 {:ok? true :val (json-value (.parse json-parser ^String trimmed))}
+                                 (catch RuntimeException _ {:ok? false}))]
+                    (when (:ok? single)
+                      (let [v (:val single)]
+                        (cond
+                          (map? v) (parse-mrf-aggregate-map v)
+                          (sequential? v) (parse-mrf-entry-list v)
+                          :else nil)))))))))))
+
+    (map? resp-or-doc)
+    (parse-mrf-aggregate-map resp-or-doc)
+
+    (sequential? resp-or-doc)
+    (parse-mrf-entry-list resp-or-doc)
+
+    :else nil))
+
+(defn tier-stats!
+  "Fetch `GET /rustfs/admin/v3/tier-stats`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:tier-stats paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn ilm-expiry-status!
+  "Fetch `GET /rustfs/admin/v3/ilm/expiry/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:ilm-expiry-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scrape-prometheus-metrics
+  "Scrape Prometheus exposition text from `endpoint` at configurable `path`
+  (default `\"/metrics\"`). Supports three auth modes:
+    - `:bearer-token` -> sends `Authorization: Bearer <token>`
+    - `:auth-mode :public` (or no credentials) -> unauthenticated HTTP GET
+    - `:auth-mode :sigv4` (or when `:access-key` + `:secret-key` are supplied
+      without `:bearer-token` and `:auth-mode` is not `:public`) -> SigV4 signed GET.
+  Returns `{:status int :body string :headers map :ok? bool :path string}`."
+  [{:keys [http endpoint path bearer-token auth-mode access-key secret-key region timeout-ms]
+    :or {path "/metrics" region "us-east-1" timeout-ms 5000}}]
+  (let [norm-path (if (str/starts-with? (str path) "/") (str path) (str "/" path))
+        use-bearer? (not (str/blank? bearer-token))
+        use-sigv4? (and (not use-bearer?)
+                        (not= :public auth-mode)
+                        (not (str/blank? access-key))
+                        (not (str/blank? secret-key)))
+        headers (cond-> {"accept" "text/plain; version=0.0.4, */*; q=0.1"}
+                  use-bearer? (assoc "authorization" (str "Bearer " bearer-token)))
+        resp (admin-request! {:http http
+                              :endpoint endpoint
+                              :method "GET"
+                              :path norm-path
+                              :headers headers
+                              :access-key (when use-sigv4? access-key)
+                              :secret-key (when use-sigv4? secret-key)
+                              :region region
+                              :timeout-ms timeout-ms})]
+    (assoc resp
+           :ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
+           :path norm-path)))
+
+(defn pool-entries [document]
+  (cond
+    (vector? document) document
+    (vector? (get document "pools")) (get document "pools")))
+
+(defn- positive-counter? [n]
+  (and (number? n) (pos? n)))
+
+(defn movement-state
+  "Interpret a documented movement status for the requested pool or rebalance ID."
+  [mode identity document]
+  (let [pools (pool-entries document)]
+    (case mode
+      :decommission
+      (let [matches (filter #(and (number? identity) (number? (get % "id"))
+                                  (== identity (get % "id"))) pools)
+            pool (when (= 1 (count matches)) (first matches))
+            details (get pool "decommissionInfo")]
+        (cond
+          (or (true? (get details "failed")) (true? (get details "canceled"))) :failed
+          (and (= "Complete" (get pool "status"))
+               (= "Decommissioned" (get pool "poolStatus"))
+               (true? (get details "complete"))
+               (every? false? (map details ["failed" "canceled" "queued"]))
+               (empty? (get details "queuedBuckets"))
+               (positive-counter? (get details "objectsDecommissioned"))) :completed
+          (#{"Running" "Started" "InProgress"} (get pool "status")) :active
+          :else :unknown))
+
+      :rebalance
+      (let [statuses (mapv #(get % "status") pools)
+            moved? (fn [pool]
+                     (some #(positive-counter? (get-in pool ["progress" %]))
+                           ["objects" "versions" "bytes"]))]
+        (cond
+          (or (not (string? identity)) (str/blank? identity)
+              (not= identity (get document "id")) (empty? pools)) :unknown
+          (some #{"Failed" "Stopped"} statuses) :failed
+          (some #{"Started"} statuses) :active
+          (and (every? #{"Completed" "None"} statuses)
+               (some #(and (= "Completed" (get % "status")) (moved? %)) pools)) :completed
+          :else :unknown))
+
+      :unknown)))
 
 (defn- capability-proof-transient?
   [{:keys [status body]}]
@@ -522,5 +1153,5 @@
             (recur (min 2000 (* 2 delay-ms))))
 
           :else
-          (throw (ex-info "Failed to start RustFS cross-pool rebalance."
+          (throw (ex-info "Failed to start RustFS pool rebalance."
                           {:path path :status (:status resp) :body (:body resp)})))))))

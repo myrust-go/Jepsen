@@ -12,16 +12,14 @@
        `db/expand-cluster-pools!` and verify `/rustfs/admin/v3/pools/list`.
     3. Trigger background Pool 0 Decommission (`/rustfs/admin/v3/pools/decommission`)
        or Cross-Pool Rebalance (`/rustfs/admin/v3/rebalance/start`).
-    4. Concurrently (lock-free across all client workers) drive mixed S3 CRUD,
-       Overwrite, Delete, CopyObject, Conditional `If-Match` CAS, Multipart
-       Upload, Bucket Versioning, WORM Compliance/LegalHold enforcement, Object
-       Tagging, and Admin v3 scanner/usage/movement probes while shards migrate.
-    5. Verify post-movement settlement and bit-for-bit SHA-256 durability,
-       non-resurrection of deletes, zero phantom keys, intact version chains,
-       intact WORM retention across every locked version, intact tags, and exact
-       ListObjectsV2 results."
+    4. Concurrently drive mixed S3 CRUD, Overwrite, Delete, CopyObject,
+       Conditional `If-Match` CAS, Multipart Upload, Bucket Versioning, WORM
+       Compliance/LegalHold enforcement, Object Tagging, and Admin v3
+       scanner/usage/movement probes across all nodes while shards migrate.
+    5. Verify post-movement convergence and bit-for-bit SHA-256 durability,
+       non-resurrection of deletes, intact version chains, intact WORM retention,
+       intact tags, and exact ListObjectsV2 results."
   (:require [clojure.set :as set]
-            [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -205,7 +203,9 @@
                                                   :secret-key (:secret-key test)
                                                   :timeout-ms 10000})]
             (info "Admin v3 pools/list after expansion:" (:status pools-resp) (:body pools-resp))
-            (swap! state assoc :pools-list-body (:body pools-resp) :pools-list-status (:status pools-resp)))
+            (swap! state assoc
+                   :pools-list-status (:status pools-resp)
+                   :listed-pools (count (admin/pool-entries (admin/response-json pools-resp)))))
 
           (if (= mode :decommission)
             (let [resp (admin/start-pool-decommission! {:http http
@@ -214,38 +214,27 @@
                                                         :access-key (:access-key test)
                                                         :secret-key (:secret-key test)})]
               (info "Started Pool 0 Decommission:" (:status resp) (:body resp))
-              (swap! state assoc :movement-started? true :movement-start-body (:body resp)))
+              (swap! state assoc :movement-started? true :movement-id 0))
             (let [resp (admin/start-pool-rebalance! {:http http
                                                      :endpoint endpoint
                                                      :access-key (:access-key test)
                                                      :secret-key (:secret-key test)})]
               (info "Started Cross-Pool Rebalance:" (:status resp) (:body resp))
-              (swap! state assoc :movement-started? true :movement-start-body (:body resp))))
+              (swap! state assoc :movement-started? true
+                     :movement-id (get (admin/response-json resp) "id"))))
 
           (swap! state assoc :expanded? true)
           (finally
-            (s3/close-client! conn)))))))
+            (s3/close-client! conn)
+            (admin/close-http-client! http)))))))
 
-(defn movement-settled?
-  "Return true only when the RustFS Admin v3 movement status JSON body
-  explicitly reports a terminal completion state (never on empty `{}` or
-  transient `\"started\"` / `\"running\"` / `\"in_progress\"` / `\"failed\"`)."
-  [mode body]
-  (let [b (str/lower-case (str body))]
-    (if (= mode :decommission)
-      (and (not (str/includes? b "\"failed\""))
-           (or (str/includes? b "\"complete\"")
-               (str/includes? b "\"completed\"")
-               (str/includes? b "\"decommissioned\"")
-               (str/includes? b "\"drained\"")))
-      (and (not (str/includes? b "\"failed\""))
-           (not (str/includes? b "\"started\""))
-           (not (str/includes? b "\"running\""))
-           (not (str/includes? b "\"in_progress\""))
-           (or (str/includes? b "\"completed\"")
-               (str/includes? b "\"succeeded\"")
-               (str/includes? b "\"stopped\"")
-               (str/includes? b "\"idle\""))))))
+(defn- observe-sha256 [conn bucket key & {:keys [version-id sse]}]
+  (try
+    {:found? true :sha256 (:sha256 (s3/get-object! conn bucket key :version-id version-id :sse sse))}
+    (catch Throwable e
+      (if (= :not-found (:class (s3/classify-exception e)))
+        {:found? false}
+        (throw e)))))
 
 (defrecord ExpansionCompositeClient [conn http endpoint base-bucket mode state]
   client/Client
@@ -424,6 +413,8 @@
                                               :access-key (:access-key test)
                                               :secret-key (:secret-key test)})]
             (assoc op :type :ok :value {:movement-status (:status m-resp)
+                                        :movement-state (admin/movement-state mode (:movement-id @state)
+                                                                              (admin/response-json m-resp))
                                         :usage-status (:status u-resp)}))
           (catch Throwable e
             (read-err op e)))
@@ -433,7 +424,8 @@
           (let [status-path (if (= mode :decommission)
                               (:pool-decommission admin/paths)
                               (:rebalance-status admin/paths))
-                deadline (+ (System/currentTimeMillis) 60000)
+                movement-id (:movement-id @state)
+                deadline (+ (System/currentTimeMillis) (:movement-verify-timeout-ms test 60000))
                 final-move-resp
                 (loop []
                   (let [r (admin/admin-request! {:http http
@@ -442,13 +434,10 @@
                                                  :access-key (:access-key test)
                                                  :secret-key (:secret-key test)
                                                  :timeout-ms 10000})]
-                    (if (or (and (<= 200 (or (:status r) 0) 299)
-                                 (movement-settled? mode (:body r)))
+                    (if (or (#{:completed :failed} (admin/movement-state mode movement-id (admin/response-json r)))
                             (> (System/currentTimeMillis) deadline))
                       r
                       (do (Thread/sleep 1500) (recur)))))
-                settled? (and (<= 200 (or (:status final-move-resp) 0) 299)
-                              (movement-settled? mode (:body final-move-resp)))
                 snap @state
                 crud-summary
                 (into {}
@@ -472,12 +461,7 @@
                 (vec
                  (for [[k {:keys [allowed-shas can-be-absent? must-exist?]}] crud-summary
                        :when (or (seq allowed-shas) must-exist?)
-                       :let [outcome (try {:found? true :sha256 (:sha256 (s3/get-object! conn (:crud bkts) k :sse sse))}
-                                          (catch Throwable e
-                                            (let [{:keys [class]} (s3/classify-exception e)]
-                                              (if (= class :not-found)
-                                                {:found? false}
-                                                {:error (.getMessage e)}))))
+                       :let [outcome (observe-sha256 conn (:crud bkts) k :sse sse)
                              ok? (cond
                                    (:error outcome) false
                                    (:found? outcome) (contains? allowed-shas (:sha256 outcome))
@@ -488,9 +472,7 @@
                 (vec
                  (for [[dk {:keys [must-be-absent?]}] crud-summary
                        :when must-be-absent?
-                       :let [exists? (try (s3/get-object! conn (:crud bkts) dk :sse sse) true
-                                          (catch Throwable e
-                                            (not= :not-found (:class (s3/classify-exception e)))))]
+                       :let [exists? (:found? (observe-sha256 conn (:crud bkts) dk :sse sse))]
                        :when exists?]
                    dk))
                 listed-crud (mapv :key (s3/list-objects! conn (:crud bkts)))
@@ -528,7 +510,7 @@
                     :delete-blocked? (:blocked? del-res)
                     :reject-status (:status del-res)
                     :reject-code (:code del-res)}))
-                worm-failures (vec (filter #(or (not (:sha-ok? %)) (not (:delete-blocked? %))) worm-results))
+                worm-failures (vec (filter #(or (not (:sha-ok? %)) (:deleted? %)) worm-results))
                 worm-non403 (vec (filter #(and (not (:deleted? %)) (not (:delete-blocked? %))) worm-results))
                 tag-mismatches
                 (vec
@@ -564,7 +546,9 @@
             (assoc op :type :ok
                    :value {:mode mode
                            :movement-started? (boolean (:movement-started? snap))
-                           :movement-settled? settled?
+                           :endpoint endpoint
+                           :movement-id movement-id
+                           :listed-pools (:listed-pools snap)
                            :pools-list-status (:pools-list-status snap)
                            :final-movement-status (:status final-move-resp)
                            :final-movement-body (:body final-move-resp)
@@ -587,71 +571,72 @@
   (teardown! [_ _test])
   (close! [_ _test] (s3/close-client! conn)))
 
+(defn- check-movement-snapshot [test v]
+  (let [movement (admin/movement-state (:mode v) (:movement-id v)
+                                       (admin/response-json {:status (:final-movement-status v)
+                                                             :body (:final-movement-body v)}))
+        errors (cond-> []
+                 (= :failed movement) (conj {:type :pool-movement-failed})
+                 (seq (:crud-mismatches v))
+                 (conj {:type :crud-or-multipart-or-cas-corruption :details (:crud-mismatches v)})
+                 (seq (:resurrected v)) (conj {:type :deleted-keys-resurrected :keys (:resurrected v)})
+                 (:duplicate-in-list? v) (conj {:type :duplicate-keys-in-cross-pool-list})
+                 (seq (:list-missing v)) (conj {:type :missing-keys-in-cross-pool-list :keys (:list-missing v)})
+                 (seq (:list-phantoms v)) (conj {:type :phantom-keys-in-cross-pool-list :keys (:list-phantoms v)})
+                 (seq (:version-mismatches v))
+                 (conj {:type :versioned-history-corruption :details (:version-mismatches v)})
+                 (seq (:worm-failures v)) (conj {:type :worm-lock-or-payload-compromised :details (:worm-failures v)})
+                 (seq (:tag-mismatches v)) (conj {:type :object-tags-lost-or-corrupted :details (:tag-mismatches v)}))]
+    {:valid? (cond
+               (seq errors) false
+               (and (:movement-started? v) (= :completed movement)
+                    (<= (or (:pools test) 2) (or (:listed-pools v) 0))
+                    (every? #(pos? (get v % 0)) [:checked-crud :checked-versions :checked-worm :checked-tags])
+                    (empty? (:worm-non403-rejections v))) true
+               :else :unknown)
+     :movement-state movement
+     :summary (select-keys v [:checked-crud :checked-versions :checked-worm :checked-tags
+                              :final-movement-status :worm-non403-rejections])
+     :errors errors}))
+
 (defn expansion-movement-composite-checker
-  "Validate all functional invariants across live multi-pool expansion + concurrent
-  Decommission or Rebalance, including explicit settlement and phantom-key checks."
+  "Check movement identity and completion, in-movement IO, and all final endpoints."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [worm-ops (filter #(and (= :ok (:type %)) (= :worm-verify-and-put (:f %))) history)
-            mid-worm-leaks (filter (fn [op]
-                                     (let [v (:value op)]
-                                       (or (true? (:worm-deleted? v))
-                                           (and (false? (:worm-delete-blocked? v))
-                                                (not (false? (:worm-deleted? v)))))))
-                                   worm-ops)
-            snaps (filter #(and (= :ok (:type %)) (= :composite-final-verify (:f %))) history)
-            final-snap (last snaps)]
-        (cond
-          (seq mid-worm-leaks)
-          {:valid? false
-           :errors [{:type :worm-deleted-during-pool-movement :count (count mid-worm-leaks)}]}
-
-          (nil? final-snap)
-          {:valid? :unknown :reason :no-composite-final-verify}
-
-          (not (:movement-started? (:value final-snap)))
-          {:valid? :unknown :reason :pool-movement-not-started}
-
-          :else
-          (let [v (:value final-snap)
-                settled? (cond
-                           (contains? v :movement-settled?) (true? (:movement-settled? v))
-                           (contains? v :final-movement-body) (movement-settled? (:mode v) (:final-movement-body v))
-                           :else false)
-                errors
-                (vec
-                 (concat
-                  (when-not (<= 200 (or (:pools-list-status v) 0) 299)
-                    [{:type :pools-list-failed :status (:pools-list-status v)}])
-                  (when-not (<= 200 (or (:final-movement-status v) 0) 299)
-                    [{:type :movement-status-http-error :status (:final-movement-status v)}])
-                  (when-not settled?
-                    [{:type :movement-not-settled
-                      :mode (:mode v)
-                      :status (:final-movement-status v)
-                      :body (:final-movement-body v)}])
-                  (when (seq (:crud-mismatches v))
-                    [{:type :crud-or-multipart-or-cas-corruption :details (:crud-mismatches v)}])
-                  (when (seq (:resurrected v))
-                    [{:type :deleted-keys-resurrected :keys (:resurrected v)}])
-                  (when (:duplicate-in-list? v)
-                    [{:type :duplicate-keys-in-cross-pool-list}])
-                  (when (seq (:list-missing v))
-                    [{:type :missing-keys-in-cross-pool-list :keys (:list-missing v)}])
-                  (when (seq (:list-phantoms v))
-                    [{:type :phantom-keys-in-cross-pool-list :keys (:list-phantoms v)}])
-                  (when (seq (:version-mismatches v))
-                    [{:type :versioned-history-corruption :details (:version-mismatches v)}])
-                  (when (seq (:worm-failures v))
-                    [{:type :worm-lock-or-payload-compromised :details (:worm-failures v)}])
-                  (when (seq (:tag-mismatches v))
-                    [{:type :object-tags-lost-or-corrupted :details (:tag-mismatches v)}])))]
-            {:valid? (empty? errors)
-             :summary (select-keys v [:mode :movement-settled? :checked-crud :checked-versions
-                                      :checked-worm :checked-tags :final-movement-status
-                                      :worm-non403-rejections])
-             :errors errors}))))))
+    (check [_ test history _opts]
+      (let [ok (filter #(= :ok (:type %)) history)
+            mid-worm-leaks (filter #(and (= :worm-verify-and-put (:f %))
+                                        (if (contains? (:value %) :worm-deleted?)
+                                          (true? (get-in % [:value :worm-deleted?]))
+                                          (false? (get-in % [:value :worm-delete-blocked?])))) ok)
+            active-probes (filter #(and (= :admin-movement-probe (:f %))
+                                        (= :active (get-in % [:value :movement-state]))) ok)
+            snapshots (filter #(= :composite-final-verify (:f %)) ok)
+            first-final-idx (if (seq snapshots) (apply min (map :index snapshots)) Long/MAX_VALUE)
+            io-op? #(#{:crud-put :crud-delete :crud-copy :cas-update :multipart-put
+                       :versioned-put :worm-verify-and-put :tag-put-and-retag} (:f %))
+            io-in-window? (when (seq active-probes)
+                            (let [start (:index (first active-probes))
+                                  end (:index (last active-probes))]
+                              (if (< start end)
+                                (some #(and (io-op? %) (< start (:index %) end)) ok)
+                                ;; Single active probe: require at least one concurrent S3 mutation before final verify
+                                (some #(and (io-op? %) (< (:index %) first-final-idx)) ok))))
+            by-endpoint (into {} (map (fn [{:keys [value]}] [(:endpoint value) (check-movement-snapshot test value)])) snapshots)
+            expected (set (map #(topo/endpoint-url % (:s3-port test)) (:nodes test)))
+            missing (set/difference expected (set (keys by-endpoint)))
+            errors (cond-> (vec (mapcat :errors (vals by-endpoint)))
+                     (seq mid-worm-leaks)
+                     (conj {:type :worm-deleted-during-pool-movement :count (count mid-worm-leaks)}))]
+        {:valid? (cond
+                   (seq errors) false
+                   (and io-in-window? (empty? missing) (seq by-endpoint)
+                        (every? #(true? (:valid? %)) (vals by-endpoint))) true
+                   :else :unknown)
+         :io-during-movement-observed? (boolean io-in-window?)
+         :missing-endpoints missing
+         :endpoints by-endpoint
+         :errors errors}))))
 
 (defn- build-composite-workload
   [mode opts]
@@ -706,7 +691,7 @@
                            "seq" (str i)}}}))
        (fn [_ _]
          {:type :invoke :f :admin-movement-probe})])
-     :final-generator (gen/once {:type :invoke :f :composite-final-verify})
+     :final-generator (gen/each-node (gen/once {:type :invoke :f :composite-final-verify}))
      :checker (expansion-movement-composite-checker)}))
 
 (defn expansion-decommission-all-features-workload
