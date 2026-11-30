@@ -182,8 +182,8 @@
   layering in ascending precedence:
     1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
     2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
-    3. `:rustfs-env` (CLI `--rustfs-env K=V` overrides)
-    4. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)"
+    3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
+    4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
   [test node volumes bypass?]
   (let [rpc-secret (node-rpc-secret test node)
         base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
@@ -197,8 +197,8 @@
                    bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
     (-> base-env
         (apply-env-layer (:workload-db-env test))
-        (apply-env-layer (:rustfs-env test))
-        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a)))))
+        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+        (apply-env-layer (:rustfs-env test)))))
 
 (defn start-node!
   [test node]
@@ -297,9 +297,10 @@
      (info "Reconfiguring RustFS cluster env=" @env-atom "and restarting nodes" target-nodes)
      (c/on-nodes test' target-nodes
                  (fn [t n]
-                   (c/su
-                    (stop-node! t n)
-                    (start-node! t n))))
+                   (c/su (stop-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (start-node! t n))))
      (c/on-nodes test' target-nodes
                  (fn [t n]
                    (wait-ready! t n)))

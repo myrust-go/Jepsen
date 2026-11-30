@@ -263,4 +263,83 @@
       (is (= ["a1" "a2" "a3"] (:site-a plan)))
       (is (= ["b1" "b2" "b3"] (:site-b plan)))
       (is (= 18 (count (:drops plan))))
-      (is (nil? (rnem/site-wan-partition-plan {:topology :3x2 :nodes ["n1" "n2" "n3"] :s3-port 9000}))))))
+      (is (nil? (rnem/site-wan-partition-plan {:topology :3x2 :nodes ["n1" "n2" "n3"] :s3-port 9000})))))
+
+  (testing "silent-bitrot nemesis restricts targets to Site A on :dual-3x2 and caps corrupted drives below parity"
+    (let [dual-test {:topology :dual-3x2
+                     :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]
+                     :silent-bitrot-buckets ["bkt-bitrot-heal"]}
+          targeted (atom [])
+          sb (rnem/silent-bitrot-fault-nemesis)]
+      ;; On :dual-3x2, parity = 3 -> max concurrent corrupted drives per bucket = 2
+      (with-redefs [rand-int (constantly 0)
+                    rnem/snapshot-drive-files! (constantly {})
+                    rnem/inject-bitrot-on-node! (fn [_ node idx bkt]
+                                                  (swap! targeted conj [node idx])
+                                                  {:node node
+                                                   :dir (str "/var/lib/rustfs/data" idx "/" bkt)
+                                                   :part-flipped 1 :part-truncated 0 :xl-meta-corrupted 0
+                                                   :injected? true})]
+        (let [r1 (nemesis/invoke! sb dual-test {:f :inject-silent-bitrot})
+              r2 (nemesis/invoke! sb dual-test {:f :inject-silent-bitrot})
+              r3 (nemesis/invoke! sb dual-test {:f :inject-silent-bitrot})]
+          (is (true? (get-in r1 [:value :injected?])))
+          (is (true? (get-in r2 [:value :injected?])))
+          (is (false? (get-in r3 [:value :injected?])))
+          (is (true? (get-in r3 [:value :skipped?])))
+          (is (= :parity-cap-reached (get-in r3 [:value :reason])))
+          (is (= 2 (count @targeted)))
+          (is (every? #(clojure.string/starts-with? (first %) "a") @targeted))))))
+
+  (testing "site-wan-partition-nemesis blocks both --dport and --sport on INPUT and OUTPUT chains"
+    (let [dual-test {:topology :dual-3x2
+                     :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]
+                     :s3-port 9000}
+          scripts (atom [])
+          wan-p (rnem/site-wan-partition-nemesis)]
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                    c/exec (fn [_ _ script] (swap! scripts conj script) "")]
+        (nemesis/invoke! wan-p dual-test {:f :start-site-wan-partition})
+        (is (some #(and (clojure.string/includes? % "JEPSEN_SITE_WAN")
+                        (clojure.string/includes? % "JEPSEN_WAN_OUT")
+                        (clojure.string/includes? % "--dport 9000")
+                        (clojure.string/includes? % "--sport 9000"))
+                  @scripts))
+        (reset! scripts [])
+        (nemesis/invoke! wan-p dual-test {:f :stop-site-wan-partition})
+        (is (every? #(and (clojure.string/includes? % "iptables -D INPUT -j JEPSEN_SITE_WAN")
+                          (clojure.string/includes? % "iptables -D OUTPUT -j JEPSEN_WAN_OUT"))
+                    @scripts)))))
+
+  (testing "site-wan-clog-nemesis uses dedicated 77: handle, verifies filters, and cleans only its own qdisc"
+    (let [dual-test {:topology :dual-3x2
+                     :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]}
+          scripts (atom [])
+          clog (rnem/site-wan-clog-nemesis)]
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                    c/exec (fn [_ _ script] (swap! scripts conj script) "")]
+        (nemesis/invoke! clog dual-test {:f :start-site-wan-clog})
+        (is (every? #(and (clojure.string/includes? % "handle 77: prio")
+                          (clojure.string/includes? % "handle 773: netem")
+                          (clojure.string/includes? % "prio 49152")
+                          (not (clojure.string/includes? % "2>/dev/null || true;\n")))
+                    @scripts))
+        (reset! scripts [])
+        (nemesis/invoke! clog dual-test {:f :stop-site-wan-clog})
+        (is (every? #(and (clojure.string/includes? % "qdisc prio 77:")
+                          (clojure.string/includes? % "root handle 77:"))
+                    @scripts)))))
+
+  (testing "clock-jump nemesis does not shift clock backward on restore when forward date -s fails"
+    (let [test {:nodes ["n1"] :topology :3x2 :clock-jump-days 45}
+          restore-called? (atom false)
+          cj (rnem/clock-jump-nemesis)]
+      (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [& args]
+                             (if (= :date (first args))
+                               (throw (ex-info "date -s Operation not permitted" {}))
+                               (do (reset! restore-called? true) "")))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Operation not permitted"
+                              (nemesis/invoke! cj test {:f :jump-clock})))
+        (is (= [] (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))
+        (is (false? @restore-called?))))))

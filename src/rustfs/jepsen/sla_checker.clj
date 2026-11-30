@@ -192,6 +192,15 @@
        (pos? (+ (long (:queued src-delta 0))
                 (long (:executed src-delta 0))))))
 
+(defn- observed-phase-markers
+  [history]
+  (into #{}
+        (keep (fn [op]
+                (when (and (= :phase-marker (:f op))
+                           (#{:ok :info :invoke} (:type op)))
+                  (or (:phase op) (get-in op [:value :phase]))))
+              history)))
+
 (defn foreground-sla-checker
   "Jepsen checker enforcing Foreground SLA & Anti-Vacuity gates across phases.
 
@@ -199,6 +208,9 @@
     - `:sla-p99-ratio`          max `p99(:scanner-active) / p99(:baseline)` (default `1.20`)
     - `:sla-p99-ms`             optional absolute ceiling on `p99(:scanner-active)` in ms
     - `:sla-min-tput-ratio`     min `tput(:scanner-active) / tput(:baseline)` (default `0.92`)
+    - `:fault-max-error-rate`   max error rate during `:scanner-fault` (default `0.50`)
+    - `:fault-p99-ratio`        optional max `p99(:scanner-fault) / p99(:baseline)`
+    - `:fault-p99-ms`           optional absolute ceiling on `p99(:scanner-fault)` in ms
     - `:recovery-p99-ratio`     max `p99(:recovery) / p99(:baseline)` (default `1.25`)
     - `:min-objects-scanned`    anti-vacuity floor on active phase scanned objects (default `1`)
     - `:required-work-sources`  sources that must show positive delta during `:scanner-active`
@@ -212,6 +224,9 @@
        (let [cfg (merge {:sla-p99-ratio 1.20
                          :sla-p99-ms nil
                          :sla-min-tput-ratio 0.92
+                         :fault-max-error-rate 0.50
+                         :fault-p99-ratio nil
+                         :fault-p99-ms nil
                          :recovery-p99-ratio 1.25
                          :min-objects-scanned 1
                          :required-work-sources metrics/canonical-work-sources
@@ -219,17 +234,28 @@
                          :budget-burst-tolerance 1.25}
                         (select-keys (or test {})
                                      [:sla-p99-ratio :sla-p99-ms :sla-min-tput-ratio
+                                      :fault-max-error-rate :fault-p99-ratio :fault-p99-ms
                                       :recovery-p99-ratio :min-objects-scanned
                                       :required-work-sources :require-pacing-events?
-                                      :budget-burst-tolerance])
+                                      :budget-burst-tolerance
+                                      :require-fault-phase? :require-recovery?])
                         opts)
              phases (analyze-phase-ops history)
+             markers (observed-phase-markers history)
              telemetry (extract-phase-telemetry test history cfg)
              baseline (:baseline phases)
              active (:scanner-active phases)
+             fault-phase (:scanner-fault phases)
              recovery (:recovery phases)
-             active-tel (or (:scanner-active telemetry) (:default telemetry))
-             recovery-tel (:recovery telemetry)]
+             ;; Require explicit :scanner-active telemetry; never silently fall back to :default.
+             active-tel (:scanner-active telemetry)
+             recovery-tel (:recovery telemetry)
+             fault-present? (or (some? fault-phase)
+                                (contains? markers :scanner-fault)
+                                (true? (:require-fault-phase? cfg)))
+             recovery-present? (or (some? recovery)
+                                   (contains? markers :recovery)
+                                   (true? (:require-recovery? cfg)))]
          (if (or (nil? baseline) (zero? (:ok-ops baseline 0))
                  (nil? active) (zero? (:ok-ops active 0))
                  (nil? active-tel))
@@ -240,10 +266,11 @@
             :errors []}
            (let [base-p99 (double (get-in baseline [:latency-ms :p99] 0.0))
                  act-p99 (double (get-in active [:latency-ms :p99] 0.0))
-                 p99-ratio (if (pos? base-p99) (/ act-p99 base-p99) 1.0)
                  base-tput (double (:throughput-ops-s baseline 0.0))
                  act-tput (double (:throughput-ops-s active 0.0))
-                 tput-ratio (if (pos? base-tput) (/ act-tput base-tput) 1.0)
+                 invalid-baseline? (or (<= base-p99 0.0) (<= base-tput 0.0))
+                 p99-ratio (when (pos? base-p99) (/ act-p99 base-p99))
+                 tput-ratio (when (pos? base-tput) (/ act-tput base-tput))
                  scanned (long (:objects-scanned-delta active-tel 0))
                  ws-delta (:work-sources-delta active-tel {})
                  idle-sources (vec (remove #(work-source-active? (get ws-delta %))
@@ -256,14 +283,26 @@
                                                (long (get-in active-tel [:pacing-delta :yield-events] 0)))))
                  budget-ok? (not (false? (get-in active-tel [:disk-io-budget :within-budget?])))
                  budget-violations (vec (get-in active-tel [:disk-io-budget :violations] []))
+                 fault-p99 (when (and fault-phase (pos? (:ok-ops fault-phase 0)))
+                             (double (get-in fault-phase [:latency-ms :p99] 0.0)))
+                 fault-p99-ratio (when (and fault-p99 (pos? base-p99))
+                                   (/ fault-p99 base-p99))
+                 fault-tput-ratio (when (and fault-phase (pos? base-tput))
+                                    (/ (double (:throughput-ops-s fault-phase 0.0)) base-tput))
                  rec-p99 (when (and recovery (pos? (:ok-ops recovery 0)))
                            (double (get-in recovery [:latency-ms :p99] 0.0)))
                  rec-p99-ratio (when (and rec-p99 (pos? base-p99))
                                  (/ rec-p99 base-p99))
                  rec-concurrency (or (get-in recovery-tel [:concurrency-limit :last])
-                                     (get-in recovery-tel [:concurrency-limit :max]))
+                                     (get-in recovery-tel [:concurrency-limit :min]))
                  errors
                  (cond-> []
+                   ;; 0. Baseline Validity Gate
+                   invalid-baseline?
+                   (conj {:type :invalid-zero-baseline
+                          :baseline-p99-ms base-p99
+                          :baseline-tput base-tput})
+
                    ;; 1. Anti-Vacuity Gate
                    vacuous?
                    (conj {:type :vacuous-idle-scanner
@@ -272,7 +311,7 @@
                           :idle-sources idle-sources})
 
                    ;; 2. Steady-State Foreground SLA Gates
-                   (> p99-ratio (double (:sla-p99-ratio cfg)))
+                   (and p99-ratio (> p99-ratio (double (:sla-p99-ratio cfg))))
                    (conj {:type :p99-ratio-breach
                           :baseline-p99-ms base-p99
                           :active-p99-ms act-p99
@@ -285,7 +324,7 @@
                           :active-p99-ms act-p99
                           :limit-ms (:sla-p99-ms cfg)})
 
-                   (< tput-ratio (double (:sla-min-tput-ratio cfg)))
+                   (and tput-ratio (< tput-ratio (double (:sla-min-tput-ratio cfg))))
                    (conj {:type :throughput-collapse
                           :baseline-tput base-tput
                           :active-tput act-tput
@@ -311,7 +350,51 @@
                    (conj {:type :scanner-pacing-not-engaged
                           :pacing-delta (:pacing-delta active-tel)})
 
+                   ;; 3b. Phase 3 (:scanner-fault) Liveness & Bounded-Degradation Gate
+                   (and fault-present?
+                        (or (nil? fault-phase)
+                            (<= (long (:total-ops fault-phase 0)) 0)
+                            (and (not (:fault-allow-zero-ok? cfg))
+                                 (<= (long (:ok-ops fault-phase 0)) 0))))
+                   (conj {:type :scanner-fault-phase-hung
+                          :phase :scanner-fault
+                          :total-ops (:total-ops fault-phase 0)
+                          :ok-ops (:ok-ops fault-phase 0)})
+
+                   (and fault-phase
+                        (number? (:fault-max-error-rate cfg))
+                        (> (double (:error-rate fault-phase 0.0))
+                           (double (:fault-max-error-rate cfg))))
+                   (conj {:type :scanner-fault-error-rate-breach
+                          :phase :scanner-fault
+                          :error-rate (:error-rate fault-phase)
+                          :max-error-rate (:fault-max-error-rate cfg)})
+
+                   (and fault-p99-ratio
+                        (number? (:fault-p99-ratio cfg))
+                        (> fault-p99-ratio (double (:fault-p99-ratio cfg))))
+                   (conj {:type :scanner-fault-p99-breach
+                          :baseline-p99-ms base-p99
+                          :fault-p99-ms fault-p99
+                          :ratio fault-p99-ratio
+                          :limit (:fault-p99-ratio cfg)})
+
+                   (and fault-p99
+                        (number? (:fault-p99-ms cfg))
+                        (> fault-p99 (double (:fault-p99-ms cfg))))
+                   (conj {:type :scanner-fault-p99-absolute-breach
+                          :fault-p99-ms fault-p99
+                          :limit-ms (:fault-p99-ms cfg)})
+
                    ;; 4. Post-Fault Recovery SLA & Concurrency Gate
+                   (and recovery-present?
+                        (or (nil? recovery)
+                            (<= (long (:ok-ops recovery 0)) 0)))
+                   (conj {:type :recovery-no-ok-ops
+                          :phase :recovery
+                          :total-ops (:total-ops recovery 0)
+                          :ok-ops (:ok-ops recovery 0)})
+
                    (and rec-p99-ratio (> rec-p99-ratio (double (:recovery-p99-ratio cfg))))
                    (conj {:type :recovery-p99-breach
                           :baseline-p99-ms base-p99
@@ -324,18 +407,24 @@
                           :phase :recovery
                           :error-rate (:error-rate recovery)})
 
-                   (and (number? rec-concurrency) (<= (long rec-concurrency) 1))
+                   (and (or recovery-present? (some? recovery-tel))
+                        (not (and (number? rec-concurrency)
+                                  (> (long rec-concurrency) 1))))
                    (conj {:type :scanner-concurrency-not-recovered
                           :concurrency-limit rec-concurrency}))
                  primary-reason (cond
+                                  invalid-baseline? :invalid-zero-baseline
                                   vacuous? :vacuous-idle-scanner
                                   (seq errors) (:type (first errors))
                                   :else :sla-passed)]
              {:valid? (empty? errors)
               :reason primary-reason
               :phases phases
-              :ratios (cond-> {:p99-ratio p99-ratio
-                               :tput-ratio tput-ratio}
+              :ratios (cond-> {}
+                        p99-ratio (assoc :p99-ratio p99-ratio)
+                        tput-ratio (assoc :tput-ratio tput-ratio)
+                        fault-p99-ratio (assoc :fault-p99-ratio fault-p99-ratio)
+                        fault-tput-ratio (assoc :fault-tput-ratio fault-tput-ratio)
                         rec-p99-ratio (assoc :recovery-p99-ratio rec-p99-ratio))
               :telemetry telemetry
               :errors errors})))))))

@@ -487,13 +487,19 @@
      :scanner-disk-io-budget-waits (or (metric-sum samples "rustfs_scanner_disk_io_budget_waits_total")
                                        0.0)}))
 
+(def extract-mrf-pending-count
+  "Extract cluster MRF pending/queued count from RustFS `/v4/heal/mrf/cluster`
+  `Observation` (`nodes[].reply.summary` and `snapshot.responsibilities`).
+  Returns `nil` when unreachable."
+  admin/extract-mrf-pending-count)
+
 (defn collect-node-telemetry
   "Collect a structured telemetry snapshot from one RustFS `node`, scraping:
     - `/rustfs/admin/v3/scanner/status`
     - `/rustfs/admin/v3/datausageinfo`
     - `/rustfs/admin/v4/heal/mrf/cluster`
     - `/rustfs/admin/v3/replicationmetrics`
-    - `/rustfs/admin/v3/replication/mrf`
+    - `/rustfs/admin/v3/replication/mrf?bucket=<bucket>&aggregate=true`
     - `/rustfs/admin/v3/site-replication/status`
     - Prometheus metrics endpoint (`(:metrics-path test \"/metrics\")`)."
   [http test node]
@@ -504,11 +510,33 @@
                 :secret-key (:secret-key test)
                 :timeout-ms (:telemetry-timeout-ms test 4000)}
         bucket (or (:telemetry-bucket test) (:bucket test "jepsen"))
+        repl-buckets (vec (distinct (remove str/blank?
+                                            (or (seq (:telemetry-replication-buckets test))
+                                                [bucket]))))
         scan-r (safe-admin-json #(admin/scanner-status! common))
         usage-r (safe-admin-json #(admin/data-usage! common))
         mrf-r (safe-admin-json #(admin/mrf-status! common))
         repl-metrics-r (safe-admin-json #(admin/get-replication-metrics! (assoc common :bucket bucket)))
-        repl-mrf-r (safe-admin-json #(admin/replication-mrf! common))
+        repl-mrf-results (mapv (fn [b]
+                                 (try
+                                   (let [r (admin/replication-mrf! (assoc common :bucket b :aggregate? true))
+                                         counts (admin/parse-replication-mrf-counts r)]
+                                     {:bucket b
+                                      :status (:status r)
+                                      :ok? (some? counts)
+                                      :counts counts
+                                      :json (admin/response-json r)})
+                                   (catch Throwable e
+                                     {:bucket b :status 0 :ok? false :error (.getMessage e)})))
+                               repl-buckets)
+        repl-mrf-summary (when (and (seq repl-mrf-results) (every? :ok? repl-mrf-results))
+                           (reduce (fn [acc {:keys [counts]}]
+                                     {:pending (+ (:pending acc) (long (:pending counts 0)))
+                                      :queued  (+ (:queued acc)  (long (:queued counts 0)))
+                                      :failed  (+ (:failed acc)  (long (:failed counts 0)))
+                                      :total   (+ (:total acc)   (long (:total counts 0)))})
+                                   {:pending 0 :queued 0 :failed 0 :total 0}
+                                   repl-mrf-results))
         site-repl-r (safe-admin-json #(admin/site-replication-status! common))
         prom-r (try
                  (let [r (admin/scrape-prometheus-metrics
@@ -531,8 +559,10 @@
      :scanner-status (:status scan-r)
      :data-usage (when (:ok? usage-r) (:json usage-r))
      :mrf (when (:ok? mrf-r) (:json mrf-r))
+     :mrf-pending (when (:ok? mrf-r) (admin/extract-mrf-pending-count (:json mrf-r)))
      :replication-metrics (when (:ok? repl-metrics-r) (:json repl-metrics-r))
-     :replication-mrf (when (:ok? repl-mrf-r) (:json repl-mrf-r))
+     :replication-mrf repl-mrf-summary
+     :replication-mrf-status (:status (first repl-mrf-results))
      :site-replication (when (:ok? site-repl-r) (:json site-repl-r))
      :prometheus prom-r}))
 
@@ -545,59 +575,85 @@
    :skipped  (+ (long (:skipped a 0))  (long (:skipped b 0)))
    :missed   (+ (long (:missed a 0))   (long (:missed b 0)))})
 
+(defn- scope-site-a-node-snaps
+  "When a node snapshot map contains both Site A (`a*`) and Site B (`b*`) nodes
+  (e.g. `:dual-3x2`), restrict scanner aggregation/deltas to Site A nodes unless
+  `include-site-b?` is true so idle Site B counters do not dilute Site A checks."
+  ([node-snaps]
+   (scope-site-a-node-snaps node-snaps false))
+  ([node-snaps include-site-b?]
+   (if (or include-site-b? (not (map? node-snaps)))
+     node-snaps
+     (let [ks (keys node-snaps)
+           has-a? (some #(= :site-a (topo/node-site %)) ks)
+           has-b? (some #(= :site-b (topo/node-site %)) ks)]
+       (if (and has-a? has-b?)
+         (into (sorted-map) (filter (fn [[k _]] (= :site-a (topo/node-site k))) node-snaps))
+         node-snaps)))))
+
 (defn aggregate-node-snapshots
   "Aggregate per-node telemetry snapshots into a single cluster-level summary."
-  [node-snaps]
-  (let [scanners (keep :scanner (vals node-snaps))
-        work-sources (reduce (fn [acc sc]
-                               (reduce (fn [m src]
-                                         (update m src add-work-counters
-                                                 (get-in sc [:work-sources src] zero-work-counters)))
-                                       acc
-                                       canonical-work-sources))
-                             (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources)
-                             scanners)
-        objects-scanned (reduce + 0 (map #(long (:objects-scanned % 0)) scanners))
-        pacing-events (reduce (fn [acc sc]
-                                (let [pe (:pacing-events sc)]
-                                  {:throttle-sleep-events (+ (:throttle-sleep-events acc)
-                                                             (long (:throttle-sleep-events pe 0)))
-                                   :disk-io-budget-wait-events (+ (:disk-io-budget-wait-events acc)
-                                                                  (long (:disk-io-budget-wait-events pe 0)))
-                                   :yield-events (+ (:yield-events acc)
-                                                    (long (:yield-events pe 0)))
-                                   :disk-io-budget-wait-millis (+ (:disk-io-budget-wait-millis acc)
-                                                                  (long (:disk-io-budget-wait-millis pe 0)))}))
-                              {:throttle-sleep-events 0
-                               :disk-io-budget-wait-events 0
-                               :yield-events 0
-                               :disk-io-budget-wait-millis 0}
+  ([node-snaps]
+   (aggregate-node-snapshots node-snaps false))
+  ([node-snaps include-site-b?]
+   (let [scoped (scope-site-a-node-snaps node-snaps include-site-b?)
+         scanners (keep :scanner (vals scoped))
+         work-sources (reduce (fn [acc sc]
+                                (reduce (fn [m src]
+                                          (update m src add-work-counters
+                                                  (get-in sc [:work-sources src] zero-work-counters)))
+                                        acc
+                                        canonical-work-sources))
+                              (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources)
                               scanners)
-        disk-budgets (vec (for [[node-id snap] node-snaps
-                                d (get-in snap [:scanner :disk-io-budget])]
-                            (assoc d :node node-id)))
-        concurrencies (vec (keep :concurrency-limit scanners))
-        rss-vals (vec (keep #(get-in % [:prometheus :summary :process-rss-bytes]) (vals node-snaps)))
-        cpu-vals (vec (keep #(get-in % [:prometheus :summary :process-cpu-seconds]) (vals node-snaps)))]
-    {:responding-nodes (count scanners)
-     :objects-scanned objects-scanned
-     :work-sources work-sources
-     :pacing-events pacing-events
-     :disk-io-budget disk-budgets
-     :concurrency-limit (when (seq concurrencies)
-                          {:min (apply min concurrencies)
-                           :max (apply max concurrencies)})
-     :total-rss-bytes (when (seq rss-vals) (reduce + 0.0 rss-vals))
-     :total-cpu-seconds (when (seq cpu-vals) (reduce + 0.0 cpu-vals))}))
+         objects-scanned (reduce + 0 (map #(long (:objects-scanned % 0)) scanners))
+         pacing-events (reduce (fn [acc sc]
+                                 (let [pe (:pacing-events sc)]
+                                   {:throttle-sleep-events (+ (:throttle-sleep-events acc)
+                                                              (long (:throttle-sleep-events pe 0)))
+                                    :disk-io-budget-wait-events (+ (:disk-io-budget-wait-events acc)
+                                                                   (long (:disk-io-budget-wait-events pe 0)))
+                                    :yield-events (+ (:yield-events acc)
+                                                     (long (:yield-events pe 0)))
+                                    :disk-io-budget-wait-millis (+ (:disk-io-budget-wait-millis acc)
+                                                                   (long (:disk-io-budget-wait-millis pe 0)))}))
+                               {:throttle-sleep-events 0
+                                :disk-io-budget-wait-events 0
+                                :yield-events 0
+                                :disk-io-budget-wait-millis 0}
+                               scanners)
+         disk-budgets (vec (for [[node-id snap] scoped
+                                 d (get-in snap [:scanner :disk-io-budget])]
+                             (assoc d :node node-id)))
+         concurrencies (vec (keep :concurrency-limit scanners))
+         rss-vals (vec (keep #(get-in % [:prometheus :summary :process-rss-bytes]) (vals scoped)))
+         cpu-vals (vec (keep #(get-in % [:prometheus :summary :process-cpu-seconds]) (vals scoped)))]
+     {:responding-nodes (count scanners)
+      :objects-scanned objects-scanned
+      :work-sources work-sources
+      :pacing-events pacing-events
+      :disk-io-budget disk-budgets
+      :concurrency-limit (when (seq concurrencies)
+                           {:min (apply min concurrencies)
+                            :max (apply max concurrencies)})
+      :total-rss-bytes (when (seq rss-vals) (reduce + 0.0 rss-vals))
+      :total-cpu-seconds (when (seq cpu-vals) (reduce + 0.0 cpu-vals))})))
 
 (defn collect-cluster-telemetry
-  "Concurrently scrape all active cluster nodes and return a cluster telemetry snapshot."
+  "Concurrently scrape active cluster nodes (scoped to Site A on `:dual-3x2` by
+  default unless `:nodes` or `:telemetry-include-site-b?` is specified) and
+  return a cluster telemetry snapshot."
   ([test]
    (collect-cluster-telemetry test {}))
-  ([test {:keys [phase nodes http]}]
+  ([test {:keys [phase nodes http include-site-b?]}]
    (let [own-http? (nil? http)
+         inc-b? (boolean (or include-site-b? (:telemetry-include-site-b? test)))
          client (or http (admin/make-http-client (:telemetry-timeout-ms test 4000)))
-         target-nodes (vec (or (seq nodes) (rdb/active-cluster-nodes test) (:nodes test)))]
+         active-or-all (or (seq (rdb/active-cluster-nodes test)) (:nodes test))
+         default-nodes (if (and (topo/dual-site? test) (not inc-b?))
+                         (topo/site-a-nodes (assoc test :nodes active-or-all))
+                         active-or-all)
+         target-nodes (vec (or (seq nodes) default-nodes))]
      (try
        (let [results (doall (pmap (fn [n]
                                     [(topo/node-name n) (collect-node-telemetry client test n)])
@@ -605,8 +661,9 @@
              node-map (into (sorted-map) results)]
          {:timestamp-ms (System/currentTimeMillis)
           :phase phase
+          :site (when (and (topo/dual-site? test) (not inc-b?)) :site-a)
           :nodes node-map
-          :aggregate (aggregate-node-snapshots node-map)})
+          :aggregate (aggregate-node-snapshots node-map inc-b?)})
        (finally
          (when own-http?
            (admin/close-http-client! client)))))))
@@ -680,82 +737,139 @@
     @(:samples sampler)))
 
 ;; ---------------------------------------------------------------------------
-;; Per-Phase Telemetry Delta Summary
+;; Per-Phase Telemetry Delta Summary (Per-Node Monotonic Series)
 ;; ---------------------------------------------------------------------------
 
-(defn- pos-delta
+(defn- monotonic-delta
+  "Compute monotonic counter delta across two consecutive valid observations on
+  the SAME node:
+    - `cur >= prev` -> `cur - prev` (handles normal ticks & missed scrapes without phantom spikes)
+    - `cur < prev`  -> `(max 0 cur)` (process restarted and reset in-memory counter to 0)."
   [prev cur]
-  (max 0 (- (long (or cur 0)) (long (or prev 0)))))
+  (let [p (long (or prev 0))
+        c (long (or cur 0))]
+    (if (>= c p)
+      (- c p)
+      (max 0 c))))
 
-(defn- pos-double-delta
+(defn- monotonic-double-delta
   [prev cur]
-  (max 0.0 (- (double (or cur 0.0)) (double (or prev 0.0)))))
+  (let [p (double (or prev 0.0))
+        c (double (or cur 0.0))]
+    (if (>= c p)
+      (- c p)
+      (max 0.0 c))))
 
-(defn- snapshot-aggregate
-  [snap]
-  (or (:aggregate snap)
-      (when (map? (:nodes snap)) (aggregate-node-snapshots (:nodes snap)))
-      snap))
+(defn- empty-work-sources-map
+  []
+  (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources))
 
-(defn- accumulate-work-deltas
-  [aggs]
-  (reduce (fn [acc [prev cur]]
-            (reduce (fn [m src]
-                      (let [p (get-in prev [:work-sources src] zero-work-counters)
-                            c (get-in cur [:work-sources src] zero-work-counters)]
-                        (update m src
-                                (fn [d]
-                                  {:checked  (+ (:checked d)  (pos-delta (:checked p)  (:checked c)))
-                                   :queued   (+ (:queued d)   (pos-delta (:queued p)   (:queued c)))
-                                   :executed (+ (:executed d) (pos-delta (:executed p) (:executed c)))
-                                   :failed   (+ (:failed d)   (pos-delta (:failed p)   (:failed c)))
-                                   :skipped  (+ (:skipped d)  (pos-delta (:skipped p)  (:skipped c)))
-                                   :missed   (+ (:missed d)   (pos-delta (:missed p)   (:missed c)))}))))
-                    acc
-                    canonical-work-sources))
-          (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources)
-          (partition 2 1 aggs)))
+(defn- snapshot-scoped-nodes
+  "Resolve a per-node snapshot map from `snap`, scoping dual-site maps to Site A
+  by default and supporting synthetic aggregate-only maps in unit tests."
+  [snap include-site-b?]
+  (cond
+    (map? (:nodes snap))
+    (scope-site-a-node-snaps (:nodes snap) include-site-b?)
 
-(defn- disk-budget-summary
-  [aggs duration-s burst-tolerance]
-  (let [by-disk (reduce (fn [acc [prev cur]]
-                          (let [prev-map (into {} (map (fn [d] [[(:node d) (:disk d)] d]))
-                                               (:disk-io-budget prev))]
-                            (reduce (fn [m d]
-                                      (let [k [(:node d) (:disk d)]
-                                            pd (get prev-map k)
-                                            dops (if pd (pos-delta (:charged-ops pd) (:charged-ops d)) 0)
-                                            dbytes (if pd (pos-delta (:charged-bytes pd) (:charged-bytes d)) 0)
-                                            dwaits (if pd (pos-delta (:wait-events pd) (:wait-events d)) 0)]
-                                        (update m k
-                                                (fn [existing]
-                                                  {:node (:node d)
-                                                   :disk (:disk d)
-                                                   :media (:media d)
-                                                   :iops-limit (:iops d)
-                                                   :bytes-per-sec-limit (:bytes-per-sec d)
-                                                   :charged-ops-delta (+ (:charged-ops-delta existing 0) dops)
-                                                   :charged-bytes-delta (+ (:charged-bytes-delta existing 0) dbytes)
-                                                   :wait-events-delta (+ (:wait-events-delta existing 0) dwaits)}))))
-                                    acc
-                                    (:disk-io-budget cur))))
-                        {}
-                        (partition 2 1 aggs))
-        eff-dur (max 1.0 (double duration-s))
-        disks (mapv (fn [entry]
-                      (let [actual-iops (/ (double (:charged-ops-delta entry)) eff-dur)
-                            actual-bps (/ (double (:charged-bytes-delta entry)) eff-dur)
-                            iops-lim (:iops-limit entry)
-                            bps-lim (:bytes-per-sec-limit entry)
+    (and (map? (:aggregate snap))
+         (or (contains? (:aggregate snap) :work-sources)
+             (contains? (:aggregate snap) :objects-scanned)))
+    (let [agg (:aggregate snap)]
+      {"cluster" {:timestamp-ms (:timestamp-ms snap 0)
+                  :node "cluster"
+                  :scanner {:objects-scanned (:objects-scanned agg 0)
+                            :work-sources (:work-sources agg (empty-work-sources-map))
+                            :pacing-events (:pacing-events agg {})
+                            :disk-io-budget (:disk-io-budget agg [])
+                            :concurrency-limit (get-in agg [:concurrency-limit :min])}
+                  :prometheus (when (or (:total-rss-bytes agg) (:total-cpu-seconds agg))
+                                {:ok? true
+                                 :summary {:process-rss-bytes (:total-rss-bytes agg)
+                                           :process-cpu-seconds (:total-cpu-seconds agg)}})}})
+
+    (and (map? snap)
+         (or (contains? snap :work-sources)
+             (contains? snap :objects-scanned)))
+    {"cluster" {:timestamp-ms (:timestamp-ms snap 0)
+                :node "cluster"
+                :scanner {:objects-scanned (:objects-scanned snap 0)
+                          :work-sources (:work-sources snap (empty-work-sources-map))
+                          :pacing-events (:pacing-events snap {})
+                          :disk-io-budget (:disk-io-budget snap [])
+                          :concurrency-limit (or (get-in snap [:concurrency-limit :min])
+                                                 (when (number? (:concurrency-limit snap))
+                                                   (:concurrency-limit snap)))}}}
+
+    :else {}))
+
+(defn- node-work-sources-delta
+  [node-scanners]
+  (if (< (count node-scanners) 2)
+    (empty-work-sources-map)
+    (reduce (fn [acc [prev cur]]
+              (reduce (fn [m src]
+                        (let [p (get-in prev [:work-sources src] zero-work-counters)
+                              c (get-in cur [:work-sources src] zero-work-counters)]
+                          (update m src
+                                  (fn [d]
+                                    {:checked  (+ (:checked d)  (monotonic-delta (:checked p)  (:checked c)))
+                                     :queued   (+ (:queued d)   (monotonic-delta (:queued p)   (:queued c)))
+                                     :executed (+ (:executed d) (monotonic-delta (:executed p) (:executed c)))
+                                     :failed   (+ (:failed d)   (monotonic-delta (:failed p)   (:failed c)))
+                                     :skipped  (+ (:skipped d)  (monotonic-delta (:skipped p)  (:skipped c)))
+                                     :missed   (+ (:missed d)   (monotonic-delta (:missed p)   (:missed c)))}))))
+                      acc
+                      canonical-work-sources))
+            (empty-work-sources-map)
+            (partition 2 1 node-scanners))))
+
+(defn- per-node-disk-budget-summary
+  [normalized-snaps phase-duration-s burst-tolerance]
+  (let [series-by-disk
+        (reduce (fn [acc {:keys [ts nodes]}]
+                  (reduce-kv (fn [m node-id node-snap]
+                               (if-let [sc (:scanner node-snap)]
+                                 (reduce (fn [m2 d]
+                                           (let [k [node-id (:disk d)]]
+                                             (update m2 k (fnil conj []) (assoc d :node node-id :ts ts))))
+                                         m
+                                         (:disk-io-budget sc))
+                                 m))
+                             acc
+                             nodes))
+                (sorted-map)
+                normalized-snaps)
+        disks (mapv (fn [[_ ds]]
+                      (let [latest (last ds)
+                            pairs (partition 2 1 ds)
+                            dops (reduce + 0 (map (fn [[p c]] (monotonic-delta (:charged-ops p) (:charged-ops c))) pairs))
+                            dbytes (reduce + 0 (map (fn [[p c]] (monotonic-delta (:charged-bytes p) (:charged-bytes c))) pairs))
+                            dwaits (reduce + 0 (map (fn [[p c]] (monotonic-delta (:wait-events p) (:wait-events c))) pairs))
+                            span-s (/ (double (max 0 (- (long (:ts (last ds) 0))
+                                                        (long (:ts (first ds) 0)))))
+                                      1000.0)
+                            eff-dur (max 1.0 (if (pos? span-s) span-s (double phase-duration-s)))
+                            actual-iops (/ (double dops) eff-dur)
+                            actual-bps (/ (double dbytes) eff-dur)
+                            iops-lim (:iops latest)
+                            bps-lim (:bytes-per-sec latest)
                             iops-ok? (or (nil? iops-lim)
                                          (<= actual-iops (* (double iops-lim) burst-tolerance)))
                             bps-ok? (or (nil? bps-lim)
                                         (<= actual-bps (* (double bps-lim) burst-tolerance)))]
-                        (assoc entry
-                               :actual-iops actual-iops
-                               :actual-bytes-per-sec actual-bps
-                               :within-budget? (and iops-ok? bps-ok?))))
-                    (vals by-disk))
+                        {:node (:node latest)
+                         :disk (:disk latest)
+                         :media (:media latest)
+                         :iops-limit iops-lim
+                         :bytes-per-sec-limit bps-lim
+                         :charged-ops-delta dops
+                         :charged-bytes-delta dbytes
+                         :wait-events-delta dwaits
+                         :actual-iops actual-iops
+                         :actual-bytes-per-sec actual-bps
+                         :within-budget? (and iops-ok? bps-ok?)}))
+                    series-by-disk)
         violations (vec (remove :within-budget? disks))]
     {:disks disks
      :within-budget? (empty? violations)
@@ -766,9 +880,14 @@
   pacing/budget waits, per-disk I/O budget adherence, scanner concurrency limits,
   and process RSS/CPU metrics.
 
-  Accepts either:
-    - `(telemetry-delta-summary samples)` or `(telemetry-delta-summary samples opts)`
-    - `(telemetry-delta-summary start-snap end-snap)`"
+  Monotonic counter deltas are computed **per-node across consecutive valid
+  samples for that node** (ignoring transient scrape dropouts so missed ticks
+  never fabricate lifetime counter spikes, and handling counter resets on node
+  restart cleanly), then summed across Site A nodes.
+
+  When `(<= (count valid-samples) 1)`, returns zero deltas and
+  `:insufficient-samples? true` rather than treating cumulative lifetime counters
+  from a single snapshot as a phase delta."
   ([samples]
    (telemetry-delta-summary samples {}))
   ([arg1 arg2]
@@ -776,68 +895,104 @@
                           [[arg1 arg2] {}]
                           [(vec arg1) (if (map? arg2) arg2 {})])
          burst-tolerance (double (:budget-burst-tolerance opts 1.25))
+         include-site-b? (boolean (:include-site-b? opts false))
          ordered (vec (sort-by #(long (:timestamp-ms % 0)) samples))
-         n (count ordered)]
-     (if (zero? n)
-       {:sample-count 0
-        :duration-ms 0
-        :duration-s 0.0
-        :objects-scanned-delta 0
-        :work-sources-delta (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources)
-        :pacing-delta {:throttle-sleep-events 0
-                       :disk-io-budget-wait-events 0
-                       :yield-events 0
-                       :total-pacing-events 0}
-        :disk-io-budget {:disks [] :within-budget? true :violations []}
-        :concurrency-limit nil
-        :resource {:peak-rss-bytes nil :rss-delta-bytes nil :cpu-seconds-delta nil}}
-       (let [aggs (mapv snapshot-aggregate ordered)
-             first-ts (long (:timestamp-ms (first ordered) 0))
-             last-ts (long (:timestamp-ms (last ordered) first-ts))
+         n (count ordered)
+         normalized (mapv (fn [snap]
+                            (let [ts (long (:timestamp-ms snap 0))
+                                  nodes (snapshot-scoped-nodes snap include-site-b?)
+                                  agg (aggregate-node-snapshots nodes true)]
+                              {:ts ts :nodes nodes :agg agg}))
+                          ordered)
+         valid-samples (vec (filter #(pos? (long (get-in % [:agg :responding-nodes] 0))) normalized))
+         valid-n (count valid-samples)
+         aggs (mapv :agg valid-samples)
+         c-mins (keep #(get-in % [:concurrency-limit :min]) aggs)
+         c-maxs (keep #(get-in % [:concurrency-limit :max]) aggs)
+         last-c (when (seq aggs) (get-in (last aggs) [:concurrency-limit :min]))
+         rss-vals (keep :total-rss-bytes aggs)]
+     (if (<= valid-n 1)
+       (let [first-ts (if (pos? n) (long (:ts (first normalized) 0)) 0)
+             last-ts (if (pos? n) (long (:ts (last normalized) first-ts)) 0)
+             dur-ms (max 0 (- last-ts first-ts))]
+         {:sample-count n
+          :valid-sample-count valid-n
+          :insufficient-samples? true
+          :duration-ms dur-ms
+          :duration-s (/ (double dur-ms) 1000.0)
+          :objects-scanned-delta 0
+          :work-sources-delta (empty-work-sources-map)
+          :pacing-delta {:throttle-sleep-events 0
+                         :disk-io-budget-wait-events 0
+                         :yield-events 0
+                         :total-pacing-events 0}
+          :disk-io-budget {:disks []
+                           :within-budget? false
+                           :insufficient-samples? true
+                           :violations [{:reason :insufficient-samples
+                                         :valid-sample-count valid-n}]}
+          :concurrency-limit (when (seq c-mins)
+                               {:min (apply min c-mins)
+                                :max (apply max c-maxs)
+                                :last last-c})
+          :resource {:peak-rss-bytes (when (seq rss-vals) (apply max rss-vals))
+                     :rss-delta-bytes nil
+                     :cpu-seconds-delta nil}})
+       (let [first-ts (long (:ts (first valid-samples) 0))
+             last-ts (long (:ts (last valid-samples) first-ts))
              dur-ms (max 0 (- last-ts first-ts))
              dur-s (/ (double dur-ms) 1000.0)
-             pairs (partition 2 1 aggs)
-             obj-delta (if (= n 1)
-                         (long (:objects-scanned (first aggs) 0))
-                         (reduce + 0 (map (fn [[p c]]
-                                            (pos-delta (:objects-scanned p) (:objects-scanned c)))
-                                          pairs)))
-             ws-delta (if (= n 1)
-                        (merge (into {} (map (fn [s] [s zero-work-counters])) canonical-work-sources)
-                               (:work-sources (first aggs)))
-                        (accumulate-work-deltas aggs))
-             pacing-delta (if (= n 1)
-                            (let [pe (:pacing-events (first aggs))
-                                  t (long (:throttle-sleep-events pe 0))
-                                  w (long (:disk-io-budget-wait-events pe 0))
-                                  y (long (:yield-events pe 0))]
-                              {:throttle-sleep-events t
-                               :disk-io-budget-wait-events w
-                               :yield-events y
-                               :total-pacing-events (+ t w y)})
-                            (let [t (reduce + 0 (map (fn [[p c]]
-                                                       (pos-delta (get-in p [:pacing-events :throttle-sleep-events])
-                                                                  (get-in c [:pacing-events :throttle-sleep-events])))
-                                                     pairs))
-                                  w (reduce + 0 (map (fn [[p c]]
-                                                       (pos-delta (get-in p [:pacing-events :disk-io-budget-wait-events])
-                                                                  (get-in c [:pacing-events :disk-io-budget-wait-events])))
-                                                     pairs))
-                                  y (reduce + 0 (map (fn [[p c]]
-                                                       (pos-delta (get-in p [:pacing-events :yield-events])
-                                                                  (get-in c [:pacing-events :yield-events])))
-                                                     pairs))]
-                              {:throttle-sleep-events t
-                               :disk-io-budget-wait-events w
-                               :yield-events y
-                               :total-pacing-events (+ t w y)}))
-             budget (disk-budget-summary aggs dur-s burst-tolerance)
-             c-mins (keep #(get-in % [:concurrency-limit :min]) aggs)
-             c-maxs (keep #(get-in % [:concurrency-limit :max]) aggs)
-             last-c (get-in (last aggs) [:concurrency-limit :min])
-             rss-vals (keep :total-rss-bytes aggs)
-             cpu-vals (keep :total-cpu-seconds aggs)]
+             node-ids (vec (distinct (mapcat #(keys (:nodes %)) valid-samples)))
+             per-node-scanners (into {}
+                                     (map (fn [nid]
+                                            [nid (vec (keep #(get-in % [:nodes nid :scanner]) valid-samples))])
+                                          node-ids))
+             obj-delta (reduce + 0
+                               (for [[_ scs] per-node-scanners
+                                     :when (>= (count scs) 2)
+                                     [p c] (partition 2 1 scs)]
+                                 (monotonic-delta (:objects-scanned p) (:objects-scanned c))))
+             ws-delta (reduce (fn [acc [_ scs]]
+                                (let [nd (node-work-sources-delta scs)]
+                                  (reduce (fn [m src]
+                                            (update m src add-work-counters (get nd src zero-work-counters)))
+                                          acc
+                                          canonical-work-sources)))
+                              (empty-work-sources-map)
+                              per-node-scanners)
+             pacing-delta (let [t (reduce + 0
+                                          (for [[_ scs] per-node-scanners
+                                                :when (>= (count scs) 2)
+                                                [p c] (partition 2 1 scs)]
+                                            (monotonic-delta (get-in p [:pacing-events :throttle-sleep-events])
+                                                             (get-in c [:pacing-events :throttle-sleep-events]))))
+                                w (reduce + 0
+                                          (for [[_ scs] per-node-scanners
+                                                :when (>= (count scs) 2)
+                                                [p c] (partition 2 1 scs)]
+                                            (monotonic-delta (get-in p [:pacing-events :disk-io-budget-wait-events])
+                                                             (get-in c [:pacing-events :disk-io-budget-wait-events]))))
+                                y (reduce + 0
+                                          (for [[_ scs] per-node-scanners
+                                                :when (>= (count scs) 2)
+                                                [p c] (partition 2 1 scs)]
+                                            (monotonic-delta (get-in p [:pacing-events :yield-events])
+                                                             (get-in c [:pacing-events :yield-events]))))]
+                            {:throttle-sleep-events t
+                             :disk-io-budget-wait-events w
+                             :yield-events y
+                             :total-pacing-events (+ t w y)})
+             budget (per-node-disk-budget-summary valid-samples dur-s burst-tolerance)
+             per-node-cpus (keep (fn [nid]
+                                   (let [cs (vec (keep #(get-in % [:nodes nid :prometheus :summary :process-cpu-seconds])
+                                                       valid-samples))]
+                                     (when (>= (count cs) 2)
+                                       (reduce + 0.0 (map (fn [[p c]] (monotonic-double-delta p c))
+                                                          (partition 2 1 cs))))))
+                                 node-ids)]
          {:sample-count n
+          :valid-sample-count valid-n
+          :insufficient-samples? false
           :duration-ms dur-ms
           :duration-s dur-s
           :objects-scanned-delta obj-delta
@@ -851,7 +1006,5 @@
           :resource {:peak-rss-bytes (when (seq rss-vals) (apply max rss-vals))
                      :rss-delta-bytes (when (>= (count rss-vals) 2)
                                         (- (double (last rss-vals)) (double (first rss-vals))))
-                     :cpu-seconds-delta (when (>= (count cpu-vals) 2)
-                                          (reduce + 0.0
-                                                  (map (fn [[p c]] (pos-double-delta p c))
-                                                       (partition 2 1 cpu-vals))))}})))))
+                     :cpu-seconds-delta (when (seq per-node-cpus)
+                                          (reduce + 0.0 per-node-cpus))}})))))

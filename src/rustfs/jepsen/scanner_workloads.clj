@@ -68,22 +68,23 @@
       {})))
 
 (defn- count-stranded-backups!
-  "Count stranded `xl.meta.bkp` files across all active cluster nodes via SSH."
+  "Count stranded `xl.meta.bkp` files across active Site A cluster nodes via SSH."
   [test bucket]
-  (when (seq (:nodes test))
-    (try
-      (let [drives (:drives-per-node (get topo/topologies (:topology test :4x4)) 2)
-            dirs (str/join " " (map #(str "\"" (topo/data-dir %) "/" bucket "\"") (range 1 (inc drives))))
-            script (str "cnt=0; for d in " dirs "; do "
-                        "  if [ -d \"$d\" ]; then "
-                        "    c=$(find \"$d\" -type f -name 'xl.meta.bkp*' 2>/dev/null | wc -l); "
-                        "    cnt=$((cnt + c)); "
-                        "  fi; "
-                        "done; echo $cnt")
-            res (c/on-nodes test (:nodes test) (fn [_ _] (c/su (c/exec :bash :-c script))))]
-        (reduce + 0 (map #(try (Long/parseLong (str/trim (str %))) (catch Throwable _ 0))
-                         (vals res))))
-      (catch Throwable _ nil))))
+  (let [target-nodes (topo/site-a-nodes test)]
+    (when (seq target-nodes)
+      (try
+        (let [drives (:drives-per-node (get topo/topologies (:topology test :4x4)) 2)
+              dirs (str/join " " (map #(str "\"" (topo/data-dir %) "/" bucket "\"") (range 1 (inc drives))))
+              script (str "cnt=0; for d in " dirs "; do "
+                          "  if [ -d \"$d\" ]; then "
+                          "    c=$(find \"$d\" -type f -name 'xl.meta.bkp*' 2>/dev/null | wc -l); "
+                          "    cnt=$((cnt + c)); "
+                          "  fi; "
+                          "done; echo $cnt")
+              res (c/on-nodes test target-nodes (fn [_ _] (c/su (c/exec :bash :-c script))))]
+          (reduce + 0 (map #(try (Long/parseLong (str/trim (str %))) (catch Throwable _ 0))
+                           (vals res))))
+        (catch Throwable _ nil)))))
 
 (defn- scanner-snapshot [document]
   (when (and (boolean? (get document "enabled")) (map? (get document "metrics")))
@@ -247,10 +248,11 @@
 (defrecord ScannerJepsenClient [conn http node bucket domain state]
   client/Client
   (open! [this test node]
-    (assoc this
-           :conn (node-client test node)
-           :http (admin/make-http-client (:request-timeout-ms test 5000))
-           :node node))
+    (let [target-node (topo/site-a-peer-for-node test node)]
+      (assoc this
+             :conn (node-client test target-node)
+             :http (admin/make-http-client (:request-timeout-ms test 5000))
+             :node target-node)))
 
   (setup! [_ test]
     (locking state
@@ -486,7 +488,7 @@
                                (when (and (true? (get metrics-doc "leader_lock_held_by_this_process"))
                                           (number? epoch) (number? cycle))
                                  {:node member :epoch epoch :cycle cycle})))
-                           (:nodes test))]
+                           (topo/site-a-nodes test))]
           (swap! state assoc :usage-fence leader)
           (if leader (assoc op :type :ok :value leader) (assoc op :type :fail :error :scanner-leader-unobserved)))
 
@@ -536,31 +538,45 @@
         (let [resp (probe-admin http test endpoint (:mrf-status admin/paths))
               doc (admin/response-json resp)
               resp-doc (admin/response-json (probe-admin http test endpoint (:mrf-responsibilities admin/paths)))
-              bg-heal-doc (admin/response-json (probe-admin http test endpoint (:background-heal-status admin/paths)))
+              bg-heal-resp (try
+                             (admin/background-heal-status! {:http http
+                                                             :endpoint endpoint
+                                                             :access-key (:access-key test)
+                                                             :secret-key (:secret-key test)
+                                                             :timeout-ms (:request-timeout-ms test 5000)})
+                             (catch Throwable e
+                               {:status 0 :body (or (.getMessage e) "") :headers {}}))
+              bg-heal (admin/parse-background-heal-status bg-heal-resp)
               scan-snap (scanner-snapshot (admin/response-json (probe-admin http test endpoint (:scanner-status admin/paths))))
-              pending (or (get doc "pending_count")
-                          (get doc "total_pending")
-                          (when (vector? (get doc "responsibilities"))
-                            (count (get doc "responsibilities")))
-                          (when (vector? (get resp-doc "responsibilities"))
-                            (count (get resp-doc "responsibilities"))))
+              pending (or (admin/extract-mrf-pending-count resp)
+                          (admin/extract-mrf-pending-count resp-doc))
+              resp-entries (or (get-in doc ["snapshot" "responsibilities"])
+                               (get doc "responsibilities")
+                               (get-in resp-doc ["snapshot" "responsibilities"])
+                               (get resp-doc "responsibilities"))
               recreate-loops (cond
                                (number? (get doc "recreate_failed_loops")) (long (get doc "recreate_failed_loops"))
                                (number? (get doc "recreate_failed_count")) (long (get doc "recreate_failed_count"))
-                               (vector? (get resp-doc "responsibilities"))
+                               (sequential? resp-entries)
                                (count (filter #(= "recreate_failed" (str/lower-case (str (get % "state"))))
-                                              (get resp-doc "responsibilities")))
+                                              resp-entries))
                                (some? pending) 0
                                :else nil)
-              scanner-heal-exec (or (safe-num (:heal-objects scan-snap))
-                                    (when-let [h (get-in scan-snap [:work-sources :heal])]
-                                      (let [total (+ (long (:executed h 0)) (long (:checked h 0)))]
-                                        (when (pos? total) total)))
-                                    (safe-num (get bg-heal-doc "healed_items")))
-              read-repair-exec (or (safe-num (get bg-heal-doc "read_repair_count"))
-                                   (safe-num (get bg-heal-doc "items_healed"))
-                                   (when (pos? (long (:read-repair-reads @state 0)))
-                                     (long (:read-repair-reads @state))))
+              scan-heal-total (or (when (and (number? (:heal-objects scan-snap))
+                                             (pos? (:heal-objects scan-snap)))
+                                    (long (:heal-objects scan-snap)))
+                                  (when-let [h (get-in scan-snap [:work-sources :heal])]
+                                    (let [total (+ (long (:executed h 0)) (long (:checked h 0)))]
+                                      (when (pos? total) total))))
+              scanner-heal-exec (or scan-heal-total
+                                    (:healed-items bg-heal)
+                                    (:operations bg-heal))
+              read-repair-exec (when (some? bg-heal)
+                                 (or (:read-repair-count bg-heal)
+                                     (:healed-items bg-heal)
+                                     (when (some? (:operations bg-heal))
+                                       (max (long (:operations bg-heal))
+                                            (long (:read-repair-reads @state 0))))))
               bkp-count (or (safe-num (get doc "stranded_backups"))
                             (when (some? pending) (count-stranded-backups! test bucket)))
               stranded-ok? (when (number? bkp-count) (zero? bkp-count))
@@ -574,6 +590,7 @@
                  :value (cond-> {:admin-status (:status resp)
                                  :admin-unavailable? (nil? doc)
                                  :observed doc}
+                          (some? bg-heal) (assoc :background-heal bg-heal)
                           (number? pending) (assoc :pending-mrf pending)
                           (number? recreate-loops) (assoc :recreate-failed-loops recreate-loops)
                           (number? scanner-heal-exec) (assoc :scanner-heal-executed scanner-heal-exec)
@@ -608,7 +625,15 @@
                            {:after-heal nil :scan-resp sr :scan-doc sd :scan-snap (scanner-snapshot sd) :polls 1}))
               after-heal (:after-heal wait-res)
               scan-snap (:scan-snap wait-res)
-              bg-heal-doc (admin/response-json (probe-admin http test endpoint (:background-heal-status admin/paths)))
+              bg-heal-resp (try
+                             (admin/background-heal-status! {:http http
+                                                             :endpoint endpoint
+                                                             :access-key (:access-key test)
+                                                             :secret-key (:secret-key test)
+                                                             :timeout-ms (:request-timeout-ms test 5000)})
+                             (catch Throwable e
+                               {:status 0 :body (or (.getMessage e) "") :headers {}}))
+              bg-heal (admin/parse-background-heal-status bg-heal-resp)
               checks (when injected? (mapv #(checked-version conn bucket %) items))
               parts-healed? (when (seq mutated-parts)
                               (every? #(= (get before %) (get after-heal %)) mutated-parts))
@@ -620,15 +645,16 @@
                                (= :intact st)))
               bitrot-work (get-in scan-snap [:work-sources :bitrot])
               heal-work (get-in scan-snap [:work-sources :heal])
-              eexist-count (when (and injected? scan-snap)
-                             (long (or (get bg-heal-doc "eexist_failures")
-                                       (when (and parts-healed? metas-healed?) 0)
-                                       (+ (long (:failed bitrot-work 0)) (long (:failed heal-work 0))))))
+              eexist-count (when (and injected? scan-snap (some? bg-heal))
+                             (long (or (:eexist-failures bg-heal)
+                                       (+ (long (:failed bitrot-work 0))
+                                          (long (:failed heal-work 0))))))
               drives-accurate? (when (and injected? scan-snap)
                                  (let [reported-work (+ (long (:checked bitrot-work 0))
                                                         (long (:executed bitrot-work 0))
                                                         (long (:executed heal-work 0))
-                                                        (long (or (:heal-objects scan-snap) 0)))]
+                                                        (long (or (:heal-objects scan-snap) 0))
+                                                        (long (or (:operations bg-heal) 0)))]
                                    (and (boolean parts-healed?) (boolean metas-healed?) (pos? reported-work))))]
           (info "S4 autonomous bitrot verification completed without manual heal; polls=" (:polls wait-res))
           (assoc op :type :ok
@@ -638,6 +664,7 @@
                                  :corruption-details corrupt-res
                                  :versions-read (count (filter some? checks))
                                  :verified-payload-mismatches (count (filter #{:mismatch :missing} checks))}
+                          (some? bg-heal) (assoc :background-heal bg-heal)
                           (number? eexist-count) (assoc :eexist-failures eexist-count)
                           (boolean? parts-healed?) (assoc :tail-truncation-healed? parts-healed?)
                           (boolean? metas-healed?) (assoc :xl-meta-bitrot-healed? metas-healed?)
@@ -694,8 +721,26 @@
               scan-snap (scanner-snapshot scan-doc)
               ilm-resp (probe-admin http test endpoint (:ilm-expiry-status admin/paths))
               ilm-doc (admin/response-json ilm-resp)
-              repl-mrf-doc (admin/response-json (probe-admin http test endpoint (:replication-mrf admin/paths)))
-              tier-stats-doc (admin/response-json (probe-admin http test endpoint (:tier-stats admin/paths)))
+              repl-mrf-resp (try
+                              (admin/replication-mrf! {:http http
+                                                       :endpoint endpoint
+                                                       :bucket bucket
+                                                       :aggregate? true
+                                                       :access-key (:access-key test)
+                                                       :secret-key (:secret-key test)
+                                                       :timeout-ms (:request-timeout-ms test 5000)})
+                              (catch Throwable e
+                                {:status 0 :body (or (.getMessage e) "") :headers {}}))
+              repl-mrf-counts (admin/parse-replication-mrf-counts repl-mrf-resp)
+              tier-stats-resp (try
+                                (admin/tier-stats! {:http http
+                                                    :endpoint endpoint
+                                                    :access-key (:access-key test)
+                                                    :secret-key (:secret-key test)
+                                                    :timeout-ms (:request-timeout-ms test 5000)})
+                                (catch Throwable e
+                                  {:status 0 :body (or (.getMessage e) "") :headers {}}))
+              tier-stats-doc (admin/response-json tier-stats-resp)
               usage-doc (admin/response-json (probe-admin http test endpoint (:data-usage admin/paths)))
               {:keys [written ilm-rule-deleted? repl-configured? repl-target-endpoint repl-target-bucket
                       backfill-key backfill-sha256]} @state
@@ -732,22 +777,36 @@
                                           expected-sz (reduce + 0 (map #(long (:size % 32)) (vals written)))
                                           upper-bound (max (* 10 expected-sz) (+ expected-sz (* 10 1024 1024)))]
                                       (> reported-sz upper-bound)))
-              head405-retries (when (map? (get scan-doc "metrics"))
+              head405-retries (when (and (map? (get scan-doc "metrics")) (some? repl-mrf-counts))
                                 (let [repairs (get-in scan-doc ["metrics" "replication_repair"])
                                       dm-rep (first (filter #(= "delete_marker" (get % "kind")) repairs))]
-                                  (long (or (get repl-mrf-doc "head405_retries")
-                                            (get dm-rep "failed")
-                                            0))))
+                                  (long (or (:head405-retries repl-mrf-counts)
+                                            (+ (long (or (when dm-rep (get dm-rep "failed")) 0))
+                                               (long (:failed repl-mrf-counts 0)))))))
               premature-restore? (when (map? (get scan-doc "metrics"))
                                    (let [ilm-map (get-in scan-doc ["metrics" "life_time_ilm"] {})]
                                      (pos? (+ (long (get ilm-map "delete_restored" 0))
                                               (long (get ilm-map "delete_restored_version" 0))))))
-              tierless-walks (cond
-                               (number? (get tier-stats-doc "tierless_walks"))
-                               (long (get tier-stats-doc "tierless_walks"))
-                               (map? (get scan-doc "metrics"))
-                               (long (get-in scan-doc ["metrics" "life_time_ops" "tier_obj_sweep"] 0))
-                               :else nil)
+              configured-tiers (when (map? tier-stats-doc)
+                                 (cond
+                                   (map? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
+                                   (sequential? (get tier-stats-doc "tiers")) (get tier-stats-doc "tiers")
+                                   (map? (get tier-stats-doc "TierStats")) (get tier-stats-doc "TierStats")
+                                   :else
+                                   (into {}
+                                         (filter (fn [[_ v]]
+                                                   (and (map? v)
+                                                        (some #(contains? v %)
+                                                              ["TotalSize" "NumObjects" "NumVersions"
+                                                               "total_size" "num_objects" "num_versions"])))
+                                                 tier-stats-doc))))
+              tierless-walks (when (and (map? (get scan-doc "metrics")) (some? configured-tiers))
+                               (if (empty? configured-tiers)
+                                 (+ (long (get-in scan-doc ["metrics" "life_time_ops" "tier_obj_sweep"] 0))
+                                    (long (get-in scan-doc ["metrics" "life_time_ops" "ilm_transition"] 0))
+                                    (long (get-in scan-doc ["metrics" "lifecycle_transition" "queued"] 0))
+                                    (long (get-in scan-doc ["metrics" "lifecycle_transition" "executed"] 0)))
+                                 0))
               tier-corrupt-skipped? (when (map? (get-in scan-doc ["metrics" "lifecycle_transition"]))
                                       (and (zero? (long (get-in scan-doc ["metrics" "lifecycle_transition" "failed"] 0)))
                                            (not= "failed" (str/lower-case (str (:last-cycle-result scan-snap))))))]

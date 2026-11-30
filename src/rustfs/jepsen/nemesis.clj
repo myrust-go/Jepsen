@@ -52,6 +52,7 @@
 
 (def ^:private asym-chain "JEPSEN_ASYM")
 (def ^:private site-wan-chain "JEPSEN_SITE_WAN")
+(def ^:private site-wan-out-chain "JEPSEN_WAN_OUT")
 (def ^:private enospc-balloon-name ".jepsen-enospc-balloon")
 (def ^:private slow-disk-load-name ".jepsen-slow-disk-load")
 (def ^:private slow-disk-pid-name ".jepsen-slow-disk.pid")
@@ -338,7 +339,9 @@
 (defn silent-bitrot-fault-nemesis
   "Injects bounded silent on-disk bitrot (bit-flip on `part.*`, 1-byte tail
   truncation on `part.*`, and mid-file `xl.meta` corruption) on configurable
-  target bucket(s) WITHOUT calling `POST /v3/heal`. Records pre/post corruption
+  Site A target bucket(s) WITHOUT calling `POST /v3/heal`. Caps concurrent
+  corrupted drives per bucket at `(max 1 (dec (:parity spec)))` so injections
+  never exceed erasure parity redundancy, and records pre/post corruption
   metadata so autonomous Data Scanner deep-scan repair can be audited."
   []
   (let [records (atom [])]
@@ -352,37 +355,66 @@
       (invoke! [_ test op]
         (case (:f op)
           :inject-silent-bitrot
-          (let [buckets (vec (or (seq (:silent-bitrot-buckets test))
+          (let [active-site-a (topo/site-a-nodes (assoc test :nodes (target-active-nodes test)))
+                spec (get topo/topologies (:topology test))
+                drives (long (:drives-per-node spec 2))
+                max-corrupt (max 1 (dec (long (:parity spec 3))))
+                all-slots (vec (for [n active-site-a
+                                     d (range 1 (inc drives))]
+                                 [n d]))
+                buckets (vec (or (seq (:silent-bitrot-buckets test))
                                  [(:bucket test "jepsen")]))
-                bucket (rand-nth buckets)
-                node (rand-nth (target-active-nodes test))
-                drives (:drives-per-node (get topo/topologies (:topology test)))
-                idx (inc (rand-int drives))
-                result (inject-silent-bitrot-on-node! test node idx bucket)]
-            (when (:injected? result)
-              (swap! records conj result)
-              (when-let [a (:silent-bitrot-atom test)]
-                (swap! a conj result)))
-            (info "Silent bitrot injection result (no manual heal)" (dissoc result :mutated-files))
-            (assoc op :value result))
+                slots-for-bkt (fn [bkt]
+                                (into #{}
+                                      (comp (filter #(and (= bkt (:bucket %))
+                                                          (not (:healed-for-cap? %))))
+                                            (map (fn [r] [(:node r) (:drive-idx r)])))
+                                      @records))
+                eligible-bkts (vec (filter #(< (count (slots-for-bkt %)) max-corrupt) buckets))]
+            (if (or (empty? all-slots) (empty? eligible-bkts))
+              (let [bkt (first buckets)
+                    res {:bucket bkt
+                         :skipped? true
+                         :reason :parity-cap-reached
+                         :corrupted-drives (count (slots-for-bkt bkt))
+                         :max-corrupt-drives max-corrupt
+                         :injected? false
+                         :manual-heal-called? false}]
+                (info "Silent bitrot injection skipped at parity cap" res)
+                (assoc op :value res))
+              (let [bucket (rand-nth eligible-bkts)
+                    used (slots-for-bkt bucket)
+                    candidates (vec (remove used all-slots))
+                    [node idx] (rand-nth (if (seq candidates) candidates all-slots))
+                    result (inject-silent-bitrot-on-node! test node idx bucket)]
+                (when (:injected? result)
+                  (swap! records conj (assoc result :healed-for-cap? false))
+                  (when-let [a (:silent-bitrot-atom test)]
+                    (swap! a conj result)))
+                (info "Silent bitrot injection result (no manual heal)" (dissoc result :mutated-files))
+                (assoc op :value result))))
 
           :check-silent-bitrot
           (let [entries @records
-                checks (mapv (fn [{:keys [node drive-idx bucket mutated-files]}]
-                               (let [current (try
-                                               (snapshot-drive-files! test node drive-idx bucket)
-                                               (catch Throwable _ {}))
-                                     healed (count (filter (fn [[p {:keys [before]}]]
-                                                             (= before (get current p)))
-                                                           mutated-files))
-                                     total (count mutated-files)]
-                                 {:node node
-                                  :drive-idx drive-idx
-                                  :bucket bucket
-                                  :total-mutated total
-                                  :autonomously-healed healed
-                                  :all-healed? (= total healed)}))
-                             entries)]
+                evaluated (mapv (fn [{:keys [node drive-idx bucket mutated-files] :as entry}]
+                                  (let [current (try
+                                                  (snapshot-drive-files! test node drive-idx bucket)
+                                                  (catch Throwable _ {}))
+                                        healed (count (filter (fn [[p {:keys [before]}]]
+                                                                (= before (get current p)))
+                                                              mutated-files))
+                                        total (count mutated-files)
+                                        confirmed-healed? (and (pos? total) (= total healed))]
+                                    {:entry (assoc entry :healed-for-cap? confirmed-healed?)
+                                     :check {:node node
+                                             :drive-idx drive-idx
+                                             :bucket bucket
+                                             :total-mutated total
+                                             :autonomously-healed healed
+                                             :all-healed? (= total healed)}}))
+                                entries)
+                checks (mapv :check evaluated)]
+            (reset! records (mapv :entry evaluated))
             (info "Silent bitrot autonomous scan status" checks)
             (assoc op :value {:injections (count entries)
                               :checks checks
@@ -754,13 +786,18 @@
                      (c/exec :bash :-c
                              (str "iptables -D INPUT -j " site-wan-chain " 2>/dev/null || true; "
                                   "iptables -F " site-wan-chain " 2>/dev/null || true; "
-                                  "iptables -X " site-wan-chain " 2>/dev/null || true")))))
+                                  "iptables -X " site-wan-chain " 2>/dev/null || true; "
+                                  "iptables -D OUTPUT -j " site-wan-out-chain " 2>/dev/null || true; "
+                                  "iptables -F " site-wan-out-chain " 2>/dev/null || true; "
+                                  "iptables -X " site-wan-out-chain " 2>/dev/null || true")))))
       (reset! touched #{}))
     nodes))
 
 (defn site-wan-partition-nemesis
-  "Partitions Site A from Site B on `:dual-3x2` using dedicated iptables chain
-  `JEPSEN_SITE_WAN` (leaving intra-site quorum and SSH intact), then heals so
+  "Partitions Site A from Site B on `:dual-3x2` symmetrically across both
+  `--dport` and `--sport` on dedicated `INPUT` (`JEPSEN_SITE_WAN`) and `OUTPUT`
+  (`JEPSEN_WAN_OUT`) chains (severing both new connections and ephemeral-port
+  return traffic while leaving intra-site quorum and SSH intact), then heals so
   Scanner-driven site & bucket replication backfill can converge."
   []
   (let [touched (atom #{})]
@@ -781,17 +818,25 @@
                 (doseq [[on drops] by-node]
                   (swap! touched conj on)
                   (let [rules (str/join "; "
-                                        (map (fn [{:keys [from port]}]
-                                               (str "iptables -A " site-wan-chain
-                                                    " -s " (topo/node-name from)
-                                                    " -p tcp --dport " port " -j DROP"))
-                                             drops))]
+                                        (mapcat (fn [{:keys [from port]}]
+                                                  (let [peer (topo/node-name from)]
+                                                    [(str "iptables -A " site-wan-chain
+                                                          " -s " peer " -p tcp --dport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-chain
+                                                          " -s " peer " -p tcp --sport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-out-chain
+                                                          " -d " peer " -p tcp --dport " port " -j DROP")
+                                                     (str "iptables -A " site-wan-out-chain
+                                                          " -d " peer " -p tcp --sport " port " -j DROP")]))
+                                                drops))]
                     (c/on-nodes test [on]
                                 (fn [_ _]
                                   (c/su
                                    (c/exec :bash :-c
                                            (str "iptables -N " site-wan-chain " 2>/dev/null || true; "
                                                 "iptables -C INPUT -j " site-wan-chain " 2>/dev/null || iptables -I INPUT 1 -j " site-wan-chain "; "
+                                                "iptables -N " site-wan-out-chain " 2>/dev/null || true; "
+                                                "iptables -C OUTPUT -j " site-wan-out-chain " 2>/dev/null || iptables -I OUTPUT 1 -j " site-wan-out-chain "; "
                                                 rules))))))))
               (info "Applied cross-site WAN partition between" (:site-a plan) "and" (:site-b plan))
               (assoc op :value plan))
@@ -826,14 +871,21 @@
                   (fn [_ _]
                     (c/su
                      (c/exec :bash :-c
-                             "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); dev=${dev:-eth0}; tc qdisc del dev \"$dev\" root 2>/dev/null || true"))))
+                             (str "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
+                                  "dev=${dev:-eth0}; "
+                                  "tc filter del dev \"$dev\" parent 77:0 prio 49152 2>/dev/null || true; "
+                                  "tc qdisc del dev \"$dev\" parent 77:3 handle 773: 2>/dev/null || true; "
+                                  "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 77:'; then "
+                                  "  tc qdisc del dev \"$dev\" root handle 77: 2>/dev/null || true; "
+                                  "fi")))))
       (reset! touched #{}))
     nodes))
 
 (defn site-wan-clog-nemesis
   "Injects WAN `tc netem` latency, jitter, and packet loss between Site A and
-  Site B on `:dual-3x2` (forcing async replication backlog and MRF queueing),
-  then cleans up all qdiscs cleanly."
+  Site B on `:dual-3x2` using dedicated prio/netem handles (`77:` / `773:` /
+  `prio 49152`), verifying u32 filter installation and cleaning up only its own
+  qdisc without clobbering unrelated traffic-control rules."
   []
   (let [touched (atom #{})]
     (reify
@@ -858,19 +910,36 @@
                         node site-nodes]
                   (swap! touched conj node)
                   (let [peers-str (str/join " " (map topo/node-name peer-nodes))
+                        expected-filters (count peer-nodes)
                         script (str "set -e; "
                                     "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
                                     "dev=${dev:-eth0}; "
-                                    "tc qdisc del dev \"$dev\" root 2>/dev/null || true; "
-                                    "tc qdisc add dev \"$dev\" root handle 1: prio; "
-                                    "tc qdisc add dev \"$dev\" parent 1:3 handle 30: netem delay "
+                                    "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 77:'; then "
+                                    "  tc qdisc del dev \"$dev\" root handle 77:; "
+                                    "fi; "
+                                    "existing_root=$(tc qdisc show dev \"$dev\" 2>/dev/null | awk '$3 == \"root\" && $2 != \"0:\" && $2 != \"77:\" {print $1 \" \" $2; exit}'); "
+                                    "if [ -n \"$existing_root\" ]; then "
+                                    "  echo \"Refusing to clobber unrelated root qdisc ($existing_root) on $dev\" >&2; exit 1; "
+                                    "fi; "
+                                    "tc qdisc replace dev \"$dev\" root handle 77: prio; "
+                                    "tc qdisc replace dev \"$dev\" parent 77:3 handle 773: netem delay "
                                     delay-ms "ms " jitter-ms "ms loss " loss-pct "%; "
+                                    "added=0; "
                                     "for peer in " peers-str "; do "
                                     "  ip=$(getent ahostsv4 \"$peer\" 2>/dev/null | awk '{print $1; exit}'); "
-                                    "  if [ -n \"$ip\" ]; then "
-                                    "    tc filter add dev \"$dev\" protocol ip parent 1:0 prio 3 u32 match ip dst \"$ip/32\" flowid 1:3 2>/dev/null || true; "
+                                    "  if [ -z \"$ip\" ]; then "
+                                    "    ip=$(getent hosts \"$peer\" 2>/dev/null | awk '{print $1; exit}'); "
                                     "  fi; "
-                                    "done")]
+                                    "  if [ -z \"$ip\" ]; then "
+                                    "    echo \"Failed to resolve IPv4 address for WAN peer $peer\" >&2; exit 1; "
+                                    "  fi; "
+                                    "  tc filter add dev \"$dev\" protocol ip parent 77:0 prio 49152 u32 match ip dst \"$ip/32\" flowid 77:3; "
+                                    "  added=$((added + 1)); "
+                                    "done; "
+                                    "installed=$(tc filter show dev \"$dev\" parent 77:0 prio 49152 | grep -c 'flowid 77:3' || true); "
+                                    "if [ \"$installed\" -lt " expected-filters " ]; then "
+                                    "  echo \"Expected " expected-filters " WAN u32 filters on $dev, found $installed\" >&2; exit 1; "
+                                    "fi")]
                     (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))))
                 (let [val {:site-a site-a :site-b site-b
                            :delay-ms delay-ms :jitter-ms jitter-ms :loss-pct loss-pct}]
@@ -919,7 +988,9 @@
 (defn clock-jump-nemesis
   "Jumps independent VM wall clocks forward by `--clock-jump-days` (default 45
   days, exceeding 30-day WORM COMPLIANCE retention and ILM expiry windows) and
-  restores them afterward. Respects `(:clock-jump-scope test :single)`:
+  restores them afterward. Only records a node in `jumped` AFTER `date -s`
+  succeeds so failed forward jumps never shift a clock backward during restore.
+  Respects `(:clock-jump-scope test :single)`:
     - `:single`  -> jump one random active node
     - `:cluster` -> jump all active nodes together for synchronized ILM expiry testing."
   []
@@ -940,18 +1011,18 @@
               (let [nodes (target-active-nodes test)]
                 (doseq [node nodes]
                   (when-not (contains? @jumped node)
-                    (swap! jumped assoc node days)
                     (c/on-nodes test [node]
                                 (fn [_ _]
-                                  (c/su (c/exec :date :-s (str "+" days " days")))))))
+                                  (c/su (c/exec :date :-s (str "+" days " days")))))
+                    (swap! jumped assoc node days)))
                 (info "Jumped wall clock forward across cluster" nodes "by +" days "days")
                 (assoc op :value {:scope :cluster :nodes nodes :days days}))
               (let [node (rand-nth (target-active-nodes test))]
                 (when-not (contains? @jumped node)
-                  (swap! jumped assoc node days)
                   (c/on-nodes test [node]
                               (fn [_ _]
-                                (c/su (c/exec :date :-s (str "+" days " days"))))))
+                                (c/su (c/exec :date :-s (str "+" days " days")))))
+                  (swap! jumped assoc node days))
                 (info "Jumped wall clock forward on" node "by +" days "days")
                 (assoc op :value {:node node :days days}))))
 

@@ -137,6 +137,25 @@
       dual? (vec (drop (quot (count ns) 2) ns))
       :else [])))
 
+(defn site-a-peer-for-node
+  "Deterministically map any Site B (`b*`) node to a corresponding Site A (`a*`)
+  node on dual-site topologies (`:dual-3x2`), while returning `node` unchanged
+  when `node` is already in Site A or the topology is single-site."
+  [nodes-or-test node]
+  (let [target (node-name node)
+        dual? (if (map? nodes-or-test)
+                (dual-site? nodes-or-test)
+                (boolean (some #(= :site-b (node-site %)) (map node-name nodes-or-test))))]
+    (if-not dual?
+      target
+      (let [site-a (site-a-nodes nodes-or-test)
+            site-b (site-b-nodes nodes-or-test)]
+        (if (or (empty? site-a) (= :site-a (node-site nodes-or-test target)))
+          target
+          (let [b-idx (.indexOf ^java.util.List site-b target)
+                idx (if (>= b-idx 0) b-idx (Math/abs (long (hash target))))]
+            (nth site-a (mod idx (count site-a)))))))))
+
 (defn non-inline-object-bytes
   "Minimum object payload size (in bytes) guaranteed to bypass RustFS `xl.meta`
   inline storage and produce physical Reed-Solomon `part.*` shard files on disk

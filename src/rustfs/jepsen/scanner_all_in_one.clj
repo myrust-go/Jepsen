@@ -96,9 +96,14 @@
       {:found? true :sha256 (:sha256 res) :version-id (:version-id res)
        :storage-class (:storage-class res)})
     (catch Throwable e
-      (if (= :not-found (:class (s3/classify-exception e)))
-        {:found? false}
-        {:error (.getMessage e)}))))
+      (let [{:keys [class status code message]} (s3/classify-exception e)]
+        (if (= :not-found class)
+          {:found? false}
+          {:found? :error
+           :error (or message (.getMessage e))
+           :class class
+           :status status
+           :code code})))))
 
 (defn- peer-endpoint-for
   "Resolve the Site B (or configured peer) endpoint for cross-site replication and tiering."
@@ -111,7 +116,8 @@
 
 (defn- bootstrap-site-replication!
   "When running on `:dual-3x2`, bootstrap bidirectional Site A <-> Site B
-  site replication via `PUT /rustfs/admin/v3/site-replication/add`."
+  site replication via `PUT /rustfs/admin/v3/site-replication/add` and verify
+  both HTTP 2xx status and JSON response body."
   [http test site-a-ep site-b-ep]
   (when (and (topo/dual-site? (:topology test))
              (seq site-a-ep) (seq site-b-ep)
@@ -121,17 +127,18 @@
                   {:http http
                    :endpoint site-a-ep
                    :sites [{:name "site-a"
-                            :endpoint site-a-ep
+                            :endpoints site-a-ep
                             :access-key (:access-key test)
                             :secret-key (:secret-key test)}
                            {:name "site-b"
-                            :endpoint site-b-ep
+                            :endpoints site-b-ep
                             :access-key (:access-key test)
                             :secret-key (:secret-key test)}]
                    :access-key (:access-key test)
-                   :secret-key (:secret-key test)})]
-        (info "Bootstrapped dual-3x2 site replication status=" (:status resp))
-        (and (number? (:status resp)) (<= 200 (:status resp) 299)))
+                   :secret-key (:secret-key test)})
+            ok? (admin/site-replication-response-ok? resp)]
+        (info "Bootstrapped dual-3x2 site replication status=" (:status resp) "ok?=" ok?)
+        ok?)
       (catch Throwable e
         (warn e "Dual-3x2 site-replication bootstrap attempt failed")
         false))))
@@ -214,7 +221,7 @@
                                        :version-id (:version-id res))
             (swap! state assoc-in [:worm-keys k] (assoc res :key k :bucket (:usage-ilm all-in-one-buckets))))))
 
-      ;; Seed expiring & noncurrent & tagged & incomplete MPU keys (INV-2)
+      ;; Seed expiring & noncurrent & tagged & orphan-DM & incomplete MPU keys (INV-2)
       (doseq [i (range 2)]
         (let [k (str "exp/drop-" i)
               res (s3/put-object! c-a (:usage-ilm all-in-one-buckets) k (str "ephemeral-drop-" i))]
@@ -224,6 +231,12 @@
       (let [tk "logs/tag-drop-0"]
         (s3/put-object! c-a (:usage-ilm all-in-one-buckets) tk "tagged-ephemeral")
         (s3/put-object-tagging! c-a (:usage-ilm all-in-one-buckets) tk {"env" "ephemeral" "tier" "scratch"}))
+      (let [dmk "dm/orphan-0"
+            dm-res (s3/put-object! c-a (:usage-ilm all-in-one-buckets) dmk "dm-orphan-v1")]
+        (s3/delete-object! c-a (:usage-ilm all-in-one-buckets) dmk)
+        (when (:version-id dm-res)
+          (s3/delete-object! c-a (:usage-ilm all-in-one-buckets) dmk :version-id (:version-id dm-res)))
+        (swap! state assoc :orphan-dm-key dmk))
       (try
         (let [uid (s3/create-multipart! c-a (:usage-ilm all-in-one-buckets) "mpu/incomplete-0")]
           (swap! state assoc :incomplete-mpu {:key "mpu/incomplete-0" :upload-id uid}))
@@ -280,6 +293,13 @@
                                       :existing-object-replication? true
                                       :replica-modifications? true)
           (swap! state assoc :bucket-repl-configured? true :bucket-repl-arn raw-arn)))
+      ;; Seed prod/dyn-0..3 AFTER replication is enabled so they exist on both Site A
+      ;; and bkt-bucket-repl-replica before repl-delete deletes prod/dyn-0..3.
+      (doseq [i (range 4)]
+        (let [k (str "prod/dyn-" i)
+              res (s3/put-object! c-a (:bucket-repl all-in-one-buckets) k (str "seeded-repl-del-" i))]
+          (swap! state assoc-in [:propagated-keys [:bucket-repl k]]
+                 {:kind :bucket-repl :bucket (:repl-target all-in-one-buckets) :key k :sha256 (:sha256 res)})))
 
       ;; 3. bkt-site-repl: Site A <-> Site B active-active bucket
       (s3/ensure-bucket! c-a (:site-repl all-in-one-buckets) :versioned? true)
@@ -319,11 +339,15 @@
           (swap! state assoc :unrecoverable-key uk :unrecoverable-corrupted-drives (count targets)))
         (catch Throwable _))
 
-      ;; 5. bkt-fg-traffic: foreground hot traffic bucket
+      ;; 5. bkt-fg-traffic: foreground hot traffic bucket (seed hot, live, and deletable pools)
       (s3/ensure-bucket! c-a (:fg-traffic all-in-one-buckets) :versioned? false)
       (doseq [i (range 4)]
         (let [k (str "fg/hot-" i)
               res (s3/put-object! c-a (:fg-traffic all-in-one-buckets) k (str "fg-seed-" i))]
+          (swap! state assoc-in [:fg-keys k] (:sha256 res))))
+      (doseq [i (range 8)]
+        (let [k (str "fg/del-" i)
+              res (s3/put-object! c-a (:fg-traffic all-in-one-buckets) k (str "fg-deletable-seed-" i))]
           (swap! state assoc-in [:fg-keys k] (:sha256 res))))
 
       (swap! state assoc :seeded? true)
@@ -410,9 +434,12 @@
                      (conj {:type :inv1-no-propagated-objects-checked})
 
                      ;; INV-2: No Tombstone Resurrection
-                     (and (number? (:inv2-resurrected-keys v))
-                          (pos? (long (:inv2-resurrected-keys v))))
+                     (or (and (number? (:inv2-resurrected-keys v))
+                              (pos? (long (:inv2-resurrected-keys v))))
+                         (and (number? (:inv2-deleted-checked v))
+                              (<= (long (:inv2-deleted-checked v)) 0)))
                      (conj {:type :inv2-tombstone-resurrected
+                            :checked (:inv2-deleted-checked v)
                             :count (:inv2-resurrected-keys v)})
 
                      ;; INV-3: WORM Supremacy
@@ -563,28 +590,36 @@
           {:doc doc :all-certified? (boolean all-cert?)}
           (do (Thread/sleep 1500) (recur)))))))
 
-(defrecord AllInOneScannerClient [conn http node state]
+(defrecord AllInOneScannerClient [site-a-conn local-conn http site-a-node node state]
   client/Client
   (open! [this test node]
-    (assoc this
-           :conn (make-node-s3 test node)
-           :http (admin/make-http-client (:request-timeout-ms test 5000))
-           :node node))
+    (let [target-a (topo/site-a-peer-for-node test node)
+          same-node? (= (topo/node-name target-a) (topo/node-name node))
+          a-conn (make-node-s3 test target-a)
+          l-conn (if same-node? a-conn (make-node-s3 test node))]
+      (assoc this
+             :site-a-conn a-conn
+             :local-conn l-conn
+             :http (admin/make-http-client (:request-timeout-ms test 5000))
+             :site-a-node target-a
+             :node node)))
 
   (setup! [_ test]
     (locking state
       (when-not (:setup-done? @state)
         (seed-all-six-responsibilities! test state)
         (let [phase-atom (atom :active)
+              tel-test (assoc test :telemetry-bucket (:bucket-repl all-in-one-buckets))
               sampler (metrics/start-telemetry-sampler!
-                       test
+                       tel-test
                        {:interval-ms (:telemetry-interval-ms test 2000)
                         :phase-atom phase-atom
                         :output-path (or (:telemetry-output-path test) "telemetry.jsonl")})]
           (swap! state assoc :phase-atom phase-atom :sampler sampler :setup-done? true)))))
 
   (invoke! [_ test op]
-    (let [endpoint (topo/endpoint-url node (:s3-port test 9000))
+    (let [target-a (or site-a-node (topo/site-a-peer-for-node test node))
+          endpoint (topo/endpoint-url target-a (:s3-port test 9000))
           bkts all-in-one-buckets]
       (case (:f op)
         :fg-put
@@ -592,7 +627,7 @@
           (fn []
             (let [{:keys [key body]} (:value op)]
               (try
-                (let [res (s3/put-object! conn (:fg-traffic bkts) key body)]
+                (let [res (s3/put-object! site-a-conn (:fg-traffic bkts) key body)]
                   (swap! state (fn [s]
                                  (-> s
                                      (assoc-in [:fg-keys key] (:sha256 res))
@@ -605,7 +640,7 @@
           (fn []
             (let [{:keys [key]} (:value op)]
               (try
-                (let [res (s3/get-object! conn (:fg-traffic bkts) key)]
+                (let [res (s3/get-object! site-a-conn (:fg-traffic bkts) key)]
                   (assoc op :type :ok :value {:key key :found? true :sha256 (:sha256 res)}))
                 (catch Throwable e
                   (if (= :not-found (:class (s3/classify-exception e)))
@@ -617,7 +652,7 @@
           (fn []
             (let [{:keys [key]} (:value op)]
               (try
-                (let [res (s3/get-object-range! conn (:fg-traffic bkts) key 0 7)]
+                (let [res (s3/get-object-range! site-a-conn (:fg-traffic bkts) key 0 7)]
                   (assoc op :type :ok :value {:key key :length (:length res)}))
                 (catch Throwable e
                   (if (= :not-found (:class (s3/classify-exception e)))
@@ -628,7 +663,7 @@
         (timed-op op
           (fn []
             (try
-              (let [items (s3/list-objects! conn (:fg-traffic bkts) :prefix "fg/")]
+              (let [items (s3/list-objects! site-a-conn (:fg-traffic bkts) :prefix "fg/")]
                 (assoc op :type :ok :value {:count (count items)}))
               (catch Throwable e (read-err op e)))))
 
@@ -637,7 +672,7 @@
           (fn []
             (let [{:keys [key]} (:value op)]
               (try
-                (s3/delete-object! conn (:fg-traffic bkts) key)
+                (s3/delete-object! site-a-conn (:fg-traffic bkts) key)
                 (swap! state (fn [s]
                                (-> s
                                    (update :fg-keys dissoc key)
@@ -648,24 +683,27 @@
         :ilm-put-tagged
         (let [{:keys [key body]} (:value op)]
           (try
-            (let [res (s3/put-object! conn (:usage-ilm bkts) key body)]
-              (s3/put-object-tagging! conn (:usage-ilm bkts) key {"env" "ephemeral" "tier" "scratch"})
+            (let [res (s3/put-object! site-a-conn (:usage-ilm bkts) key body)]
+              (s3/put-object-tagging! site-a-conn (:usage-ilm bkts) key {"env" "ephemeral" "tier" "scratch"})
               (assoc op :type :ok :value {:key key :sha256 (:sha256 res)}))
             (catch Throwable e (write-err op e))))
 
         :repl-put
         (let [{:keys [key body]} (:value op)]
           (try
-            (let [res (s3/put-object! conn (:bucket-repl bkts) key body)]
-              (swap! state assoc-in [:propagated-keys [:bucket-repl key]]
-                     {:kind :bucket-repl :bucket (:repl-target bkts) :key key :sha256 (:sha256 res)})
+            (let [res (s3/put-object! site-a-conn (:bucket-repl bkts) key body)]
+              (swap! state (fn [s]
+                             (-> s
+                                 (assoc-in [:propagated-keys [:bucket-repl key]]
+                                           {:kind :bucket-repl :bucket (:repl-target bkts) :key key :sha256 (:sha256 res)})
+                                 (update :repl-deleted (fnil disj #{}) key))))
               (assoc op :type :ok :value {:key key :sha256 (:sha256 res)}))
             (catch Throwable e (write-err op e))))
 
         :repl-delete
         (let [{:keys [key]} (:value op)]
           (try
-            (s3/delete-object! conn (:bucket-repl bkts) key)
+            (s3/delete-object! site-a-conn (:bucket-repl bkts) key)
             (swap! state (fn [s]
                            (-> s
                                (update :propagated-keys dissoc [:bucket-repl key])
@@ -674,22 +712,25 @@
             (catch Throwable e (write-err op e))))
 
         :site-repl-put
-        (let [{:keys [key body]} (:value op)]
+        (let [{:keys [key body]} (:value op)
+              use-local? (and (:site-repl-configured? @state) (some? local-conn))
+              write-conn (if use-local? local-conn site-a-conn)
+              write-node (if use-local? node target-a)]
           (try
-            (let [res (s3/put-object! conn (:site-repl bkts) key body)]
+            (let [res (s3/put-object! write-conn (:site-repl bkts) key body)]
               (swap! state (fn [s]
                              (-> s
                                  (update :site-repl-writes (fnil inc 0))
                                  (assoc-in [:propagated-keys [:site-repl key]]
                                            {:kind :site-repl :bucket (:site-repl bkts) :key key :sha256 (:sha256 res)}))))
-              (assoc op :type :ok :value {:key key :node node :sha256 (:sha256 res)}))
+              (assoc op :type :ok :value {:key key :node write-node :sha256 (:sha256 res)}))
             (catch Throwable e (write-err op e))))
 
         :bitrot-put
         (let [{:keys [key seed size]} (:value op)
               payload (s3/deterministic-payload-bytes seed size)]
           (try
-            (let [res (s3/put-object! conn (:bitrot-heal bkts) key payload)]
+            (let [res (s3/put-object! site-a-conn (:bitrot-heal bkts) key payload)]
               (swap! state assoc-in [:bitrot-healthy key]
                      (assoc res :key key :bucket (:bitrot-heal bkts)))
               (assoc op :type :ok :value {:key key :sha256 (:sha256 res)}))
@@ -718,6 +759,9 @@
         :all-in-one-verify
         (let [site-a-ep (topo/endpoint-url (first (topo/site-a-nodes test)) (:s3-port test 9000))
               site-b-ep (or (:site-b-endpoint @state) (peer-endpoint-for test site-a-ep))
+              site-repl-expected? (boolean (or (topo/dual-site? (:topology test))
+                                               (seq (str (:site-peer-endpoint test)))))
+              tel-test (assoc test :telemetry-bucket (:bucket-repl bkts))
               c-b (s3/make-client {:endpoint site-b-ep
                                    :access-key (:access-key test)
                                    :secret-key (:secret-key test)
@@ -728,44 +772,65 @@
                                                 http test site-a-ep (:usage-fence @state)
                                                 (:usage-wait-sec test 45))
                   ;; Capture final telemetry snapshot and stop sampler
-                  final-snap (metrics/collect-cluster-telemetry test {:phase :active :http http})
+                  final-snap (metrics/collect-cluster-telemetry tel-test {:phase :active :http http})
                   samples (conj (vec (metrics/stop-telemetry-sampler! (:sampler @state))) final-snap)
                   _ (swap! state dissoc :sampler)
                   tel-summary (metrics/telemetry-delta-summary samples)
 
-                  ;; INV-1: Heal-Before-Propagate (verify active propagated objects exist & match SHA-256)
+                  ;; INV-1: Heal-Before-Propagate (never silently drop :site-repl when expected!)
                   active-prop-entries (filter (fn [{:keys [kind]}]
                                                 (case kind
                                                   :tier true
-                                                  :bucket-repl (boolean (:bucket-repl-configured? @state))
-                                                  :site-repl (boolean (:site-repl-configured? @state))
+                                                  :bucket-repl true
+                                                  :site-repl (or site-repl-expected?
+                                                                 (boolean (:site-repl-configured? @state)))
                                                   true))
                                               (vals (:propagated-keys @state)))
-                  prop-checks (mapv (fn [{:keys [bucket key sha256]}]
-                                      (let [target-conn (if (= bucket (:usage-ilm bkts)) conn c-b)
-                                            obs (observe-sha256 target-conn bucket key)]
-                                        {:bucket bucket :key key
-                                         :corrupt? (or (not (:found? obs))
-                                                       (not= sha256 (:sha256 obs)))}))
+                  prop-checks (mapv (fn [{:keys [kind bucket key sha256]}]
+                                      (if (and (= :site-repl kind) (not= site-a-ep site-b-ep))
+                                        (let [obs-a (observe-sha256 site-a-conn bucket key)
+                                              obs-b (observe-sha256 c-b bucket key)
+                                              err-n (+ (if (= :error (:found? obs-a)) 1 0)
+                                                       (if (= :error (:found? obs-b)) 1 0))]
+                                          {:bucket bucket :key key
+                                           :errors err-n
+                                           :corrupt? (or (not (:site-repl-configured? @state))
+                                                         (not= true (:found? obs-a))
+                                                         (not= sha256 (:sha256 obs-a))
+                                                         (not= true (:found? obs-b))
+                                                         (not= sha256 (:sha256 obs-b)))})
+                                        (let [target-conn (if (= bucket (:usage-ilm bkts)) site-a-conn c-b)
+                                              obs (observe-sha256 target-conn bucket key)]
+                                          {:bucket bucket :key key
+                                           :errors (if (= :error (:found? obs)) 1 0)
+                                           :corrupt? (or (and (= :bucket-repl kind)
+                                                              (not (:bucket-repl-configured? @state)))
+                                                         (not= true (:found? obs))
+                                                         (not= sha256 (:sha256 obs)))})))
                                     active-prop-entries)
                   inv1-corrupt (count (filter :corrupt? prop-checks))
 
                   ;; INV-2: No Tombstone Resurrection (foreground deletes + repl deletes + ILM expired keys)
+                  ;; Note: only `:found? false` (confirmed HTTP 404) counts as cleanly deleted;
+                  ;; both `:found? true` and `:found? :error` fail INV-2!
                   fg-del-checks (mapv (fn [k]
-                                        (let [obs (observe-sha256 conn (:fg-traffic bkts) k)]
+                                        (let [obs (observe-sha256 site-a-conn (:fg-traffic bkts) k)]
                                           {:bucket (:fg-traffic bkts) :key k
-                                           :resurrected? (boolean (:found? obs))}))
+                                           :errors (if (= :error (:found? obs)) 1 0)
+                                           :resurrected? (not (false? (:found? obs)))}))
                                       (:fg-deleted @state))
                   repl-del-checks (mapv (fn [k]
-                                          (let [obs (observe-sha256 conn (:bucket-repl bkts) k)]
+                                          (let [obs (observe-sha256 site-a-conn (:bucket-repl bkts) k)]
                                             {:bucket (:bucket-repl bkts) :key k
-                                             :resurrected? (boolean (:found? obs))}))
+                                             :errors (if (= :error (:found? obs)) 1 0)
+                                             :resurrected? (not (false? (:found? obs)))}))
                                         (:repl-deleted @state))
                   ilm-del-checks (if (:ilm-configured? @state)
                                    (mapv (fn [[k _meta]]
-                                           (let [obs (observe-sha256 conn (:usage-ilm bkts) k)]
+                                           (let [obs (observe-sha256 site-a-conn (:usage-ilm bkts) k)]
                                              {:bucket (:usage-ilm bkts) :key k
-                                              :resurrected? (boolean (:found? obs))}))
+                                              :errors (if (= :error (:found? obs)) 1 0)
+                                              :resurrected? (not (false? (:found? obs)))}))
                                          (:expiring-keys @state))
                                    [])
                   del-checks (vec (concat fg-del-checks repl-del-checks ilm-del-checks))
@@ -774,60 +839,95 @@
                   ;; INV-3: WORM Supremacy
                   worm-entries (vals (:worm-keys @state))
                   worm-checks (mapv (fn [{:keys [bucket key version-id sha256]}]
-                                      (let [obs (observe-sha256 conn bucket key :version-id version-id)]
+                                      (let [obs (observe-sha256 site-a-conn bucket key :version-id version-id)]
                                         {:key key
-                                         :intact? (and (:found? obs) (= sha256 (:sha256 obs)))}))
+                                         :errors (if (= :error (:found? obs)) 1 0)
+                                         :intact? (and (= true (:found? obs)) (= sha256 (:sha256 obs)))}))
                                     worm-entries)
                   inv3-violations (count (remove :intact? worm-checks))
 
                   ;; INV-4: ILM-Repl Convergence & Zero Loop
-                  repl-mrf-doc (admin/response-json
-                                (try (admin/replication-mrf! {:http http :endpoint site-a-ep
-                                                              :access-key (:access-key test)
-                                                              :secret-key (:secret-key test)})
-                                     (catch Throwable _ {:status 0})))
-                  repl-stalled (long (or (get repl-mrf-doc "pending_count")
-                                         (get repl-mrf-doc "failed_count")
-                                         0))
-                  missing-dms (count (for [k (:repl-deleted @state)
-                                           :let [obs (observe-sha256 c-b (:repl-target bkts) k)]
-                                           :when (:found? obs)]
-                                       k))
-                  site-vers (try (s3/list-versions! conn (:site-repl bkts)) (catch Throwable _ nil))
+                  repl-mrf-resp (try
+                                  (admin/replication-mrf! {:http http
+                                                           :endpoint site-a-ep
+                                                           :bucket (:bucket-repl bkts)
+                                                           :aggregate? true
+                                                           :access-key (:access-key test)
+                                                           :secret-key (:secret-key test)})
+                                  (catch Throwable e {:status 0 :body (or (.getMessage e) "")}))
+                  repl-mrf-counts (admin/parse-replication-mrf-counts repl-mrf-resp)
+                  repl-bootstrap-failed? (or (not (:bucket-repl-configured? @state))
+                                             (and site-repl-expected?
+                                                  (not (:site-repl-configured? @state))))
+                  repl-stalled (cond
+                                 repl-bootstrap-failed?
+                                 (inc (long (:total repl-mrf-counts 0)))
+                                 (some? repl-mrf-counts)
+                                 (long (:total repl-mrf-counts))
+                                 :else nil)
+                  dm-checks (mapv (fn [k]
+                                    (let [obs (observe-sha256 c-b (:repl-target bkts) k)]
+                                      {:key k
+                                       :errors (if (= :error (:found? obs)) 1 0)
+                                       :missing-dm? (not (false? (:found? obs)))}))
+                                  (:repl-deleted @state))
+                  missing-dms (count (filter :missing-dm? dm-checks))
+                  site-vers (try (s3/list-versions! site-a-conn (:site-repl bkts)) (catch Throwable _ nil))
                   site-put-count (max 1 (long (:site-repl-writes @state 1)))
-                  repl-loop? (boolean (and site-vers
-                                           (> (count (:versions site-vers)) (* 10 (+ 4 site-put-count)))))
+                  repl-loop? (if (nil? site-vers)
+                               true
+                               (> (count (:versions site-vers)) (* 10 (+ 4 site-put-count))))
 
-                  ;; INV-5: Certified Usage Ground-Truth Convergence
-                  fg-live (try (count (s3/list-objects! conn (:fg-traffic bkts))) (catch Throwable _ nil))
+                  ;; INV-5: Certified Usage Ground-Truth Convergence (list failure is never masked as 0!)
+                  fg-live (try (count (s3/list-objects! site-a-conn (:fg-traffic bkts))) (catch Throwable _ nil))
                   fg-reported (get-in doc ["buckets_usage" (:fg-traffic bkts) "objects_count"])
-                  usage-mismatches (if (and (number? fg-live) (number? fg-reported)
-                                            (not (== fg-live fg-reported)))
-                                     1 0)
                   site-usage-sz (get-in doc ["buckets_usage" (:site-repl bkts) "size"])
-                  site-live-sz (try (reduce + 0 (map #(long (:size % 0)) (s3/list-objects! conn (:site-repl bkts))))
+                  site-live-sz (try (reduce + 0 (map #(long (:size % 0))
+                                                     (s3/list-objects! site-a-conn (:site-repl bkts))))
                                     (catch Throwable _ nil))
-                  site-size-inflated? (boolean (and (number? site-usage-sz) (number? site-live-sz)
-                                                    (> (long site-usage-sz)
-                                                       (max (* 10 (max 1024 (long site-live-sz)))
-                                                            (+ (long site-live-sz) (* 10 1024 1024))))))
+                  usage-mismatches (+ (if (and (number? fg-live) (number? fg-reported)
+                                               (== fg-live fg-reported))
+                                        0 1)
+                                      (if (and (number? site-live-sz) (number? site-usage-sz))
+                                        0 1))
+                  site-size-inflated? (if (and (number? site-usage-sz) (number? site-live-sz))
+                                        (> (long site-usage-sz)
+                                           (max (* 10 (max 1024 (long site-live-sz)))
+                                                (+ (long site-live-sz) (* 10 1024 1024))))
+                                        true)
 
                   ;; INV-7: Unrecoverable Bitrot Containment
-                  mrf-doc (admin/response-json
-                           (try (admin/mrf-status! {:http http :endpoint site-a-ep
+                  mrf-resp (try (admin/mrf-status! {:http http :endpoint site-a-ep
                                                     :access-key (:access-key test)
                                                     :secret-key (:secret-key test)})
-                                (catch Throwable _ {:status 0})))
-                  healthy-bitrot-ok? (every? (fn [{:keys [bucket key version-id sha256]}]
-                                               (let [obs (observe-sha256 conn bucket key :version-id version-id)]
-                                                 (and (:found? obs) (= sha256 (:sha256 obs)))))
-                                             (vals (:bitrot-healthy @state)))
+                                (catch Throwable e {:status 0 :body (or (.getMessage e) "")}))
+                  mrf-resp-list (try (admin/mrf-responsibilities! {:http http :endpoint site-a-ep
+                                                                   :access-key (:access-key test)
+                                                                   :secret-key (:secret-key test)})
+                                     (catch Throwable e {:status 0 :body (or (.getMessage e) "")}))
+                  mrf-pending (or (admin/extract-mrf-pending-count mrf-resp)
+                                  (admin/extract-mrf-pending-count mrf-resp-list))
+                  bitrot-checks (mapv (fn [{:keys [bucket key version-id sha256]}]
+                                        (let [obs (observe-sha256 site-a-conn bucket key :version-id version-id)]
+                                          {:key key
+                                           :errors (if (= :error (:found? obs)) 1 0)
+                                           :intact? (and (= true (:found? obs)) (= sha256 (:sha256 obs)))}))
+                                      (vals (:bitrot-healthy @state)))
+                  healthy-bitrot-ok? (and (seq bitrot-checks) (every? :intact? bitrot-checks))
 
-                  ;; INV-8: Post-recovery foreground probe + budget/pacing/concurrency
+                  ;; INV-8: Post-recovery foreground probe + S3 verify errors + budget/pacing/concurrency
                   fg-probe-err (try
-                                 (s3/list-objects! conn (:fg-traffic bkts) :prefix "fg/")
+                                 (s3/list-objects! site-a-conn (:fg-traffic bkts) :prefix "fg/")
                                  0
                                  (catch Throwable _ 1))
+                  s3-verify-errors (+ (reduce + 0 (map :errors prop-checks))
+                                      (reduce + 0 (map :errors del-checks))
+                                      (reduce + 0 (map :errors worm-checks))
+                                      (reduce + 0 (map :errors dm-checks))
+                                      (reduce + 0 (map :errors bitrot-checks))
+                                      (if (nil? site-vers) 1 0)
+                                      (if (nil? fg-live) 1 0)
+                                      (if (nil? site-live-sz) 1 0))
                   pacing-total (long (get-in tel-summary [:pacing-delta :total-pacing-events] 0))
                   conc-last (get-in tel-summary [:concurrency-limit :last])]
               (assoc op :type :ok :value
@@ -835,7 +935,7 @@
                       :telemetry-summary tel-summary
                       :inv1-propagated-checked (count prop-checks)
                       :inv1-corrupt-propagated inv1-corrupt
-                      :inv2-deleted-checked (max 1 (count del-checks))
+                      :inv2-deleted-checked (count del-checks)
                       :inv2-resurrected-keys inv2-resurrected
                       :inv3-worm-checked (count worm-checks)
                       :inv3-worm-violations inv3-violations
@@ -850,12 +950,12 @@
                       :inv6-checkpoint-stalled? (zero? (long (:objects-scanned-delta tel-summary 0)))
                       :inv6-status-lock-timeouts (long (:status-lock-timeouts @state 0))
                       :inv7-scanner-wedged? (zero? (long (:objects-scanned-delta tel-summary 0)))
-                      :inv7-mrf-retry-storm? (> (long (or (get mrf-doc "pending_count") 0)) 1000)
+                      :inv7-mrf-retry-storm? (when (number? mrf-pending) (> (long mrf-pending) 1000))
                       :inv7-healthy-duties-blocked? (not healthy-bitrot-ok?)
-                      :inv8-post-recovery-errors fg-probe-err
-                      :inv8-disk-io-budget-ok? (boolean (get-in tel-summary [:disk-io-budget :within-budget?] true))
+                      :inv8-post-recovery-errors (+ fg-probe-err s3-verify-errors)
+                      :inv8-disk-io-budget-ok? (true? (get-in tel-summary [:disk-io-budget :within-budget?]))
                       :inv8-pacing-engaged? (pos? pacing-total)
-                      :inv8-concurrency-recovered? (if (number? conc-last) (> (long conc-last) 1) true)}))
+                      :inv8-concurrency-recovered? (and (number? conc-last) (> (long conc-last) 1))}))
             (finally
               (s3/close-client! c-b)))))))
 
@@ -866,7 +966,9 @@
         (swap! state dissoc :sampler))))
 
   (close! [_ _test]
-    (s3/close-client! conn)
+    (s3/close-client! site-a-conn)
+    (when (and local-conn (not (identical? local-conn site-a-conn)))
+      (s3/close-client! local-conn))
     (admin/close-http-client! http)))
 
 (defn scanner-all-responsibilities-workload
@@ -882,11 +984,11 @@
         fg-put (fn [_ _]
                  (let [i (swap! seq-id inc)]
                    {:type :invoke :f :fg-put
-                    :value {:key (str "fg/k-" (mod i 16))
+                    :value {:key (str "fg/live-" (mod i 16))
                             :body (str "fg-payload-" i)}}))
         fg-get (fn [_ _]
                  {:type :invoke :f :fg-get
-                  :value {:key (str "fg/k-" (rand-int 16))}})
+                  :value {:key (str "fg/live-" (rand-int 16))}})
         fg-range (fn [_ _]
                    {:type :invoke :f :fg-range-get
                     :value {:key (str "fg/hot-" (rand-int 4))}})
@@ -902,10 +1004,11 @@
         repl-put (fn [_ _]
                    (let [i (swap! seq-id inc)]
                      {:type :invoke :f :repl-put
-                      :value {:key (str "prod/dyn-" (mod i 8)) :body (str "repl-payload-" i)}}))
+                      :value {:key (str "prod/dyn-" (+ 4 (mod i 4)))
+                              :body (str "repl-payload-" i)}}))
         repl-del (fn [_ _]
                    {:type :invoke :f :repl-delete
-                    :value {:key (str "prod/del-" (rand-int 4))}})
+                    :value {:key (str "prod/dyn-" (rand-int 4))}})
         site-put (fn [_ _]
                    (let [i (swap! seq-id inc)]
                      {:type :invoke :f :site-repl-put
@@ -917,7 +1020,7 @@
                                 :seed (+ 10000 i)
                                 :size non-inline-size}}))
         poll-op (fn [_ _] {:type :invoke :f :telemetry-poll})]
-    {:client (AllInOneScannerClient. nil nil nil state)
+    {:client (AllInOneScannerClient. nil nil nil nil nil state)
      :db-env all-six-scanner-env
      :silent-bitrot-buckets [(:bitrot-heal all-in-one-buckets)
                              (:usage-ilm all-in-one-buckets)
@@ -937,10 +1040,11 @@
 (defrecord ForegroundSlaClient [conn http node state]
   client/Client
   (open! [this test node]
-    (assoc this
-           :conn (make-node-s3 test node)
-           :http (admin/make-http-client (:request-timeout-ms test 5000))
-           :node node))
+    (let [target-node (topo/site-a-peer-for-node test node)]
+      (assoc this
+             :conn (make-node-s3 test target-node)
+             :http (admin/make-http-client (:request-timeout-ms test 5000))
+             :node target-node)))
 
   (setup! [_ test]
     (locking state
@@ -951,41 +1055,59 @@
             (s3/ensure-bucket! c fg-bkt :versioned? false)
             (doseq [i (range 16)]
               (s3/put-object! c fg-bkt (str "sla/k-" i)
-                              (s3/deterministic-payload-bytes (+ 500 i) 16384)))
+                              (s3/deterministic-payload-bytes (+ 500 i) 16384))
+              (s3/put-object! c fg-bkt (str "sla/tmp-" i)
+                              (s3/deterministic-payload-bytes (+ 1500 i) 16384)))
             (finally
-              (s3/close-client! c))))
-        (let [phase-atom (atom :baseline)
-              sampler (metrics/start-telemetry-sampler!
-                       test
-                       {:interval-ms (:telemetry-interval-ms test 2000)
-                        :phase-atom phase-atom
-                        :output-path (or (:telemetry-output-path test) "telemetry.jsonl")})]
-          (swap! state assoc :phase-atom phase-atom :sampler sampler :setup-done? true)))))
+              (s3/close-client! c)))
+          (let [phase-atom (atom :baseline)
+                tel-test (assoc test :telemetry-bucket fg-bkt)
+                sampler (metrics/start-telemetry-sampler!
+                         tel-test
+                         {:interval-ms (:telemetry-interval-ms test 2000)
+                          :phase-atom phase-atom
+                          :output-path (or (:telemetry-output-path test) "telemetry.jsonl")})]
+            (swap! state assoc :phase-atom phase-atom :sampler sampler :setup-done? true))))))
 
   (invoke! [_ test op]
     (let [fg-bkt (:fg-traffic all-in-one-buckets)]
       (case (:f op)
         :phase-marker
-        (let [p (or (:phase op) (get-in op [:value :phase]))]
-          (when-let [pa (:phase-atom @state)]
+        (let [p (or (:phase op) (get-in op [:value :phase]))
+              pa (:phase-atom @state)
+              prev-p (when pa @pa)]
+          (when pa
             (reset! pa p))
+          (when (and (not= prev-p p) (:sampler @state))
+            (try
+              (let [tel-bkt (if (:seeded? @state) (:bucket-repl all-in-one-buckets) fg-bkt)
+                    snap (metrics/collect-cluster-telemetry
+                          (assoc test :telemetry-bucket tel-bkt)
+                          {:phase p :http http})]
+                (swap! (:samples (:sampler @state)) conj snap))
+              (catch Throwable _)))
           (info "Foreground SLA entering phase" p)
           (assoc op :type :ok :phase p :value {:phase p}))
 
         :phase-transition
         (let [target-phase (get-in op [:value :to] :scanner-active)]
+          ;; Switch @phase-atom to :transition BEFORE seeding debt or restarting nodes
+          ;; so :baseline telemetry is never polluted!
+          (when-let [pa (:phase-atom @state)]
+            (reset! pa :transition))
           (info "Transitioning cluster to phase" target-phase ": seeding all-6 debt and enabling scanner")
           ;; Seed all 6 scanner work-source buckets & debt before enabling scanner
           (seed-all-six-responsibilities! test state)
           ;; Reconfigure cluster in-place with all 6 duties active & default production speed
-          (let [reconf (rdb/reconfigure-and-restart-cluster! test all-six-scanner-env)]
+          (let [reconf (rdb/reconfigure-and-restart-cluster! test all-six-scanner-env)
+                tel-test (assoc test :telemetry-bucket (:bucket-repl all-in-one-buckets))]
+            ;; Capture the initial boundary snapshot for target-phase FIRST, then switch @phase-atom
+            (when-let [s (:sampler @state)]
+              (let [snap (metrics/collect-cluster-telemetry tel-test {:phase target-phase :http http})]
+                (swap! (:samples s) conj snap)))
             (when-let [pa (:phase-atom @state)]
               (reset! pa target-phase))
-            ;; Record an immediate boundary sample for the new phase
-            (when-let [s (:sampler @state)]
-              (let [snap (metrics/collect-cluster-telemetry test {:phase target-phase :http http})]
-                (swap! (:samples s) conj snap)))
-            (assoc op :type :ok :phase target-phase :value reconf)))
+            (assoc op :type :ok :phase :transition :value reconf)))
 
         :put
         (timed-op op
@@ -1039,7 +1161,10 @@
                 (catch Throwable e (write-err op e))))))
 
         :telemetry-summary
-        (let [final-snap (metrics/collect-cluster-telemetry test {:phase :recovery :http http})
+        (let [tel-bkt (if (:seeded? @state) (:bucket-repl all-in-one-buckets) fg-bkt)
+              final-snap (metrics/collect-cluster-telemetry
+                          (assoc test :telemetry-bucket tel-bkt)
+                          {:phase :recovery :http http})
               raw-samples (conj (vec (metrics/stop-telemetry-sampler! (:sampler @state))) final-snap)
               _ (swap! state dissoc :sampler)
               by-phase (into {}
@@ -1062,9 +1187,12 @@
   "Generate steady mixed S3 foreground operations tagged with `phase`."
   [phase seq-id rate]
   (let [put-op (fn [_ _]
-                 (let [i (swap! seq-id inc)]
+                 (let [i (swap! seq-id inc)
+                       k (if (even? i)
+                           (str "sla/k-" (mod (quot i 2) 16))
+                           (str "sla/tmp-" (mod (quot i 2) 16)))]
                    {:type :invoke :f :put :phase phase
-                    :value {:key (str "sla/k-" (mod i 32)) :seed i :size 16384}}))
+                    :value {:key k :seed i :size 16384}}))
         get-op (fn [_ _]
                  {:type :invoke :f :get :phase phase
                   :value {:key (str "sla/k-" (rand-int 16))}})
