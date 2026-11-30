@@ -213,6 +213,10 @@
    :pool-clear              "/rustfs/admin/v3/pools/clear"
    :site-repl-status        "/rustfs/admin/v3/site-replication/status"
    :site-repl-info          "/rustfs/admin/v3/site-replication/info"
+   :site-repl-add           "/rustfs/admin/v3/site-replication/add"
+   :site-repl-remove        "/rustfs/admin/v3/site-replication/remove"
+   :site-repl-resync        "/rustfs/admin/v3/site-replication/resync"
+   :metrics-cluster         "/rustfs/v2/metrics/cluster"
    :pool-decommission       "/rustfs/admin/v3/decommission/status"
    :pool-status             "/rustfs/admin/v3/decommission/status"
    :rebalance-start         "/rustfs/admin/v3/rebalance/start"
@@ -502,6 +506,224 @@
                    :access-key access-key
                    :secret-key secret-key
                    :timeout-ms timeout-ms}))
+
+(defn site-replication-add!
+  "Bootstrap or add peer sites into a RustFS site-replication peer group via
+  `PUT /rustfs/admin/v3/site-replication/add`.
+  `sites` is a sequence of `{:name :endpoint :access-key :secret-key}` maps."
+  [{:keys [http endpoint sites access-key secret-key timeout-ms]
+    :or {timeout-ms 15000}}]
+  (let [entries (mapv (fn [{:keys [name endpoint access-key secret-key]}]
+                        (format "{\"name\":\"%s\",\"endpoint\":\"%s\",\"accessKey\":\"%s\",\"secretKey\":\"%s\"}"
+                                (json-escape name)
+                                (json-escape endpoint)
+                                (json-escape access-key)
+                                (json-escape secret-key)))
+                      sites)
+        body (str "[" (str/join "," entries) "]")]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-add paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-remove!
+  "Remove one or more sites (or `:all? true`) from site replication via
+  `PUT /rustfs/admin/v3/site-replication/remove`."
+  [{:keys [http endpoint sites all? access-key secret-key timeout-ms]
+    :or {all? false timeout-ms 15000}}]
+  (let [site-arr (str "[" (str/join "," (map #(str "\"" (json-escape %) "\"") (or sites []))) "]")
+        body (format "{\"sites\":%s,\"all\":%s}" site-arr (boolean all?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "PUT"
+                     :path (:site-repl-remove paths)
+                     :body body
+                     :headers {"content-type" "application/json"}
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-resync!
+  "Trigger or query a site-replication resync via
+  `POST /rustfs/admin/v3/site-replication/resync`."
+  [{:keys [http endpoint action sites buckets access-key secret-key timeout-ms]
+    :or {action "start" timeout-ms 15000}}]
+  (let [qs (->> (cond-> []
+                  (seq action) (conj (str "action=" (encode-segment action)))
+                  (seq sites) (conj (str "sites=" (encode-segment (str/join "," sites))))
+                  (seq buckets) (conj (str "buckets=" (encode-segment (str/join "," buckets)))))
+                (str/join "&"))
+        path (if (seq qs)
+               (str (:site-repl-resync paths) "?" qs)
+               (:site-repl-resync paths))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "POST"
+                     :path path
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-status!
+  "Fetch `GET /rustfs/admin/v3/site-replication/status`."
+  [{:keys [http endpoint buckets? users? policies? groups? access-key secret-key timeout-ms]
+    :or {buckets? true users? false policies? false groups? false timeout-ms 5000}}]
+  (let [qs (format "buckets=%s&users=%s&policies=%s&groups=%s"
+                   (boolean buckets?) (boolean users?) (boolean policies?) (boolean groups?))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path (str (:site-repl-status paths) "?" qs)
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn site-replication-info!
+  "Fetch `GET /rustfs/admin/v3/site-replication/info`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:site-repl-info paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scanner-status!
+  "Fetch `GET /rustfs/admin/v3/scanner/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:scanner-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn data-usage!
+  "Fetch `GET /rustfs/admin/v3/datausageinfo`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:data-usage paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn background-heal-status!
+  "Fetch `GET /rustfs/admin/v3/background-heal/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:background-heal-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn mrf-status!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn mrf-responsibilities!
+  "Fetch `GET /rustfs/admin/v4/heal/mrf/cluster/responsibilities`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:mrf-responsibilities paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn replication-mrf!
+  "Fetch `GET /rustfs/admin/v3/replication/mrf` (optional `:bucket` filter)."
+  [{:keys [http endpoint bucket access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (let [path (if (seq bucket)
+               (str (:replication-mrf paths) "?bucket=" (encode-segment bucket))
+               (:replication-mrf paths))]
+    (admin-request! {:http http
+                     :endpoint endpoint
+                     :method "GET"
+                     :path path
+                     :access-key access-key
+                     :secret-key secret-key
+                     :timeout-ms timeout-ms})))
+
+(defn tier-stats!
+  "Fetch `GET /rustfs/admin/v3/tier-stats`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:tier-stats paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn ilm-expiry-status!
+  "Fetch `GET /rustfs/admin/v3/ilm/expiry/status`."
+  [{:keys [http endpoint access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (:ilm-expiry-status paths)
+                   :access-key access-key
+                   :secret-key secret-key
+                   :timeout-ms timeout-ms}))
+
+(defn scrape-prometheus-metrics
+  "Scrape Prometheus exposition text from `endpoint` at configurable `path`
+  (default `\"/metrics\"`). Supports three auth modes:
+    - `:bearer-token` -> sends `Authorization: Bearer <token>`
+    - `:auth-mode :public` (or no credentials) -> unauthenticated HTTP GET
+    - `:auth-mode :sigv4` (or when `:access-key` + `:secret-key` are supplied
+      without `:bearer-token` and `:auth-mode` is not `:public`) -> SigV4 signed GET.
+  Returns `{:status int :body string :headers map :ok? bool :path string}`."
+  [{:keys [http endpoint path bearer-token auth-mode access-key secret-key region timeout-ms]
+    :or {path "/metrics" region "us-east-1" timeout-ms 5000}}]
+  (let [norm-path (if (str/starts-with? (str path) "/") (str path) (str "/" path))
+        use-bearer? (not (str/blank? bearer-token))
+        use-sigv4? (and (not use-bearer?)
+                        (not= :public auth-mode)
+                        (not (str/blank? access-key))
+                        (not (str/blank? secret-key)))
+        headers (cond-> {"accept" "text/plain; version=0.0.4, */*; q=0.1"}
+                  use-bearer? (assoc "authorization" (str "Bearer " bearer-token)))
+        resp (admin-request! {:http http
+                              :endpoint endpoint
+                              :method "GET"
+                              :path norm-path
+                              :headers headers
+                              :access-key (when use-sigv4? access-key)
+                              :secret-key (when use-sigv4? secret-key)
+                              :region region
+                              :timeout-ms timeout-ms})]
+    (assoc resp
+           :ok? (and (number? (:status resp)) (<= 200 (:status resp) 299))
+           :path norm-path)))
 
 (defn pool-entries [document]
   (cond

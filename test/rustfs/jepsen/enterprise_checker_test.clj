@@ -1,6 +1,6 @@
 (ns rustfs.jepsen.enterprise-checker-test
   "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
-  Jepsen checkers and workload registry completeness (39 total workloads)."
+  Jepsen checkers and workload registry completeness (41 total workloads)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -18,11 +18,13 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 39 (count workloads/workloads)))
+  (is (= 41 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
-  (is (= 7 (count workloads/scanner-workloads)))
+  (is (= 9 (count workloads/scanner-workloads)))
+  (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
+  (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))

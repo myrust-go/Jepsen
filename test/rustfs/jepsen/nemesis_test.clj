@@ -114,9 +114,10 @@
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
-  (testing "supported-faults includes all 13 fault injectors"
-    (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :disk-full
-             :crash-all :asymmetric-partition :clock :clock-jump}
+  (testing "supported-faults includes all 16 fault injectors"
+    (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
+             :disk-full :crash-all :asymmetric-partition :site-wan-partition :site-wan-clog
+             :clock :clock-jump}
            rnem/supported-faults)))
 
   (testing "readonly-drive nemesis sets chmod 0555, verifies read-only, and restores original mode"
@@ -222,4 +223,44 @@
                (:value (nemesis/invoke! cj test {:f :jump-clock}))))
         (is (= ["n1"] (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))
         (is (= [:date :-s "+45 days"] (first @cmds)))
-        (is (clojure.string/includes? (last (second @cmds)) "-45 days"))))))
+        (is (clojure.string/includes? (last (second @cmds)) "-45 days")))))
+
+  (testing "clock-jump nemesis supports :clock-jump-scope :cluster across all active nodes"
+    (let [test {:nodes ["n1" "n2" "n3"] :topology :3x2 :clock-jump-days 30 :clock-jump-scope :cluster}
+          jumped-nodes (atom [])
+          cj (rnem/clock-jump-nemesis)]
+      (with-redefs [c/on-nodes (fn [t [node] f] (swap! jumped-nodes conj node) {node (f t node)})
+                    c/exec (fn [& _] "")]
+        (let [res (nemesis/invoke! cj test {:f :jump-clock})]
+          (is (= :cluster (get-in res [:value :scope])))
+          (is (= ["n1" "n2" "n3"] (get-in res [:value :nodes])))
+          (is (= ["n1" "n2" "n3"] @jumped-nodes)))
+        (is (= #{"n1" "n2" "n3"} (set (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))))))
+
+  (testing "silent-bitrot nemesis corrupts shards without calling manual heal API"
+    (let [test {:nodes ["n1"] :topology :3x2 :silent-bitrot-buckets ["bkt-bitrot-heal"]}
+          heal-called? (atom false)
+          sb (rnem/silent-bitrot-fault-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    rnem/trigger-deep-heal! (fn [_] (reset! heal-called? true))
+                    rnem/snapshot-drive-files! (fn [_ _ _ _]
+                                                 {"/var/lib/rustfs/data1/bkt-bitrot-heal/obj/part.1"
+                                                  {:size 100 :sha256 "aaa"}})
+                    rnem/inject-bitrot-on-node! (fn [_ node idx bkt]
+                                                  {:node node :dir (str "/var/lib/rustfs/data" idx "/" bkt)
+                                                   :part-flipped 1 :part-truncated 0 :xl-meta-corrupted 0
+                                                   :injected? true})]
+        (let [res (nemesis/invoke! sb test {:f :inject-silent-bitrot})]
+          (is (true? (get-in res [:value :injected?])))
+          (is (false? (get-in res [:value :manual-heal-called?])))
+          (is (false? @heal-called?))))))
+
+  (testing "site-wan-partition-plan isolates Site A from Site B on :dual-3x2 and skips single-site"
+    (let [dual-test {:topology :dual-3x2
+                     :nodes ["a1" "a2" "a3" "b1" "b2" "b3"]
+                     :s3-port 9000}
+          plan (rnem/site-wan-partition-plan dual-test)]
+      (is (= ["a1" "a2" "a3"] (:site-a plan)))
+      (is (= ["b1" "b2" "b3"] (:site-b plan)))
+      (is (= 18 (count (:drops plan))))
+      (is (nil? (rnem/site-wan-partition-plan {:topology :3x2 :nodes ["n1" "n2" "n3"] :s3-port 9000}))))))
