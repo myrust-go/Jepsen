@@ -35,6 +35,17 @@
            (not-any? some? [(.getUserInfo uri) (.getQuery uri) (.getFragment uri)])))
     (catch IllegalArgumentException _ false)))
 
+(defn parse-env-kv
+  "Parse a `KEY=VALUE` string into `[key value]`, returning `nil` if malformed."
+  [s]
+  (when (string? s)
+    (let [idx (str/index-of s "=")]
+      (when (and idx (pos? idx))
+        (let [k (str/trim (subs s 0 idx))
+              v (subs s (inc idx))]
+          (when-not (str/blank? k)
+            [k v]))))))
+
 (def ^:private expand-from-single-pool-workloads
   #{:expansion-decommission-all-features
     :expansion-rebalance-all-features
@@ -42,12 +53,12 @@
     :hot-reload-decommission-all-features})
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 7 scanner + 4 composite = 41 workloads)."
+   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 4 composite = 43 workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -57,11 +68,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, composite, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :composite :all}
-               "Must be one of: core, storage, enterprise, scanner, composite, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -96,6 +107,41 @@
     :default 45
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be positive."]]
+
+   [nil "--clock-jump-scope SCOPE" "Scope for :clock-jump nemesis (single or cluster)."
+    :default :single
+    :parse-fn keyword
+    :validate [#{:single :cluster} "Must be one of: single, cluster."]]
+
+   [nil "--rustfs-env K=V" "Extra RustFS server environment variable (repeatable, e.g. --rustfs-env RUSTFS_SCANNER_SPEED=default)."
+    :default {}
+    :parse-fn parse-env-kv
+    :validate [some? "Use KEY=VALUE format (e.g. RUSTFS_SCANNER_SPEED=default)."]
+    :assoc-fn (fn [m k [ek ev]] (update m k (fnil assoc {}) (keyword ek) ev))]
+
+   [nil "--baseline-secs SEC" "Baseline phase duration in seconds for phased SLA workloads (e.g. :scanner-foreground-sla)."
+    :default 60
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--sla-p99-ratio RATIO" "Max allowed P99 latency inflation ratio (active / baseline) for foreground SLA checks."
+    :default 1.20
+    :parse-fn #(Double/parseDouble %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--sla-p99-ms MS" "Optional absolute ceiling in milliseconds on active-phase P99 foreground latency."
+    :default nil
+    :parse-fn #(Double/parseDouble %)
+    :validate [pos? "Must be positive."]]
+
+   [nil "--sla-min-tput-ratio RATIO" "Minimum allowed foreground throughput retention ratio (active / baseline, in (0, 1])."
+    :default 0.92
+    :parse-fn #(Double/parseDouble %)
+    :validate [#(and (pos? %) (<= % 1.0)) "Must be in (0, 1]."]]
+
+   [nil "--metrics-path PATH" "HTTP path for scraping Prometheus metrics from RustFS nodes."
+    :default "/metrics"
+    :validate [#(and (string? %) (str/starts-with? % "/")) "Must start with '/'."]]
 
    [nil "--webhook-advertise-host HOST" "Hostname or IP that RustFS nodes use to reach Jepsen's embedded notification webhook sink."
     :default "control"]
@@ -186,11 +232,13 @@
                 (max 2 (long (:pools opts 2)))
                 (long (:pools opts 1)))
         active-pools-atom (atom (if expand-single? 1 pools))
+        dynamic-env-atom (atom {})
         nodes (topo/resolve-nodes (:nodes opts) (:topology opts) (:host-template opts) pools)
         db-impl (rdb/db)
         opts' (assoc opts
                      :pools pools
                      :active-pools-atom active-pools-atom
+                     :dynamic-env-atom dynamic-env-atom
                      :nodes nodes
                      :db db-impl)
         workload ((get rwork/workloads (:workload opts')) opts')
@@ -217,29 +265,33 @@
                          (gen/log "Verifying post-heal S3 readiness across all cluster nodes")
                          (gen/nemesis {:type :info :f :wait-cluster-ready}))))
         warmup (gen/clients (:warmup-generator workload))
-        full-gen (if-let [fg (:final-generator workload)]
-                   (gen/phases warmup during-gen
-                               recovery-gen
-                               (gen/log "Running final post-heal verification")
-                               (gen/clients fg))
-                   (gen/phases warmup during-gen recovery-gen))]
+        full-gen (if-let [phased-fn (:phased-generator-fn workload)]
+                   (phased-fn opts' nem-pkg recovery-gen)
+                   (if-let [fg (:final-generator workload)]
+                     (gen/phases warmup during-gen
+                                 recovery-gen
+                                 (gen/log "Running final post-heal verification")
+                                 (gen/clients fg))
+                     (gen/phases warmup during-gen recovery-gen)))]
     (merge tests/noop-test
            opts'
-           {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts')))
-            :os (if (:skip-os-setup opts') os/noop debian/os)
-            :db db-impl
-            :client (:client workload)
-            :nemesis full-nemesis
-            :pure-generators true
-            :plot {:nemeses (:perf nem-pkg)}
-            :checker (checker/compose
-                      {:perf (checker/perf {:nemeses (:perf nem-pkg)})
-                       :stats (rcheck/operation-stats-checker)
-                       :exceptions (checker/unhandled-exceptions)
-                       :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
-                       :timeline (timeline/html)
-                       :workload (:checker workload)})
-            :generator full-gen})))
+           (cond-> {:name (str "rustfs-" (name (:topology opts')) "-" (name (:workload opts')))
+                    :os (if (:skip-os-setup opts') os/noop debian/os)
+                    :db db-impl
+                    :client (:client workload)
+                    :nemesis full-nemesis
+                    :pure-generators true
+                    :plot {:nemeses (:perf nem-pkg)}
+                    :checker (checker/compose
+                              {:perf (checker/perf {:nemeses (:perf nem-pkg)})
+                               :stats (rcheck/operation-stats-checker)
+                               :exceptions (checker/unhandled-exceptions)
+                               :nemesis-exceptions (rcheck/nemesis-exceptions-checker)
+                               :timeline (timeline/html)
+                               :workload (:checker workload)})
+                    :generator full-gen}
+             (:db-env workload) (assoc :workload-db-env (:db-env workload))
+             (:silent-bitrot-buckets workload) (assoc :silent-bitrot-buckets (:silent-bitrot-buckets workload))))))
 
 (defn all-tests
   "Matrix of workloads for `lein run test-all` selected by `--suite`."
@@ -249,6 +301,7 @@
                    :storage (sort (keys rwork/storage-workloads))
                    :enterprise (sort (keys rwork/enterprise-workloads))
                    :scanner (sort (keys rwork/scanner-workloads))
+                   :scanner-full (sort (keys rwork/scanner-full-workloads))
                    :composite (sort (keys rwork/composite-workloads))
                    :all (sort (keys rwork/workloads)))]
     (for [w selected]

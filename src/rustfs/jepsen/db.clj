@@ -14,6 +14,7 @@
             [jepsen.control :as c]
             [jepsen.control.util :as cu]
             [jepsen.db :as db]
+            [jepsen.util :as util]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo]))
@@ -123,18 +124,20 @@
             (str/trim (str (c/exec :stat :-c "%d" (topo/data-dir i)))))
           (range 1 (inc drives)))))
 
-(defn active-pool-count
-  [test]
-  (if-let [a (:active-pools-atom test)]
-    @a
-    (long (:pools test 1))))
+(defn- active-pool-state [test]
+  (if-let [a (:active-pools-atom test)] @a (:pools test 1)))
 
-(defn active-cluster-nodes
-  [test]
-  (if-let [spec (get topo/topologies (:topology test))]
-    (let [cnt (* (:nodes spec) (active-pool-count test))]
-      (vec (take cnt (:nodes test))))
-    (vec (:nodes test))))
+(defn active-pool-count [test]
+  (let [state (active-pool-state test)]
+    (if (map? state) (:count state) state)))
+
+(defn active-cluster-nodes [test]
+  (let [state (active-pool-state test)]
+    (if (map? state)
+      (:nodes state)
+      (if-let [spec (get topo/topologies (:topology test))]
+        (vec (take (* (:nodes spec) state) (:nodes test)))
+        (vec (:nodes test))))))
 
 (defn node-in-active-pools?
   [test node]
@@ -144,19 +147,11 @@
     true))
 
 (defn write-env-config!
-  "Atomically write `RUSTFS_VOLUMES` and runtime config to `env-config-file` so
+  "Atomically write `RUSTFS_VOLUMES` to `env-config-file` so
   RustFS maintenance mode (`flock` + SHA-256 drift detection) and live hot-reload
   can inspect and reload it without restarting the daemon."
-  [test volumes]
-  (let [rpc-secret (:rpc-secret test default-rpc-secret)
-        content (str "RUSTFS_ADDRESS=\"0.0.0.0:" (:s3-port test) "\"\n"
-                     "RUSTFS_ACCESS_KEY_FILE=\"" access-key-file "\"\n"
-                     "RUSTFS_SECRET_KEY_FILE=\"" secret-key-file "\"\n"
-                     "RUSTFS_RPC_SECRET=\"" rpc-secret "\"\n"
-                     "RUSTFS_REGION=\"us-east-1\"\n"
-                     "RUSTFS_CONFIG_FILE=\"" env-config-file "\"\n"
-                     "RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS=\"1800\"\n"
-                     "RUSTFS_VOLUMES=\"" volumes "\"\n")
+  [volumes]
+  (let [content (str "RUSTFS_VOLUMES=\"" volumes "\"\n")
         tmp-file (str env-config-file ".tmp")]
     (c/sudo daemon-user
       (cu/write-file! content tmp-file)
@@ -176,35 +171,86 @@
                        (catch Throwable _ false))]
           (when alive? pid))))))
 
-(defn start-node!
+(defn- normalize-env-map
+  "Normalize an environment map so keys are keywords and non-nil values are
+  strings. Entries with `nil` values are preserved as `:remove` tombstones so
+  higher-precedence layers can unset lower-precedence overrides."
+  [m]
+  (when (map? m)
+    (reduce-kv (fn [acc k v]
+                 (let [ek (if (keyword? k) k (keyword (str k)))]
+                   (assoc acc ek (when (some? v) (str v)))))
+               {}
+               m)))
+
+(defn- apply-env-layer
+  [base layer]
+  (reduce-kv (fn [acc k v]
+               (if (nil? v)
+                 (dissoc acc k)
+                 (assoc acc k v)))
+             base
+             (or (normalize-env-map layer) {})))
+
+(defn node-rpc-secret
+  "Derive the internode `RUSTFS_RPC_SECRET` for `node`. In dual-site topologies
+  (`:dual-3x2`), Site A and Site B run as independent clusters with distinct
+  RPC secrets so they never cross-authenticate as one cluster."
   [test node]
-  (let [pools (active-pool-count test)
-        active-nodes (active-cluster-nodes test)
-        volumes (topo/volumes-arg active-nodes (:topology test) (:s3-port test) pools)
-        rpc-secret (:rpc-secret test default-rpc-secret)
-        bypass? (should-bypass-disk-check? (data-device-ids! test))]
+  (let [rpc-secret (:rpc-secret test default-rpc-secret)]
     (when (or (str/blank? rpc-secret)
               (= "rustfsadmin" rpc-secret))
       (throw (ex-info "RUSTFS_RPC_SECRET must be non-empty and must not be the default rustfsadmin credential."
                       {:node node})))
+    (if (topo/dual-site? (:topology test))
+      (let [site (or (topo/node-site test node) :site-a)]
+        (str rpc-secret "-" (name site)))
+      rpc-secret)))
+
+(defn build-node-env
+  "Construct the complete environment map for `rustfs server` on `node`,
+  layering in ascending precedence:
+    1. Required cluster runtime env (`RUSTFS_VOLUMES`, credentials, address, etc.)
+    2. `:workload-db-env` (workload defaults such as `RUSTFS_SCANNER_*`, `RUSTFS_HEAL_*`, `RUSTFS_ILM_*`)
+    3. `@(:dynamic-env-atom test)` (phased runtime reconfigurations)
+    4. `:rustfs-env` (explicit CLI `--rustfs-env K=V` overrides always take top precedence)"
+  [test node volumes bypass?]
+  (let [rpc-secret (node-rpc-secret test node)
+        base-env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
+                          :RUSTFS_SECRET_KEY_FILE secret-key-file
+                          :RUSTFS_RPC_SECRET rpc-secret
+                          :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
+                          :RUSTFS_VOLUMES volumes
+                          :RUSTFS_CONSOLE_ENABLE "false"
+                          :RUSTFS_REGION "us-east-1"
+                          :RUST_LOG (:rust-log test "info")}
+                   (#{:hot-reload-expand-all-features :hot-reload-decommission-all-features} (:workload test))
+                   (assoc :RUSTFS_CONFIG_FILE env-config-file :RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS "1800")
+                   bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))]
+    (-> base-env
+        (apply-env-layer (:workload-db-env test))
+        (apply-env-layer (when-let [a (:dynamic-env-atom test)] @a))
+        (apply-env-layer (:rustfs-env test)))))
+
+(defn start-node!
+  [test node]
+  (let [pools (active-pool-count test)
+        active-nodes (active-cluster-nodes test)
+        volumes (topo/site-volumes-arg active-nodes (:topology test) (:s3-port test) node pools)
+        bypass? (should-bypass-disk-check? (data-device-ids! test))
+        final-env (build-node-env test node volumes bypass?)]
     (when bypass?
       (info node "data directories share one device; enabling RUSTFS_UNSAFE_BYPASS_DISK_CHECK for this local layout"))
-    (info node "starting rustfs server with pools=" pools "RUSTFS_VOLUMES=" volumes)
+    (info node "starting rustfs server with pools=" pools
+          (when (topo/dual-site? (:topology test))
+            (str "site=" (name (or (topo/node-site test node) :site-a))))
+          "RUSTFS_VOLUMES=" volumes)
     (write-credentials! test)
-    (write-env-config! test volumes)
+    (when (= env-config-file (:RUSTFS_CONFIG_FILE final-env))
+      (write-env-config! (:RUSTFS_VOLUMES final-env)))
     (c/sudo daemon-user
       (cu/start-daemon!
-       {:env (cond-> {:RUSTFS_ACCESS_KEY_FILE access-key-file
-                      :RUSTFS_SECRET_KEY_FILE secret-key-file
-                      :RUSTFS_RPC_SECRET rpc-secret
-                      :RUSTFS_ADDRESS (str "0.0.0.0:" (:s3-port test))
-                      :RUSTFS_CONFIG_FILE env-config-file
-                      :RUSTFS_POOL_JOIN_WAIT_TIMEOUT_SECS "1800"
-                      :RUSTFS_VOLUMES volumes
-                      :RUSTFS_CONSOLE_ENABLE "false"
-                      :RUSTFS_REGION "us-east-1"
-                      :RUST_LOG (:rust-log test "info")}
-               bypass? (assoc :RUSTFS_UNSAFE_BYPASS_DISK_CHECK "true"))
+       {:env final-env
         :logfile log-file
         :pidfile pid-file
         :chdir "/var/lib/rustfs"
@@ -263,6 +309,38 @@
               (recur)))))
       (finally
         (s3/close-client! client)))))
+
+(defn reconfigure-and-restart-cluster!
+  "Update `:dynamic-env-atom` with `env-updates` (merging by default, or
+  replacing when `:replace? true`), cleanly restart active RustFS nodes without
+  touching data directories or format.json UUIDs, and wait for S3 readiness
+  across every restarted node.
+
+  Used by multi-phase tests such as `:scanner-foreground-sla` to transition
+  in-place from Phase 1 (Scanner Off) to Phase 2 (Scanner Active All-6)."
+  ([test env-updates]
+   (reconfigure-and-restart-cluster! test env-updates {}))
+  ([test env-updates {:keys [replace? nodes]}]
+   (let [normalized (or (normalize-env-map env-updates) {})
+         env-atom (or (:dynamic-env-atom test) (atom {}))
+         _ (if replace?
+             (reset! env-atom normalized)
+             (swap! env-atom merge normalized))
+         test' (assoc test :dynamic-env-atom env-atom)
+         target-nodes (vec (or (seq nodes) (active-cluster-nodes test')))]
+     (info "Reconfiguring RustFS cluster env=" @env-atom "and restarting nodes" target-nodes)
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (stop-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (c/su (start-node! t n))))
+     (c/on-nodes test' target-nodes
+                 (fn [t n]
+                   (wait-ready! t n)))
+     {:reconfigured? true
+      :nodes target-nodes
+      :env @env-atom})))
 
 (defn expand-cluster-pools!
   "Live-expand a running single-pool RustFS cluster (`Pool 0`) to `target-pools`
@@ -367,7 +445,8 @@
                                     (true? (get-in abort-resp [:json "aborted"]))
                                     (false? (get-in abort-resp [:json "reloaded"])))
                  :reentered? (and (= 200 (:status reenter))
-                                  (true? (get-in reenter [:json "active"])))}))]
+                                  (true? (get-in reenter [:json "active"])))}))
+            entered-at (util/relative-time-nanos)]
 
         ;; Phase 2: Start brand-new pool nodes in standby & stage env file on existing nodes (NO restart!)
         (c/on-nodes standby-test new-nodes
@@ -375,8 +454,8 @@
                       (c/su (start-node! t n))
                       (wait-http-listening! t n)))
         (c/on-nodes test existing-nodes
-                    (fn [t _n]
-                      (c/su (write-env-config! t new-volumes))))
+                    (fn [_t _n]
+                      (c/su (write-env-config! new-volumes))))
 
         (let [ms-resp (admin/pool-maintenance-status! base-req)
               drift-ok? (and (= 200 (:status ms-resp))
@@ -402,8 +481,10 @@
 
           ;; Phase 4: Exit Maintenance Mode & Hot-Reload (apply=true)
           (let [exit-resp (admin/exit-pool-maintenance! (assoc base-req :apply? true))
-                outcome (admin/hot-reload-outcome (:json exit-resp))]
-            (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome))
+                outcome (admin/hot-reload-outcome (:json exit-resp))
+                exited-at (util/relative-time-nanos)]
+            (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome)
+                           (:maintenance-exited? outcome) (= [] (:failed-peers outcome)))
               (throw (ex-info "Zero-downtime expand hot-reload failed." {:resp exit-resp :outcome outcome})))
             (when-let [a (:active-pools-atom test)]
               (reset! a (long target-pools)))
@@ -412,6 +493,7 @@
                   pids-preserved? (and (= pids-before pids-after)
                                        (every? some? (vals pids-after)))]
               {:target-pools target-pools
+               :maintenance-window [entered-at exited-at]
                :pids-before pids-before
                :pids-after pids-after
                :pids-preserved? pids-preserved?
@@ -449,7 +531,8 @@
         (when-not (and (= 200 (:status enter-resp)) (true? (get-in enter-resp [:json "active"])))
           (throw (ex-info "Failed to enter decommission maintenance mode." enter-resp)))
 
-        (let [undrained-chk (admin/check-pool-config!
+        (let [entered-at (util/relative-time-nanos)
+              undrained-chk (admin/check-pool-config!
                              (assoc base-req
                                     :mode "decommission"
                                     :volumes-spec surviving-volumes))
@@ -474,8 +557,8 @@
 
           ;; Phase 2: Stage surviving volumes on surviving nodes (NO restart!)
           (c/on-nodes test surviving-nodes
-                      (fn [t _n]
-                        (c/su (write-env-config! t surviving-volumes))))
+                      (fn [_t _n]
+                        (c/su (write-env-config! surviving-volumes))))
 
           ;; Phase 3: Config check + live preflight
           (let [cc-resp (admin/check-pool-config! base-req)
@@ -490,16 +573,19 @@
 
             ;; Phase 4: Zero-downtime hot-reload removal & stop retired Pool 0 daemons
             (let [exit-resp (admin/exit-pool-maintenance! (assoc base-req :apply? true))
-                  outcome (admin/hot-reload-outcome (:json exit-resp))]
-              (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome))
+                  outcome (admin/hot-reload-outcome (:json exit-resp))
+                  exited-at (util/relative-time-nanos)]
+              (when-not (and (= 200 (:status exit-resp)) (:reloaded? outcome) (:zero-downtime? outcome)
+                             (:maintenance-exited? outcome) (= [] (:failed-peers outcome)))
                 (throw (ex-info "Zero-downtime decommission hot-reload failed." {:resp exit-resp :outcome outcome})))
               (when-let [a (:active-pools-atom test)]
-                (reset! a (long surviving-pools)))
+                (reset! a {:count surviving-pools :nodes surviving-nodes}))
               (c/on-nodes test retiring-nodes (fn [t n] (c/su (stop-node! t n))))
               (let [pids-after (collect-node-pids! test surviving-nodes)
                     pids-preserved? (and (= pids-before pids-after)
                                          (every? some? (vals pids-after)))]
                 {:surviving-pools surviving-pools
+                 :maintenance-window [entered-at exited-at]
                  :surviving-nodes surviving-nodes
                  :retiring-nodes retiring-nodes
                  :undrained-rejected? undrained-rejected?

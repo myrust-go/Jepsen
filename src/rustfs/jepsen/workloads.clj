@@ -14,6 +14,7 @@
             [rustfs.jepsen.composite-workloads :as cwork]
             [rustfs.jepsen.enterprise-workloads :as ework]
             [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.scanner-all-in-one :as saio]
             [rustfs.jepsen.scanner-workloads :as swork]
             [rustfs.jepsen.storage-workloads :as stwork]
             [rustfs.jepsen.topology :as topo]))
@@ -589,7 +590,16 @@
 
 (def enterprise-workloads ework/enterprise-workloads)
 
-(def scanner-workloads swork/scanner-workloads)
+(def scanner-workloads
+  (merge swork/scanner-workloads saio/scanner-all-in-one-workloads))
+
+(def scanner-full-workloads
+  "Extended scanner regression suite covering all 9 scanner workloads (S1-S7,
+  all-responsibilities, foreground-sla) plus scanner-coupled storage/enterprise checks."
+  (merge scanner-workloads
+         (select-keys storage-workloads [:bitrot-heal :hdd-slow-disk])
+         (select-keys enterprise-workloads [:lifecycle-expiration :lifecycle-tag
+                                            :lifecycle-transition :bucket-replication :worm])))
 
 (def composite-workloads cwork/composite-workloads)
 
