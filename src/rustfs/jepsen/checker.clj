@@ -14,7 +14,8 @@
             [knossos.linear :as linear]
             [knossos.model :as model]
             [knossos.search :as search]
-            [rustfs.jepsen.s3 :as s3])
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.topology :as topo])
   (:import [knossos.model Model]))
 
 ;; ---------------------------------------------------------------------------
@@ -217,8 +218,9 @@
 (defn mutation-intervals
   "Pair `:invoke` and completion events per `:process` for operations in `f-set`
   so concurrent mutations are ordered by their real-time `[start, end]` interval
-  rather than completion order ([J-04]). Unmatched open `:invoke` operations are
-  treated as indeterminate (`:info`) extending to `Long/MAX_VALUE`."
+  rather than completion order ([J-04]). Indeterminate (`:info`) and unmatched
+  open `:invoke` operations extend to `Long/MAX_VALUE`, since an indeterminate
+  request may still execute on a paused or partitioned node after client timeout."
   [history f-set]
   (let [[completed open]
         (reduce (fn [[completed open] {:keys [f process type index value] :as op}]
@@ -231,14 +233,14 @@
                       (:ok :info)
                       (let [inv (get open process)
                             merged-val (merge (:value inv) value)
-                            k (:key merged-val)]
+                            k (or (:key merged-val) (:dst-key merged-val))]
                         [(cond-> completed
                            (some? k)
                            (conj {:key k
                                   :f f
                                   :type type
                                   :start (:start inv index)
-                                  :end index
+                                  :end (if (= :info type) Long/MAX_VALUE index)
                                   :value merged-val}))
                          (dissoc open process)])
 
@@ -249,7 +251,8 @@
                 [[] {}]
                 history)
         dangling (for [inv (vals open)
-                       :let [k (get-in inv [:value :key])]
+                       :let [k (or (get-in inv [:value :key])
+                                   (get-in inv [:value :dst-key]))]
                        :when (some? k)]
                    {:key k
                     :f (:f inv)
@@ -1002,6 +1005,41 @@
 ;; 9. Distributed Lock Hygiene & Object Data Cache Coherence Checker
 ;; ---------------------------------------------------------------------------
 
+(defn- coherence-write-shas
+  "Return the set of SHA-256 digests that write candidate `cand` could legally
+  have written. For `:coherence-copy`, resolves any write on `src-key` that could
+  have been current at some point during `[copy-start, copy-end]`."
+  ([by-key cand]
+   (coherence-write-shas by-key cand #{}))
+  ([by-key {:keys [f start end value] :as cand} visited]
+   (case f
+     :coherence-put
+     (if-let [s (candidate-sha256 cand)] #{s} #{})
+
+     :coherence-copy
+     (let [src-key (:src-key value)
+           explicit-sha (candidate-sha256 cand)
+           copy-start (long (or start 0))
+           copy-end (long (or end Long/MAX_VALUE))
+           src-intervals (when (and src-key (not (contains? visited src-key)))
+                           (get by-key src-key))
+           acked-before (filter #(and (= :ok (:type %))
+                                      (< (long (:end %)) copy-start))
+                                src-intervals)
+           cutoff (if (seq acked-before)
+                    (apply max (map :start acked-before))
+                    -1)
+           live-src-writes (filter #(and (#{:coherence-put :coherence-copy} (:f %))
+                                         (<= (long (:start %)) copy-end)
+                                         (>= (long (:end %)) cutoff))
+                                   src-intervals)
+           visited' (if src-key (conj visited src-key) visited)]
+       (cond-> (set (mapcat #(coherence-write-shas by-key % visited') live-src-writes))
+         (and explicit-sha (empty? src-intervals))
+         (conj explicit-sha)))
+
+     #{})))
+
 (defn dlock-cache-coherence-checker
   "Verifies:
     1. Every `HeadObject` vs `GetObject` vs `Range GET` observation on the same object
@@ -1015,19 +1053,31 @@
     (check [_ _test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:coherence-put :coherence-copy :coherence-delete})
-            ;; Check per-op Head vs Get vs Range consistency
+            ;; Check per-op Head vs Get vs Range consistency. Because HeadObject,
+            ;; GetObject, and Range GET are separate HTTP requests on an unversioned
+            ;; key, enforce cross-request ETag/length equality when no mutation on the
+            ;; same key overlapped `[start, index]`, while always rejecting Range
+            ;; content mismatches when GET and Range GET observed the same ETag.
             triple-errors
-            (for [op (filter #(= :coherence-read (:f %)) ok-ops)
-                  :let [{:keys [key found? head-etag get-etag head-len get-len range-ok?]} (:value op)]
+            (for [op (paired-ok-ops history #{:coherence-read})
+                  :let [{:keys [key found? head-etag get-etag range-etag head-len get-len range-ok?]} (:value op)
+                        read-start (:start op (:index op))
+                        read-end (:index op)
+                        overlapping? (boolean
+                                      (some (fn [{:keys [start end]}]
+                                              (and (<= start read-end) (<= read-start end)))
+                                            (get by-key key)))]
                   :when found?
                   :let [e (cond
-                            (and head-etag get-etag (not= head-etag get-etag))
+                            (and (not overlapping?) head-etag get-etag (not= head-etag get-etag))
                             {:type :head-get-etag-mismatch :key key :head head-etag :get get-etag}
 
-                            (and head-len get-len (not= head-len get-len))
+                            (and (not overlapping?) head-len get-len (not= head-len get-len))
                             {:type :head-get-length-mismatch :key key :head head-len :get get-len}
 
-                            (false? range-ok?)
+                            (and (false? range-ok?)
+                                 (or (not overlapping?)
+                                     (and range-etag get-etag (= range-etag get-etag))))
                             {:type :range-get-content-mismatch :key key})]
                   :when e]
               e)
@@ -1043,19 +1093,30 @@
                         (for [[k intervals] by-key
                               :let [{:keys [acked candidates]} (terminal-candidates intervals)
                                     write-cands (filter #(#{:coherence-put :coherence-copy} (:f %)) candidates)
-                                    valid-shas (set (keep candidate-sha256 write-cands))
+                                    valid-shas (set (mapcat #(coherence-write-shas by-key %) write-cands))
+                                    acked-copy-without-source?
+                                    (boolean
+                                     (some #(and (= :coherence-copy (:f %))
+                                                 (= :ok (:type %))
+                                                 (empty? (coherence-write-shas by-key %)))
+                                           candidates))
                                     can-be-absent? (or (empty? acked)
                                                        (some #(= :coherence-delete (:f %)) candidates))
                                     obs (get objects k)
                                     found? (boolean (:found? obs))]
                               :let [e (cond
+                                        acked-copy-without-source?
+                                        {:type :copy-from-deleted-or-missing-source
+                                         :endpoint endpoint :key k}
+
                                         (and (not found?) (not can-be-absent?))
                                         {:type :coherence-key-lost :endpoint endpoint :key k}
 
                                         (and found? (empty? write-cands) (seq acked))
                                         {:type :stale-cached-deleted-key :endpoint endpoint :key k}
 
-                                        (and found? (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                                        (and found? (seq write-cands)
+                                             (not (contains? valid-shas (:sha256 obs))))
                                         {:type :stale-cached-overwrite-value
                                          :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)})]
                               :when e]
@@ -1163,13 +1224,14 @@
     4. Scanner concurrency recovers after slow-disk clears (never permanently pinned at 1)."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:hdd-put})
             reads (paired-ok-ops history #{:hdd-get})
             puts (filter #(= :hdd-put (:f %)) ok-ops)
             read-lats (keep #(get-in % [:value :latency-ms]) reads)
             put-lats (keep #(get-in % [:value :latency-ms]) puts)
+            min-conc (long (topo/expected-min-set-concurrency test))
             mid-read-errors
             (for [op reads
                   :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)
@@ -1195,7 +1257,8 @@
              (for [op verifies
                    :let [{:keys [endpoint objects scanner-concurrency-limit]} (:value op)]
                    err (concat
-                        (when (and (number? scanner-concurrency-limit) (== 1 scanner-concurrency-limit))
+                        (when (and (number? scanner-concurrency-limit)
+                                   (< (long scanner-concurrency-limit) min-conc))
                           [{:type :scanner-concurrency-stuck-at-one-after-slow-disk :endpoint endpoint}])
                         (for [[k intervals] by-key
                               :let [{:keys [acked candidates]} (terminal-candidates intervals)

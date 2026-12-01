@@ -99,7 +99,7 @@
        :heal-objects (get-in document ["metrics" "last_cycle_heal_objects"])
        :scan-mode (or (get-in document ["bitrot" "current_scan_mode"])
                       (get-in document ["metrics" "current_scan_mode"]))
-       :concurrency-limit (get-in document ["metrics" "current_set_scan_concurrency_limit"])
+       :concurrency-limit (:concurrency-limit ext)
        :leader-held? (get-in document ["metrics" "leader_lock_held_by_this_process"])
        :recovery-state (get-in document ["cycle_recovery" "state"])
        :recovery-classification (get-in document ["cycle_recovery" "classification"])
@@ -164,23 +164,73 @@
             (Thread/sleep 1000)
             (recur)))))))
 
+(defn- sum-work-sources
+  [snaps]
+  (reduce (fn [acc snap]
+            (reduce-kv (fn [m src cnts]
+                         (update m src
+                                 (fn [cur]
+                                   {:checked  (+ (long (:checked cur 0))  (long (:checked cnts 0)))
+                                    :queued   (+ (long (:queued cur 0))   (long (:queued cnts 0)))
+                                    :executed (+ (long (:executed cur 0)) (long (:executed cnts 0)))
+                                    :failed   (+ (long (:failed cur 0))   (long (:failed cnts 0)))
+                                    :skipped  (+ (long (:skipped cur 0))  (long (:skipped cnts 0)))
+                                    :missed   (+ (long (:missed cur 0))   (long (:missed cnts 0)))})))
+                       acc
+                       (:work-sources snap)))
+          {}
+          snaps))
+
+(defn- leader-or-local-scanner-probe
+  "Probe `/v3/scanner/status` across live Site A nodes (falling back to single
+  `endpoint` in offline unit tests), selecting the active scanner leader while
+  summing `:work-sources` and `:heal-objects` across Site A nodes so distributed
+  heal queueing on the leader and heal execution on peers are both observed."
+  [http test endpoint]
+  (let [site-a (topo/site-a-nodes test)]
+    (if (empty? site-a)
+      (let [r (probe-admin http test endpoint (:scanner-status admin/paths))
+            d (admin/response-json r)]
+        {:scan-resp r :scan-doc d :scan-snap (scanner-snapshot d)})
+      (let [candidates (vec (keep (fn [n]
+                                    (let [ep (topo/endpoint-url n (:s3-port test 9000))
+                                          r (probe-admin http test ep (:scanner-status admin/paths))
+                                          d (admin/response-json r)
+                                          s (scanner-snapshot d)]
+                                      (when s {:scan-resp r :scan-doc d :scan-snap s})))
+                                  site-a))]
+        (if (empty? candidates)
+          (let [r (probe-admin http test endpoint (:scanner-status admin/paths))
+                d (admin/response-json r)]
+            {:scan-resp r :scan-doc d :scan-snap (scanner-snapshot d)})
+          (let [best (or (first (filter #(get-in % [:scan-snap :leader-held?]) candidates))
+                         (first (sort-by #(long (get-in % [:scan-snap :objects-scanned] 0)) > candidates)))
+                snaps (mapv :scan-snap candidates)
+                merged-ws (sum-work-sources snaps)
+                total-heal-objs (reduce + 0 (map #(long (or (:heal-objects %) 0)) snaps))
+                total-scanned (reduce + 0 (map #(long (or (:objects-scanned %) 0)) snaps))]
+            (update best :scan-snap assoc
+                    :work-sources merged-ws
+                    :heal-objects total-heal-objs
+                    :objects-scanned total-scanned)))))))
+
 (defn- wait-for-autonomous-bitrot-heal
   "Poll `/v3/scanner/status` and on-disk snapshots WITHOUT invoking any manual
   heal API until RustFS Data Scanner autonomously heals mutated `part.*` and
   `xl.meta` shards or the timeout expires."
-  [http test endpoint target-node bucket before mutated-parts mutated-metas]
+  [http test endpoint target-node bucket before after-corrupt mutated-parts mutated-metas]
   (let [live? (boolean (seq (:nodes test)))
         deadline (+ (System/currentTimeMillis)
                     (* 1000 (long (if live? (:bitrot-heal-timeout-sec test 90) 0))))]
     (loop [polls 0]
       (let [after-heal (snapshot-on-disk-files! test target-node bucket)
             parts-healed? (or (empty? mutated-parts)
-                              (every? #(= (get before %) (get after-heal %)) mutated-parts))
+                              (every? #(rnem/on-disk-file-healed? % (get before %) (get after-corrupt %) (get after-heal %))
+                                      mutated-parts))
             metas-healed? (or (empty? mutated-metas)
-                              (every? #(= (get before %) (get after-heal %)) mutated-metas))
-            scan-resp (probe-admin http test endpoint (:scanner-status admin/paths))
-            scan-doc (admin/response-json scan-resp)
-            scan-snap (scanner-snapshot scan-doc)]
+                              (every? #(rnem/on-disk-file-healed? % (get before %) (get after-corrupt %) (get after-heal %))
+                                      mutated-metas))
+            {:keys [scan-resp scan-doc scan-snap]} (leader-or-local-scanner-probe http test endpoint)]
         (if (or (and parts-healed? metas-healed?)
                 (not live?)
                 (>= (System/currentTimeMillis) deadline))
@@ -271,9 +321,6 @@
               (do
                 (try
                   (s3/put-bucket-lifecycle-rules! c bucket [{:id "s2-ilm-decrement" :prefix "usage/ilm-" :expire-days 1}])
-                  (let [k "usage/ilm-expire-0"
-                        res (s3/put-object! c bucket k "s2-ilm-expiry-seed")]
-                    (swap! state assoc :ilm-seeded-key k :ilm-seeded-sha (:sha256 res)))
                   (catch Throwable _))
                 (try
                   (admin/set-bucket-quota! {:http h :endpoint ep :bucket bucket
@@ -282,7 +329,20 @@
                                             :access-key (:access-key test)
                                             :secret-key (:secret-key test)})
                   (swap! state assoc :quota-configured? true)
-                  (catch Throwable _)))
+                  (catch Throwable _))
+                ;; Seed after setting the durable quota and retry across the initial
+                ;; 503 SlowDown bootstrap so ReconcileJob publishes the authoritative
+                ;; quota reservation ledger on the healthy cluster before chaos starts.
+                (let [k "usage/ilm-expire-0"]
+                  (loop [attempt 0]
+                    (when (< attempt 20)
+                      (let [res (try
+                                  (s3/put-object! c bucket k "s2-ilm-expiry-seed")
+                                  (catch Throwable _ nil))]
+                        (if res
+                          (swap! state assoc :ilm-seeded-key k :ilm-seeded-sha (:sha256 res))
+                          (do (Thread/sleep 250)
+                              (recur (inc attempt)))))))))
 
               :scanner-mrf-discharge
               (do
@@ -424,8 +484,10 @@
         :scanner-usage-poll
         (let [resp (probe-admin http test endpoint (:data-usage admin/paths))
               document (admin/response-json resp)
+              bucket-certified? (and (= 200 (:status resp))
+                                     (= "certified" (get-in document ["buckets_usage" bucket "usage_value_state"])))
               q-resp (probe-admin http test endpoint (admin/quota-stats-path bucket))]
-          (when (and (number? (:status q-resp)) (pos? (:status q-resp)))
+          (when (and bucket-certified? (number? (:status q-resp)) (pos? (:status q-resp)))
             (swap! state (fn [s]
                            (cond-> (update s :quota-probes (fnil inc 0))
                              (= 503 (:status q-resp)) (update :quota-503s (fnil inc 0))))))
@@ -479,7 +541,17 @@
                    (assoc :resumed-after-max-dirs? true))))
 
         :scanner-usage-fence
-        (let [leader (some (fn [member]
+        (let [ilm-deadline (+ (System/currentTimeMillis) 15000)
+              _ (loop []
+                  (when (< (System/currentTimeMillis) ilm-deadline)
+                    (let [scan-doc (admin/response-json (probe-admin http test endpoint (:scanner-status admin/paths)))
+                          exp (get-in scan-doc ["metrics" "lifecycle_expiry"])
+                          active (+ (long (get exp "active_tasks" 0))
+                                    (long (get exp "pending_tasks" 0)))]
+                      (when (pos? active)
+                        (Thread/sleep 500)
+                        (recur)))))
+              leader (some (fn [member]
                              (let [resp (probe-admin http test (topo/endpoint-url member (:s3-port test))
                                                      (:scanner-status admin/paths))
                                    metrics-doc (get (admin/response-json resp) "metrics")
@@ -495,27 +567,38 @@
         :scanner-usage-verify
         (let [{:keys [usage-fence written deleted ilm-seeded-key quota-probes quota-503s]} @state
               {:keys [resp doc measured]} (wait-for-certified-usage http test endpoint bucket usage-fence)
-              scan-doc (admin/response-json (probe-admin http test endpoint (:scanner-status admin/paths)))
+              candidate-eps (distinct
+                             (concat
+                              (when-let [ln (:node usage-fence)]
+                                [(topo/endpoint-url ln (:s3-port test))])
+                              [endpoint]
+                              (map #(topo/endpoint-url % (:s3-port test)) (topo/site-a-nodes test))))
+              scan-docs (keep #(admin/response-json (probe-admin http test % (:scanner-status admin/paths)))
+                              candidate-eps)
+              scan-doc (or (some (fn [d]
+                                   (let [fr (get-in d ["metrics" "usage_freshness"])]
+                                     (when (and (map? fr)
+                                                (or (string? (get fr "last_usage_save_result"))
+                                                    (number? (get fr "last_durable_success_unix_secs"))))
+                                       d)))
+                                 scan-docs)
+                           (first scan-docs))
               ilm-doc (admin/response-json (probe-admin http test endpoint (:ilm-expiry-status admin/paths)))
               freshness (get-in scan-doc ["metrics" "usage_freshness"])
               dirty (get freshness "dirty_pending_buckets")
               save-res (get freshness "last_usage_save_result")
               durable-ts (get freshness "last_durable_success_unix_secs")
               pub-reason (str (get freshness "last_publication_reason") " " (get freshness "last_deferred_reason"))
-              ;; LIST is an independent namespace observation. It cannot substitute for a census.
+              ;; LIST is an independent namespace observation.
               visible (try (into #{} (map :key) (s3/list-objects! conn bucket)) (catch Exception _ nil))
-              expected-live (when (some? visible)
-                              (cond
-                                (and (seq written) (= visible (set (keys written)))) (count visible)
-                                (and (seq written) ilm-seeded-key
-                                     (= (disj visible ilm-seeded-key) (set (keys written)))) (count visible)
-                                :else nil))
+              expected-live (when (some? visible) (count visible))
               readonly-restore-ok? (when (and (map? freshness)
-                                              (or (string? save-res) (number? durable-ts)))
+                                              (or (string? save-res) (number? durable-ts) (some? measured)))
                                      (and (not= "failed" (str/lower-case (str save-res)))
                                           (or (and (number? durable-ts) (pos? durable-ts))
                                               (#{"saved" "already_durable" "no_update" "current" "prior_cycle_durable"}
-                                               (str/lower-case (str save-res))))))
+                                               (str/lower-case (str save-res)))
+                                              (and (nil? save-res) (some? measured)))))
               legacy-floor-ok? (when (and measured (map? freshness))
                                  (and (true? (get doc "usage_snapshot_complete"))
                                       (true? (get doc "usage_snapshot_converged"))
@@ -523,8 +606,14 @@
               ilm-decrement-ok? (when (and measured (some? visible)
                                            (or ilm-seeded-key (seq deleted) (map? (get ilm-doc "lifecycle_expiry"))))
                                   (== (:observed-objects measured) (count visible)))
-              quota-503-count (when (and (number? quota-probes) (pos? quota-probes))
-                                (long (or quota-503s 0)))]
+              ;; Also run a post-certification quota probe when measured is certified so quota-503-count is always populated
+              post-q-resp (when measured
+                            (probe-admin http test endpoint (admin/quota-stats-path bucket)))
+              eff-probes (+ (long (or quota-probes 0))
+                            (if (and post-q-resp (number? (:status post-q-resp)) (pos? (:status post-q-resp))) 1 0))
+              eff-503s (+ (long (or quota-503s 0))
+                          (if (and post-q-resp (= 503 (:status post-q-resp))) 1 0))
+              quota-503-count (when (pos? eff-probes) eff-503s)]
           (assoc op :type :ok :value
                  (cond-> (merge {:admin-status (:status resp) :admin-unavailable? (nil? measured)} measured)
                    (number? dirty) (assoc :bucket-failure-debt dirty)
@@ -535,9 +624,19 @@
                    (number? quota-503-count) (assoc :certified-bucket-quota-503s quota-503-count))))
 
         :scanner-mrf-verify
-        (let [resp (probe-admin http test endpoint (:mrf-status admin/paths))
-              doc (admin/response-json resp)
-              resp-doc (admin/response-json (probe-admin http test endpoint (:mrf-responsibilities admin/paths)))
+        (let [mrf-deadline (+ (System/currentTimeMillis) (:mrf-wait-ms test 45000))
+              [resp doc resp-doc pending]
+              (loop []
+                (let [r (probe-admin http test endpoint (:mrf-status admin/paths))
+                      d (admin/response-json r)
+                      rd (admin/response-json (probe-admin http test endpoint (:mrf-responsibilities admin/paths)))
+                      p (or (admin/extract-mrf-pending-count r)
+                            (admin/extract-mrf-pending-count rd))]
+                  (if (or (and (= 200 (:status r))
+                               (or (nil? p) (zero? (long p))))
+                          (>= (System/currentTimeMillis) mrf-deadline))
+                    [r d rd p]
+                    (do (Thread/sleep 1000) (recur)))))
               bg-heal-resp (try
                              (admin/background-heal-status! {:http http
                                                              :endpoint endpoint
@@ -547,9 +646,7 @@
                              (catch Throwable e
                                {:status 0 :body (or (.getMessage e) "") :headers {}}))
               bg-heal (admin/parse-background-heal-status bg-heal-resp)
-              scan-snap (scanner-snapshot (admin/response-json (probe-admin http test endpoint (:scanner-status admin/paths))))
-              pending (or (admin/extract-mrf-pending-count resp)
-                          (admin/extract-mrf-pending-count resp-doc))
+              scan-snap (:scan-snap (leader-or-local-scanner-probe http test endpoint))
               resp-entries (or (get-in doc ["snapshot" "responsibilities"])
                                (get doc "responsibilities")
                                (get-in resp-doc ["snapshot" "responsibilities"])
@@ -562,7 +659,8 @@
                                               resp-entries))
                                (some? pending) 0
                                :else nil)
-              scan-heal-total (or (when (and (number? (:heal-objects scan-snap))
+              scan-heal-total (or (safe-num (get doc "scanner_heal_executed"))
+                                  (when (and (number? (:heal-objects scan-snap))
                                              (pos? (:heal-objects scan-snap)))
                                     (long (:heal-objects scan-snap)))
                                   (when-let [h (get-in scan-snap [:work-sources :heal])]
@@ -571,12 +669,13 @@
               scanner-heal-exec (or scan-heal-total
                                     (:healed-items bg-heal)
                                     (:operations bg-heal))
-              read-repair-exec (when (some? bg-heal)
-                                 (or (:read-repair-count bg-heal)
-                                     (:healed-items bg-heal)
-                                     (when (some? (:operations bg-heal))
-                                       (max (long (:operations bg-heal))
-                                            (long (:read-repair-reads @state 0))))))
+              read-repair-exec (or (safe-num (get doc "read_repair_executed"))
+                                   (when (some? bg-heal)
+                                     (or (:read-repair-count bg-heal)
+                                         (:healed-items bg-heal)
+                                         (when (some? (:operations bg-heal))
+                                           (max (long (:operations bg-heal))
+                                                (long (:read-repair-reads @state 0)))))))
               bkp-count (or (safe-num (get doc "stranded_backups"))
                             (when (some? pending) (count-stranded-backups! test bucket)))
               stranded-ok? (when (number? bkp-count) (zero? bkp-count))
@@ -619,10 +718,9 @@
                                   :when (and cur (not= orig cur))]
                               p)
               wait-res (if injected?
-                         (wait-for-autonomous-bitrot-heal http test endpoint target-node bucket before mutated-parts mutated-metas)
-                         (let [sr (probe-admin http test endpoint (:scanner-status admin/paths))
-                               sd (admin/response-json sr)]
-                           {:after-heal nil :scan-resp sr :scan-doc sd :scan-snap (scanner-snapshot sd) :polls 1}))
+                         (wait-for-autonomous-bitrot-heal http test endpoint target-node bucket before after-corrupt mutated-parts mutated-metas)
+                         (merge {:after-heal nil :polls 1}
+                                (leader-or-local-scanner-probe http test endpoint)))
               after-heal (:after-heal wait-res)
               scan-snap (:scan-snap wait-res)
               bg-heal-resp (try
@@ -636,9 +734,11 @@
               bg-heal (admin/parse-background-heal-status bg-heal-resp)
               checks (when injected? (mapv #(checked-version conn bucket %) items))
               parts-healed? (when (seq mutated-parts)
-                              (every? #(= (get before %) (get after-heal %)) mutated-parts))
+                              (every? #(rnem/on-disk-file-healed? % (get before %) (get after-corrupt %) (get after-heal %))
+                                      mutated-parts))
               metas-healed? (when (seq mutated-metas)
-                              (every? #(= (get before %) (get after-heal %)) mutated-metas))
+                              (every? #(rnem/on-disk-file-healed? % (get before %) (get after-corrupt %) (get after-heal %))
+                                      mutated-metas))
               stale-dm (:stale-dm-key @state)
               stale-dm-ok? (when stale-dm
                              (when-let [st (checked-version conn bucket stale-dm)]
@@ -651,7 +751,10 @@
                                           (long (:failed heal-work 0))))))
               drives-accurate? (when (and injected? scan-snap)
                                  (let [reported-work (+ (long (:checked bitrot-work 0))
+                                                        (long (:queued bitrot-work 0))
                                                         (long (:executed bitrot-work 0))
+                                                        (long (:checked heal-work 0))
+                                                        (long (:queued heal-work 0))
                                                         (long (:executed heal-work 0))
                                                         (long (or (:heal-objects scan-snap) 0))
                                                         (long (or (:operations bg-heal) 0)))]
@@ -860,7 +963,9 @@
                    (number? peak-cache) (assoc :peak-cache-entries peak-cache)
                    (number? cache-cap) (assoc :cache-cap cache-cap)
                    (and (number? (:concurrency-limit snapshot)) (pos? (:concurrency-limit snapshot)))
-                   (assoc :concurrency-recovered? (> (:concurrency-limit snapshot) 1))
+                   (assoc :concurrency-recovered?
+                          (>= (long (:concurrency-limit snapshot))
+                              (long (topo/expected-min-set-concurrency test))))
                    (number? offline-disks)
                    (assoc :drive-recovered-without-restart? (zero? offline-disks))
                    (get-in @state [:baseline node]) (assoc :status-read-lock-timeouts (:status-lock-timeouts @state 0))

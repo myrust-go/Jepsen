@@ -80,6 +80,16 @@
                     :dual-site? true
                     :total-drives 12)})
 
+(defn expected-min-set-concurrency
+  "Minimum healthy scanner erasure-set concurrency for `test`. Single-pool
+  clusters (`:3x2`, `:4x2`, `:4x4`, `:dual-3x2` with `:pools` = 1) have 1
+  erasure set per site, so `scanner_max_concurrent_set_scans(1)` is 1; multi-pool
+  clusters and synthetic checker fixtures without `:topology` require `>= 2`."
+  [test]
+  (if (and (map? test) (contains? topologies (:topology test)))
+    (if (>= (long (:pools test 1)) 2) 2 1)
+    2))
+
 (defn dual-site?
   "True when `topo-or-test` represents a dual-site topology (such as `:dual-3x2`)."
   [topo-or-test]

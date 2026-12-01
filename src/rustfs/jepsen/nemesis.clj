@@ -302,9 +302,43 @@
 ;; 3b. Autonomous Silent Bitrot Fault (`:silent-bitrot`, NO Manual Heal API)
 ;; ---------------------------------------------------------------------------
 
+(defn inject-part-only-bitrot-on-node!
+  "Corrupt `part.*` shard files inside `bucket` on `node` WITHOUT corrupting
+  `xl.meta`, modeling unrecoverable payload shard bitrot across `> parity`
+  drives while keeping object metadata readable for namespace census."
+  [test node drive-idx bucket]
+  (let [dir (str (topo/data-dir drive-idx) "/" bucket)
+        script (str "set -e; "
+                    "if [ ! -d \"" dir "\" ]; then echo '0 0'; exit 0; fi; "
+                    "parts=($(find \"" dir "\" -type f -name 'part.*' 2>/dev/null | sort | head -n 2)); "
+                    "pf=0; pt=0; "
+                    "if [ ${#parts[@]} -ge 1 ]; then "
+                    "  printf '\\xff' | dd of=\"${parts[0]}\" bs=1 count=1 conv=notrunc status=none; pf=1; "
+                    "fi; "
+                    "if [ ${#parts[@]} -ge 2 ]; then "
+                    "  sz=$(stat -c '%s' \"${parts[1]}\"); "
+                    "  if [ \"$sz\" -gt 1 ]; then truncate -s $((sz - 1)) \"${parts[1]}\"; pt=1; fi; "
+                    "fi; "
+                    "echo \"$pf $pt\"")
+        res (c/on-nodes test [node]
+                        (fn [_ _]
+                          (c/su (c/exec :bash :-c script))))
+        raw (str/trim (str (get res node "0 0")))
+        [pf pt] (mapv #(try (Long/parseLong %) (catch Throwable _ 0))
+                      (str/split raw #"\s+"))]
+    {:node node
+     :dir dir
+     :drive-idx drive-idx
+     :bucket bucket
+     :part-flipped (or pf 0)
+     :part-truncated (or pt 0)
+     :xl-meta-corrupted 0
+     :injected? (pos? (+ (or pf 0) (or pt 0)))
+     :manual-heal-called? false}))
+
 (defn snapshot-drive-files!
-  "Collect `{path {:size n :sha256 hex}}` for `part.*` and `xl.meta` files under
-  `<data<drive-idx>>/<bucket>` on `node` via SSH."
+  "Collect `{path {:size n :sha256 hex :xl-valid? bool}}` for `part.*` and
+  `xl.meta` files under `<data<drive-idx>>/<bucket>` on `node` via SSH."
   [test node drive-idx bucket]
   (let [dir (str (topo/data-dir drive-idx) "/" bucket)
         script (str "if [ -d \"" dir "\" ]; then "
@@ -312,17 +346,43 @@
                     "| sort | while IFS= read -r f; do "
                     "  sz=$(stat -c '%s' \"$f\" 2>/dev/null || echo 0); "
                     "  sh=$(sha256sum \"$f\" 2>/dev/null | awk '{print $1}'); "
-                    "  printf '%s|%s|%s\\n' \"$f\" \"$sz\" \"$sh\"; "
+                    "  xv=1; "
+                    "  case \"$f\" in */xl.meta) "
+                    "    mg=$(head -c 4 \"$f\" 2>/dev/null | od -An -tx1 | tr -d ' \\n'); "
+                    "    mid=''; "
+                    "    if [ \"$sz\" -gt 8 ]; then mid=$(dd if=\"$f\" bs=1 skip=$((sz / 2)) count=4 status=none 2>/dev/null | od -An -tx1 | tr -d ' \\n'); fi; "
+                    "    if [ \"$mg\" != '584c3220' ] || [ \"$mid\" = 'deadbeef' ]; then xv=0; fi ;; "
+                    "  esac; "
+                    "  printf '%s|%s|%s|%s\\n' \"$f\" \"$sz\" \"$sh\" \"$xv\"; "
                     "done; fi")
         res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
         raw (str (get res node ""))]
     (into {}
           (for [line (str/split-lines raw)
                 :when (not (str/blank? line))
-                :let [[path sz sh] (str/split line #"\|" 3)]
+                :let [[path sz sh xv] (str/split line #"\|" 4)]
                 :when (and (seq path) (seq sh))]
-            [path {:size (try (Long/parseLong sz) (catch Throwable _ 0))
-                   :sha256 sh}]))))
+            [path (cond-> {:size (try (Long/parseLong sz) (catch Throwable _ 0))
+                           :sha256 sh}
+                    (str/ends-with? path "/xl.meta")
+                    (assoc :xl-valid? (= "1" (str/trim (str xv)))))]))))
+
+(defn on-disk-file-healed?
+  "Return true when `current` on-disk snapshot for `path` shows autonomous repair:
+  - `part.*` shards must match `before` byte-for-byte (`:size` and `:sha256`).
+  - `xl.meta` is MsgPack re-serialized during `FileMeta` heal (so map key order
+    can vary across processes), so it is healed when `:xl-valid?` is true,
+    `:size > 0`, and `:sha256` differs from the corrupted `:sha256`."
+  [path before corrupted current]
+  (cond
+    (nil? current) false
+    (str/ends-with? (str path) "/xl.meta")
+    (and (pos? (long (:size current 0)))
+         (true? (:xl-valid? current true))
+         (or (nil? corrupted)
+             (not= (:sha256 current) (:sha256 corrupted))))
+    :else
+    (= before current)))
 
 (defn inject-silent-bitrot-on-node!
   "Record pre-corruption on-disk SHA-256/size snapshots, corrupt `part.*`
@@ -413,8 +473,8 @@
                                   (let [current (try
                                                   (snapshot-drive-files! test node drive-idx bucket)
                                                   (catch Throwable _ {}))
-                                        healed (count (filter (fn [[p {:keys [before]}]]
-                                                                (= before (get current p)))
+                                        healed (count (filter (fn [[p {:keys [before after]}]]
+                                                                (on-disk-file-healed? p before after (get current p)))
                                                               mutated-files))
                                         total (count mutated-files)
                                         confirmed-healed? (and (pos? total) (= total healed))]

@@ -139,6 +139,58 @@
                           :leaked-locks []}}]
     (testing "accepts coherent Head/Get/Range and zero leaked locks"
       (is (true? (:valid? (checker/check chk nil (mk-history (concat put [read-ok final-ok])) {})))))
+    (testing "allows cross-request Head/Get ETag transition only when a concurrent mutation overlaps the read"
+      (let [concurrent-history
+            (mk-history
+             (concat put
+                     [{:process 1 :type :invoke :f :coherence-read :value {:key "coh-0"}}
+                      {:process 2 :type :invoke :f :coherence-put  :value {:key "coh-0" :body "v2"}}
+                      {:process 2 :type :ok     :f :coherence-put  :value {:key "coh-0" :sha256 "sha2"}}
+                      {:process 1 :type :ok     :f :coherence-read
+                       :value {:key "coh-0" :found? true :head-etag "e1" :get-etag "e2" :range-etag "e2"
+                               :head-len 2 :get-len 2 :sha256 "sha2" :range-ok? true}}
+                      (assoc-in final-ok [:value :objects "coh-0" :sha256] "sha2")]))
+            corrupt-same-etag-range
+            (assoc-in concurrent-history [5 :value :range-ok?] false)]
+        (is (true? (:valid? (checker/check chk nil concurrent-history {}))))
+        (is (= :range-get-content-mismatch
+               (-> (checker/check chk nil corrupt-same-etag-range {}) :errors first :type)))))
+    (testing "accepts indeterminate (:info) PutObject and CopyObject that finish after SIGCONT resume"
+      (let [resumed-history
+            (mk-history
+             [{:process 0 :type :invoke :f :coherence-put  :value {:key "coh-0" :body "v1"}}
+              {:process 0 :type :ok     :f :coherence-put  :value {:key "coh-0" :sha256 "sha1"}}
+              ;; Worker 1 times out on paused node while writing sha-paused, before Worker 2 commits sha2
+              {:process 1 :type :invoke :f :coherence-put  :value {:key "coh-0" :body "vpaused"}}
+              {:process 1 :type :info   :f :coherence-put  :value {:key "coh-0" :sha256 "sha-paused"}}
+              ;; Worker 3 times out on CopyObject from coh-0 -> coh-copy-0
+              {:process 3 :type :invoke :f :coherence-copy :value {:src-key "coh-0" :dst-key "coh-copy-0"}}
+              {:process 3 :type :info   :f :coherence-copy :value {:src-key "coh-0" :dst-key "coh-copy-0"}}
+              {:process 2 :type :invoke :f :coherence-put  :value {:key "coh-0" :body "v2"}}
+              {:process 2 :type :ok     :f :coherence-put  :value {:key "coh-0" :sha256 "sha2"}}
+              ;; After SIGCONT, Worker 1 and Worker 3 complete on the resumed server
+              {:process 0 :type :ok     :f :coherence-final-verify
+               :value {:endpoint "http://n1:9000"
+                       :objects {"coh-0" {:found? true :sha256 "sha-paused"}
+                                 "coh-copy-0" {:found? true :sha256 "sha2"}}
+                       :leaked-locks []}}])]
+        (is (true? (:valid? (checker/check chk nil resumed-history {}))))))
+    (testing "rejects acknowledged CopyObject from a deleted source with no legal digest"
+      (let [bad-copy-history
+            (mk-history
+             [{:process 0 :type :invoke :f :coherence-put    :value {:key "coh-0" :body "v1"}}
+              {:process 0 :type :ok     :f :coherence-put    :value {:key "coh-0" :sha256 "sha1"}}
+              {:process 0 :type :invoke :f :coherence-delete :value {:key "coh-0"}}
+              {:process 0 :type :ok     :f :coherence-delete :value {:key "coh-0"}}
+              {:process 1 :type :invoke :f :coherence-copy   :value {:src-key "coh-0" :dst-key "coh-copy-0"}}
+              {:process 1 :type :ok     :f :coherence-copy   :value {:key "coh-copy-0" :src-key "coh-0"}}
+              {:process 0 :type :ok     :f :coherence-final-verify
+               :value {:endpoint "http://n1:9000"
+                       :objects {"coh-0" {:found? false}
+                                 "coh-copy-0" {:found? true :sha256 "bogus-sha"}}
+                       :leaked-locks []}}])]
+        (is (= :copy-from-deleted-or-missing-source
+               (-> (checker/check chk nil bad-copy-history {}) :errors first :type)))))
     (testing "rejects Head/Get ETag mismatch, stale cached overwrite, and orphaned distributed locks"
       (is (= :head-get-etag-mismatch
              (-> (checker/check chk nil (mk-history (concat put [(assoc-in read-ok [:value :head-etag] "stale") final-ok])) {})

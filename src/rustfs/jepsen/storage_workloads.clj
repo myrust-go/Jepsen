@@ -244,14 +244,15 @@
                                     :when (and cur (not= orig cur))]
                                 p)
                 heal-resp (when (:injected? corrupt-res)
-                            (admin/trigger-bucket-heal! {:http http
-                                                         :endpoint endpoint
-                                                         :bucket bucket
-                                                         :scan-mode 2
-                                                         :recursive? true
-                                                         :access-key (:access-key test)
-                                                         :secret-key (:secret-key test)
-                                                         :timeout-ms 30000}))
+                            (admin/wait-bucket-heal! {:http http
+                                                      :endpoint endpoint
+                                                      :bucket bucket
+                                                      :scan-mode 2
+                                                      :recursive? true
+                                                      :access-key (:access-key test)
+                                                      :secret-key (:secret-key test)
+                                                      :timeout-ms 30000
+                                                      :wait-timeout-ms 45000}))
                 heal-ok? (boolean (and heal-resp (<= 200 (:status heal-resp) 299)))
                 ;; Read every object (full + tail range) to verify parity reconstruction + trigger read-repair
                 payload-checks
@@ -267,11 +268,19 @@
                     {:key key
                      :payload-ok? (and (:found? got) (= sha256 (:sha256 got)))
                      :range-ok? (= exp-tail got-tail)}))
+                ;; Wait briefly if read-repair or MRF metadata rewrite was just triggered
+                _ (when (:injected? corrupt-res) (Thread/sleep 2000))
                 after-heal (when (:injected? corrupt-res)
                              (snapshot-shard-digests! test target-node bucket))
                 unhealed (vec (for [p mutated-paths
-                                    :when (not= (get before p) (get after-heal p))]
-                                {:path p :expected (get before p) :actual (get after-heal p)}))]
+                                    :let [expected (get before p)
+                                          corrupted (get after-corrupt p)
+                                          actual (get after-heal p)
+                                          healed? (if (str/ends-with? p "/xl.meta")
+                                                    (and (some? actual) (not= corrupted actual))
+                                                    (= expected actual))]
+                                    :when (not healed?)]
+                                {:path p :expected expected :actual actual}))]
             (assoc op :type :ok
                    :value {:corruption-injected? (boolean (:injected? corrupt-res))
                            :corruption-details corrupt-res
@@ -413,6 +422,12 @@
 ;; 4. Distributed Lock Hygiene & Object Data Cache Coherence Workload
 ;; ---------------------------------------------------------------------------
 
+(def ^:private coherence-seed-payload
+  "coh-seed-payload-0123456789abcdef")
+
+(def ^:private coherence-seed-sha256
+  (s3/sha256-hex coherence-seed-payload))
+
 (defrecord DlockCacheCoherenceClient [conn http endpoint bucket state]
   client/Client
   (open! [this test node]
@@ -425,6 +440,7 @@
     (let [c (node-client test (first (:nodes test)))]
       (try
         (s3/ensure-bucket! c bucket :versioned? false)
+        (s3/put-object! c bucket "coh-seed" coherence-seed-payload)
         (finally (s3/close-client! c)))))
 
   (invoke! [_ test op]
@@ -443,16 +459,21 @@
                 res)))))
 
       :coherence-copy
-      (let [{:keys [src-key dst-key]} (:value op)]
+      (let [{:keys [src-key dst-key]} (:value op)
+            base-val (cond-> {:key dst-key :src-key src-key}
+                       (= src-key "coh-seed")
+                       (assoc :sha256 coherence-seed-sha256))]
         (swap! state update :keys conj dst-key)
         (try
-          (let [{:keys [sha256]} (s3/get-object! conn bucket src-key)
-                res (s3/copy-object! conn bucket src-key bucket dst-key)]
-            (assoc op :type :ok :value (merge {:key dst-key :src-key src-key :sha256 sha256} res)))
+          (let [res (s3/copy-object! conn bucket src-key bucket dst-key)]
+            (assoc op :type :ok :value (merge base-val res)))
           (catch Throwable e
             (if (= :not-found (:class (s3/classify-exception e)))
               (assoc op :type :fail :error :source-not-found)
-              (write-err op e)))))
+              (let [res (write-err op e)]
+                (if (= :info (:type res))
+                  (assoc res :value base-val)
+                  res))))))
 
       :coherence-delete
       (let [{:keys [key]} (:value op)]
@@ -470,17 +491,18 @@
                 get-res (s3/get-object! conn bucket key)
                 raw ^bytes (:bytes get-res)
                 sz (alength raw)
-                range-ok? (if (pos? sz)
-                            (let [end (min (dec sz) 63)
-                                  r (s3/get-object-range! conn bucket key 0 end)
-                                  expected (s3/sha256-hex (java.util.Arrays/copyOfRange raw 0 (inc end)))]
-                              (= expected (:sha256 r)))
-                            true)]
+                [range-etag range-ok?] (if (pos? sz)
+                                         (let [end (min (dec sz) 63)
+                                               r (s3/get-object-range! conn bucket key 0 end)
+                                               expected (s3/sha256-hex (java.util.Arrays/copyOfRange raw 0 (inc end)))]
+                                           [(:etag r) (= expected (:sha256 r))])
+                                         [(:etag get-res) true])]
             (assoc op :type :ok
                    :value {:key key
                            :found? true
                            :head-etag (:etag head)
                            :get-etag (:etag get-res)
+                           :range-etag range-etag
                            :head-len (:content-length head)
                            :get-len (long sz)
                            :sha256 (:sha256 get-res)
@@ -489,6 +511,16 @@
             (if (= :not-found (:class (s3/classify-exception e)))
               (assoc op :type :ok :value {:key key :found? false})
               (read-err op e)))))
+
+      :coherence-warm-read
+      (try
+        (let [objects (into {}
+                            (for [k (:keys @state)]
+                              [k (observe-object conn bucket k)]))]
+          (swap! state assoc-in [:observed endpoint] objects)
+          (assoc op :type :ok :value {:endpoint endpoint :observed-keys (count objects)}))
+        (catch Throwable e
+          (read-err op e)))
 
       :coherence-final-verify
       (try
@@ -557,7 +589,17 @@
                     :value {:key (str "coh-" (rand-int key-count))}})]
     {:client (DlockCacheCoherenceClient. nil nil nil (:bucket opts) state)
      :generator (gen/mix [put-gen put-gen copy-gen del-gen read-gen read-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :coherence-final-verify}))
+     :final-generator (gen/phases
+                       ;; Allow any SIGCONT-resumed in-flight PutObject / CopyObject
+                       ;; server handlers to finish draining before post-heal copy & verify.
+                       (gen/sleep 8)
+                       (gen/each-node (gen/once {:type :invoke :f :coherence-warm-read}))
+                       (gen/once {:type :invoke :f :coherence-copy
+                                  :value {:src-key "coh-seed" :dst-key "coh-copy-post"}})
+                       (gen/once {:type :invoke :f :coherence-read
+                                  :value {:key "coh-copy-post"}})
+                       (gen/sleep 2)
+                       (gen/each-node (gen/once {:type :invoke :f :coherence-final-verify})))
      :checker (rcheck/dlock-cache-coherence-checker)}))
 
 ;; ---------------------------------------------------------------------------
@@ -748,11 +790,14 @@
                                           :access-key (:access-key test)
                                           :secret-key (:secret-key test)
                                           :timeout-ms (:request-timeout-ms test 5000)})
-              doc (admin/response-json resp)]
+              doc (admin/response-json resp)
+              cur-c (get-in doc ["metrics" "current_set_scan_concurrency_limit"])
+              last-c (get-in doc ["metrics" "last_cycle_set_scan_concurrency_limit"])
+              conc (if (and (number? cur-c) (pos? (long cur-c))) cur-c (or last-c cur-c))]
           (if doc
             (assoc op :type :ok
                    :value {:disk-io-budget (get doc "disk_io_budget")
-                           :concurrency-limit (get-in doc ["metrics" "current_set_scan_concurrency_limit"])
+                           :concurrency-limit conc
                            :yield-events (get-in doc ["metrics" "current_cycle_yield_events"])
                            :throttle-sleeps (get-in doc ["metrics" "current_cycle_throttle_sleep_events"])
                            :budget-waits (get-in doc ["metrics" "current_cycle_disk_io_budget_wait_events"])})
@@ -773,12 +818,34 @@
                                                  :secret-key (:secret-key test)
                                                  :timeout-ms 5000})
                           (catch Throwable _ nil))
-              scan-doc (when scan-resp (admin/response-json scan-resp))]
+              scan-doc (when scan-resp (admin/response-json scan-resp))
+              pos-conc (fn [doc]
+                         (let [cur-c (get-in doc ["metrics" "current_set_scan_concurrency_limit"])
+                               last-c (get-in doc ["metrics" "last_cycle_set_scan_concurrency_limit"])]
+                           (cond
+                             (and (number? cur-c) (pos? (long cur-c))) (long cur-c)
+                             (and (number? last-c) (pos? (long last-c))) (long last-c)
+                             :else nil)))
+              conc (or (pos-conc scan-doc)
+                       (some (fn [n]
+                               (try
+                                 (pos-conc
+                                  (admin/response-json
+                                   (admin/admin-request! {:http http
+                                                          :endpoint (topo/endpoint-url n (:s3-port test 9000))
+                                                          :path (:scanner-status admin/paths)
+                                                          :access-key (:access-key test)
+                                                          :secret-key (:secret-key test)
+                                                          :timeout-ms 4000})))
+                                 (catch Throwable _ nil)))
+                             (:nodes test))
+                       (get-in scan-doc ["metrics" "last_cycle_set_scan_concurrency_limit"])
+                       (get-in scan-doc ["metrics" "current_set_scan_concurrency_limit"]))]
           (assoc op :type :ok
                  :value {:endpoint endpoint
                          :objects objects
                          :disk-io-budget (get scan-doc "disk_io_budget")
-                         :scanner-concurrency-limit (get-in scan-doc ["metrics" "current_set_scan_concurrency_limit"])}))
+                         :scanner-concurrency-limit conc}))
         (catch Throwable e
           (read-err op e)))))
 

@@ -303,6 +303,46 @@
                      :secret-key secret-key
                      :timeout-ms timeout-ms})))
 
+(defn wait-bucket-heal!
+  "Trigger `POST /rustfs/admin/v3/heal/{bucket}` and poll `?clientToken=<token>`
+  until the background heal traversal settles or `wait-timeout-ms` elapses."
+  [{:keys [http endpoint bucket prefix access-key secret-key wait-timeout-ms]
+    :or {wait-timeout-ms 45000}
+    :as opts}]
+  (let [start-resp (trigger-bucket-heal! opts)
+        start-doc (response-json start-resp)
+        token (or (get start-doc "clientToken")
+                  (get start-doc "client_token")
+                  (get-in start-doc ["result" "clientToken"]))]
+    (if (or (not (<= 200 (:status start-resp 0) 299))
+            (not (string? token))
+            (str/blank? token))
+      start-resp
+      (let [deadline (+ (System/currentTimeMillis) (long wait-timeout-ms))
+            poll-path (str (heal-bucket-path bucket prefix) "?clientToken=" (encode-segment token))]
+        (loop [last-resp start-resp]
+          (if (>= (System/currentTimeMillis) deadline)
+            last-resp
+            (let [r (admin-request! {:http http
+                                     :endpoint endpoint
+                                     :method "POST"
+                                     :path poll-path
+                                     :body ""
+                                     :headers {"content-type" "application/json"}
+                                     :access-key access-key
+                                     :secret-key secret-key
+                                     :timeout-ms 15000})
+                  doc (response-json r)
+                  summary (str/lower-case (str (or (get doc "summary") (get doc "healStatus") "")))
+                  done? (or (= "finished" summary)
+                            (= "stopped" summary)
+                            (false? (get doc "healing"))
+                            (= 404 (:status r)))]
+              (if done?
+                start-resp
+                (do (Thread/sleep 500)
+                    (recur r))))))))))
+
 (defn set-bucket-quota!
   "Configure a bucket quota via `PUT /rustfs/admin/v3/quota/{bucket}`."
   [{:keys [http endpoint bucket quota-bytes quota-type access-key secret-key timeout-ms]
@@ -423,16 +463,21 @@
   [{:keys [http endpoint source-bucket target-bucket target-endpoint target-access-key target-secret-key
            region sync? access-key secret-key timeout-ms]
     :or {region "us-east-1" sync? false timeout-ms 10000}}]
-  (let [body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
+  (let [normalized-ep (-> (str target-endpoint)
+                          str/trim
+                          (str/replace #"^https?://" ""))
+        secure? (str/starts-with? (str/lower-case (str/trim (str target-endpoint))) "https://")
+        body (format (str "{\"sourcebucket\":\"%s\",\"targetbucket\":\"%s\","
                           "\"endpoint\":\"%s\",\"credentials\":{\"accessKey\":\"%s\",\"secretKey\":\"%s\"},"
                           "\"type\":\"replication\",\"region\":\"%s\",\"path\":\"auto\",\"api\":\"s3v4\","
-                          "\"secure\":false,\"replicationSync\":%s}")
+                          "\"secure\":%s,\"replicationSync\":%s}")
                      (json-escape source-bucket)
                      (json-escape target-bucket)
-                     (json-escape target-endpoint)
+                     (json-escape normalized-ep)
                      (json-escape target-access-key)
                      (json-escape target-secret-key)
                      (json-escape region)
+                     (boolean secure?)
                      (boolean sync?))]
     (admin-request! {:http http
                      :endpoint endpoint
@@ -719,6 +764,7 @@
             ops (cond
                   (number? raw-ops) (long raw-ops)
                   (sequential? raw-ops) (count raw-ops)
+                  (map? raw-ops) (first-opt-long raw-ops ["totalTasks" "total_tasks" "completedTasks" "completed_tasks"])
                   :else (opt-long raw-ops))
             healed (first-opt-long doc ["healed_items" "items_healed"])
             rr (first-opt-long doc ["read_repair_count"])
@@ -1052,13 +1098,14 @@
           (or (true? (get details "failed"))
               (true? (get details "canceled"))
               (#{"failed" "stopped" "canceled" "cancelled"} status-lc)) :failed
-          (and (= "complete" status-lc)
+          (and (#{"complete" "completed"} status-lc)
                (= "decommissioned" pool-status-lc)
                (true? (get details "complete"))
                (every? false? (map details ["failed" "canceled" "queued"]))
                (empty? (get details "queuedBuckets"))
                (positive-counter? (get details "objectsDecommissioned"))) :completed
-          (#{"running" "started" "inprogress" "in_progress"} status-lc) :active
+          (or (#{"running" "started" "inprogress" "in_progress" "queued" "decommissioning"} status-lc)
+              (= "decommissioning" pool-status-lc)) :active
           :else :unknown))
 
       :rebalance
@@ -1070,8 +1117,8 @@
           (or (not (string? identity)) (str/blank? identity)
               (not= identity (get document "id")) (empty? pools)) :unknown
           (some #{"failed" "stopped"} statuses) :failed
-          (some #{"running" "started" "inprogress" "in_progress"} statuses) :active
-          (and (every? #{"completed" "complete" "none"} statuses)
+          (some #{"running" "started" "inprogress" "in_progress" "queued"} statuses) :active
+          (and (every? #(or (nil? %) (#{"completed" "complete" "none"} %)) statuses)
                (some #(and (#{"completed" "complete"} (normalize-status (get % "status")))
                            (moved? %))
                      pools)) :completed
