@@ -8,7 +8,7 @@
     - :packet               -> tc netem delay, loss, reorder, duplicate, and corruption
     - :clock                -> clock skew bumps (VM / bare-metal nodes only)
 
-  Plus 11 RustFS-specific storage & network chaos nemeses:
+  Plus 15 RustFS-specific storage, upgrade, lock-RPC & network chaos nemeses:
     - :drive                -> deny drive traversal (`chmod 0000`) and restore original mode
     - :drive-ro             -> read-only drive (`chmod 0555`) inducing write-asymmetry & stale reads
     - :slow-disk            -> HDD / gray-failure single-drive throttle (`cgroup v2 io.max` or direct-IO queue saturation)
@@ -19,7 +19,11 @@
     - :asymmetric-partition -> one-way TCP drops & non-transitive bridge partitions on S3/RPC port
     - :site-wan-partition   -> cross-site iptables isolation between Site A and Site B (`:dual-3x2`)
     - :site-wan-clog        -> cross-site WAN netem delay/jitter/loss between Site A and Site B (`:dual-3x2`)
-    - :clock-jump           -> large forward wall-clock jump (+45d default, `:single` or `:cluster` scope, VMs only)"
+    - :clock-jump           -> large forward wall-clock jump (+45d default, `:single` or `:cluster` scope, VMs only)
+    - :rolling-upgrade      -> 1-by-1 rolling binary swap (`--upgrade-from-binary` <-> `--local-binary`) and rollback cycle
+    - :donor-shard-swap     -> equal-length intact `part.1` shard substitution from a donor object at the same coding index
+    - :slow-lock-peer       -> selective `tc netem` latency on 1 peer's S3/RPC port exceeding the 3s lock RPC deadline
+    - :stale-disk-rejoin    -> pause/isolate 1 node while survivors advance metadata, resume stale, with optional double-fault wipe"
   (:require [clojure.set :as set]
             [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
@@ -48,15 +52,24 @@
     :site-wan-partition
     :site-wan-clog
     :clock
-    :clock-jump})
+    :clock-jump
+    :rolling-upgrade
+    :donor-shard-swap
+    :slow-lock-peer
+    :stale-disk-rejoin})
 
 (def ^:private asym-chain "JEPSEN_ASYM")
 (def ^:private site-wan-chain "JEPSEN_SITE_WAN")
 (def ^:private site-wan-out-chain "JEPSEN_WAN_OUT")
+(def ^:private stale-in-chain "JEPSEN_STALE_IN")
+(def ^:private stale-out-chain "JEPSEN_STALE_OUT")
 (def ^:private enospc-balloon-name ".jepsen-enospc-balloon")
 (def ^:private slow-disk-load-name ".jepsen-slow-disk-load")
 (def ^:private slow-disk-pid-name ".jepsen-slow-disk.pid")
 (def ^:private slow-disk-cgroup "/sys/fs/cgroup/rustfs-jepsen-slow")
+(def ^:private upgrade-old-binary-path "/usr/local/bin/rustfs.jepsen-old")
+(def ^:private upgrade-new-binary-path "/usr/local/bin/rustfs.jepsen-new")
+(def ^:private donor-backup-dir "/var/lib/rustfs/.jepsen-donor-backups")
 
 (defn- target-active-nodes
   [test]
@@ -1048,6 +1061,454 @@
               :color "#BE185D"}}}))
 
 ;; ---------------------------------------------------------------------------
+;; 10. Rolling Upgrade & Rollback Nemesis (`:rolling-upgrade`)
+;; ---------------------------------------------------------------------------
+
+(defn swap-node-binary!
+  "Stop `node`, swap `/usr/local/bin/rustfs` to `:new` (`--local-binary` or
+  installed release) or `:old` (`--upgrade-from-binary`), start `node`, and
+  wait for S3 readiness. When `--upgrade-from-binary` is omitted, executes a
+  clean single-node rolling restart so generic fault runs never crash."
+  [test node target-version staged-atom]
+  (let [upgrade-from (:upgrade-from-binary test)
+        local-bin (:local-binary test)
+        two-bin? (boolean (and (string? upgrade-from) (not (str/blank? upgrade-from))))]
+    (let [sha-holder (atom nil)]
+      (c/on-nodes
+       test [node]
+       (fn [t n]
+         (c/su
+          (when two-bin?
+            (when-not (contains? @staged-atom n)
+              (if (and (string? local-bin) (not (str/blank? local-bin)))
+                (do
+                  (c/upload local-bin upgrade-new-binary-path)
+                  (c/exec :chmod :+x upgrade-new-binary-path))
+                (c/exec :install :-m "0755" rdb/binary-path upgrade-new-binary-path))
+              (c/upload upgrade-from upgrade-old-binary-path)
+              (c/exec :chmod :+x upgrade-old-binary-path)
+              (swap! staged-atom conj n)))
+          (rdb/stop-node! t n)
+          (when two-bin?
+            (let [src-bin (if (= target-version :old)
+                            upgrade-old-binary-path
+                            upgrade-new-binary-path)]
+              (c/exec :install :-m "0755" src-bin rdb/binary-path)))
+          (let [raw (str/trim (str (try (c/exec :sha256sum rdb/binary-path) (catch Throwable _ ""))))
+                sha (first (str/split raw #"\s+"))]
+            (when (seq sha)
+              (reset! sha-holder sha)))
+          (rdb/start-node! t n))
+         (rdb/wait-ready! t n)))
+      {:node node
+       :target-version target-version
+       :two-binary? two-bin?
+       :swapped? two-bin?
+       :restarted? true
+       :binary-sha256 @sha-holder})))
+
+(defn rolling-upgrade-nemesis
+  "Performs 1-by-1 rolling upgrades (`--upgrade-from-binary` -> `--local-binary`)
+  and rolling rollbacks (`--local-binary` -> `--upgrade-from-binary`), waiting
+  for node readiness after each step."
+  []
+  (let [versions (atom {})
+        staged (atom #{})
+        cursor (atom -1)]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:upgrade-node :rollback-node :restore-rolling-upgrade})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (let [active (target-active-nodes test)]
+          (case (:f op)
+            :upgrade-node
+            (if (empty? active)
+              (assoc op :value {:skipped? true :reason :no-active-nodes})
+              (let [target (or (first (filter #(not= :new (get @versions %)) active))
+                               (nth active (mod (swap! cursor inc) (count active))))
+                    res (swap-node-binary! test target :new staged)]
+                (swap! versions assoc target :new)
+                (info "Rolling upgrade step completed" target res)
+                (assoc op :value (assoc res :direction :upgrade :versions @versions))))
+
+            :rollback-node
+            (if (empty? active)
+              (assoc op :value {:skipped? true :reason :no-active-nodes})
+              (let [target (or (first (filter #(= :new (get @versions %)) (reverse active)))
+                               (first (filter #(not= :old (get @versions %)) (reverse active)))
+                               (nth active (mod (swap! cursor inc) (count active))))
+                    res (swap-node-binary! test target :old staged)]
+                (swap! versions assoc target :old)
+                (info "Rolling rollback step completed" target res)
+                (assoc op :value (assoc res :direction :rollback :versions @versions))))
+
+            :restore-rolling-upgrade
+            (let [to-restore (vec (filter #(= :old (get @versions %)) active))]
+              (doseq [n to-restore]
+                (swap-node-binary! test n :new staged)
+                (swap! versions assoc n :new))
+              (info "Restored rolling-upgrade nodes to target binary" to-restore)
+              (assoc op :value {:restored to-restore :versions @versions})))))
+
+      (teardown! [_ test]
+        (try
+          (let [active (target-active-nodes test)
+                to-restore (vec (filter #(= :old (get @versions %)) active))]
+            (doseq [n to-restore]
+              (swap-node-binary! test n :new staged)
+              (swap! versions assoc n :new)))
+          (catch Throwable e
+            (warn e "Best-effort restore during rolling-upgrade teardown failed")))))))
+
+(defn rolling-upgrade-package
+  [{:keys [faults interval nodes]}]
+  (when (contains? faults :rolling-upgrade)
+    (let [n (max 1 (count (or nodes [1 2 3 4])))
+          cycle-ops (concat (repeat n {:type :info :f :upgrade-node})
+                            (repeat n {:type :info :f :rollback-node}))]
+      {:nemesis (rolling-upgrade-nemesis)
+       :generator (->> (cycle cycle-ops)
+                       (gen/stagger interval))
+       :final-generator (gen/once {:type :info :f :restore-rolling-upgrade})
+       :perf #{{:name "rolling-upgrade"
+                :start #{:upgrade-node :rollback-node}
+                :stop #{:restore-rolling-upgrade}
+                :color "#2563EB"}}})))
+
+;; ---------------------------------------------------------------------------
+;; 11. Equal-Length Donor Shard Substitution Nemesis (`:donor-shard-swap`)
+;; ---------------------------------------------------------------------------
+
+(defn inject-donor-shard-swap!
+  "Locate a non-inline target object's `part.1` on `drive-idx` of `node` and
+  overwrite it with an equal-length intact `part.1` from a pre-seeded donor
+  object at the same coding index, backing up the original shard outside the
+  bucket directory for clean teardown/restore."
+  [test node drive-idx bucket target-prefix donor-prefix backups-atom]
+  (let [dir (str (topo/data-dir drive-idx) "/" bucket)
+        ts (System/currentTimeMillis)
+        backup-file (str donor-backup-dir "/" (topo/node-name node) "-d" drive-idx "-" ts ".part1")
+        script (str "set -e; "
+                    "if [ ! -d \"" dir "\" ]; then echo 'SKIPPED|missing-bucket-dir'; exit 0; fi; "
+                    "target=$(find \"" dir "\" -type f -name 'part.1' -path '*/" target-prefix "*' 2>/dev/null | sort | head -n 1); "
+                    "if [ -z \"$target\" ]; then "
+                    "  target=$(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort | head -n 1); "
+                    "fi; "
+                    "if [ -z \"$target\" ]; then echo 'SKIPPED|no-target-part1'; exit 0; fi; "
+                    "tsz=$(stat -c '%s' \"$target\"); "
+                    "donor=''; "
+                    "for cand in $(find \"" dir "\" -type f -name 'part.1' -path '*/" donor-prefix "*' 2>/dev/null | sort); do "
+                    "  if [ \"$cand\" != \"$target\" ] && [ \"$(stat -c '%s' \"$cand\")\" = \"$tsz\" ]; then "
+                    "    donor=\"$cand\"; break; "
+                    "  fi; "
+                    "done; "
+                    "if [ -z \"$donor\" ]; then "
+                    "  for cand in $(find \"" dir "\" -type f -name 'part.1' 2>/dev/null | sort); do "
+                    "    if [ \"$cand\" != \"$target\" ] && [ \"$(stat -c '%s' \"$cand\")\" = \"$tsz\" ]; then "
+                    "      donor=\"$cand\"; break; "
+                    "    fi; "
+                    "  done; "
+                    "fi; "
+                    "if [ -z \"$donor\" ]; then echo 'SKIPPED|no-equal-length-donor-part1'; exit 0; fi; "
+                    "mkdir -p \"" donor-backup-dir "\"; "
+                    "cp -f \"$target\" \"" backup-file "\"; "
+                    "cat \"$donor\" > \"$target\"; "
+                    "echo \"SWAPPED|$target|$donor|" backup-file "|$tsz\"")
+        res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+        raw (str/trim (str (get res node "SKIPPED|no-output")))
+        parts (str/split raw #"\|")]
+    (if (= "SWAPPED" (first parts))
+      (let [[_ target-part donor-part backup-path sz-str] parts
+            entry {:node node
+                   :drive-idx drive-idx
+                   :bucket bucket
+                   :target-part target-part
+                   :donor-part donor-part
+                   :backup-part backup-path
+                   :size (try (Long/parseLong sz-str) (catch Throwable _ 0))
+                   :swapped? true}]
+        (when backups-atom
+          (swap! backups-atom conj entry))
+        entry)
+      {:node node
+       :drive-idx drive-idx
+       :bucket bucket
+       :swapped? false
+       :skipped? true
+       :reason (or (second parts) "unknown")})))
+
+(defn restore-donor-shards!
+  "Restore all backed-up `part.1` shards replaced by `:donor-shard-swap` and
+  remove temporary backup files."
+  [test backups-atom]
+  (let [entries @backups-atom]
+    (doseq [{:keys [node target-part backup-part]} (reverse entries)]
+      (let [script (str "if [ -f \"" backup-part "\" ]; then "
+                        "  if [ -f \"" target-part "\" ]; then cat \"" backup-part "\" > \"" target-part "\"; fi; "
+                        "  rm -f \"" backup-part "\"; "
+                        "fi")]
+        (try
+          (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+          (catch Throwable e
+            (warn e "Failed restoring donor-swapped shard on" node target-part)))))
+    (reset! backups-atom [])
+    (mapv #(select-keys % [:node :drive-idx :target-part]) entries)))
+
+(defn donor-shard-swap-nemesis
+  "Replaces a non-inline object's `part.1` shard on one drive with an equal-length
+  intact `part.1` from a pre-seeded donor object at the same coding index, and
+  restores backups cleanly on heal/teardown."
+  []
+  (let [backups (atom [])]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:swap-donor-shard :restore-donor-shard})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :swap-donor-shard
+          (let [node (or (get-in op [:value :node]) (rand-nth (target-active-nodes test)))
+                drives (:drives-per-node (get topo/topologies (:topology test)) 1)
+                idx (or (get-in op [:value :drive-idx]) (inc (rand-int drives)))
+                bucket (or (get-in op [:value :bucket]) (:bucket test "jepsen"))
+                target-prefix (or (get-in op [:value :target-prefix]) (:donor-target-prefix test "target-"))
+                donor-prefix (or (get-in op [:value :donor-prefix]) (:donor-source-prefix test "donor-"))
+                res (inject-donor-shard-swap! test node idx bucket target-prefix donor-prefix backups)]
+            (info "Donor shard swap result" res)
+            (assoc op :value res))
+
+          :restore-donor-shard
+          (let [restored (restore-donor-shards! test backups)]
+            (info "Restored donor-swapped shards" restored)
+            (assoc op :value restored))))
+
+      (teardown! [_ test]
+        (restore-donor-shards! test backups)))))
+
+(defn donor-shard-swap-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :donor-shard-swap)
+    {:nemesis (donor-shard-swap-nemesis)
+     :generator (->> (cycle [{:type :info :f :swap-donor-shard}
+                             {:type :info :f :restore-donor-shard}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :restore-donor-shard})
+     :perf #{{:name "donor-shard-swap"
+              :start #{:swap-donor-shard}
+              :stop #{:restore-donor-shard}
+              :color "#E11D48"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 12. Selective Slow Lock-RPC Peer Nemesis (`:slow-lock-peer`)
+;; ---------------------------------------------------------------------------
+
+(defn- clear-slow-lock-peer!
+  [test touched]
+  (let [nodes (vec @touched)]
+    (when (seq nodes)
+      (c/on-nodes test nodes
+                  (fn [_ _]
+                    (c/su
+                     (c/exec :bash :-c
+                             (str "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
+                                  "dev=${dev:-eth0}; "
+                                  "tc filter del dev \"$dev\" parent 88:0 prio 49153 2>/dev/null || true; "
+                                  "tc qdisc del dev \"$dev\" parent 88:3 handle 883: 2>/dev/null || true; "
+                                  "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 88:'; then "
+                                  "  tc qdisc del dev \"$dev\" root handle 88: 2>/dev/null || true; "
+                                  "fi")))))
+      (reset! touched #{}))
+    nodes))
+
+(defn slow-lock-peer-nemesis
+  "Applies `tc netem delay <ms>ms 500ms` selectively on 1 peer's S3/RPC port
+  (default 9000) using dedicated handles (`88:` / `883:` / `prio 49153`) so lock
+  RPCs exceed the 3s lock deadline while SSH remains completely unaffected."
+  []
+  (let [touched (atom #{})]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:start-slow-lock-peer :stop-slow-lock-peer})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (case (:f op)
+          :start-slow-lock-peer
+          (let [active (target-active-nodes test)
+                node (or (get-in op [:value :node]) (rand-nth active))
+                port (long (:s3-port test 9000))
+                delay-ms (max 100 (long (:slow-lock-delay-ms test 3500)))
+                jitter-ms 500
+                script (str "set -e; "
+                            "dev=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); "
+                            "dev=${dev:-eth0}; "
+                            "if tc qdisc show dev \"$dev\" 2>/dev/null | grep -q 'qdisc prio 88:'; then "
+                            "  tc qdisc del dev \"$dev\" root handle 88:; "
+                            "fi; "
+                            "existing_root=$(tc qdisc show dev \"$dev\" 2>/dev/null | awk '$3 == \"root\" && $2 != \"0:\" && $2 != \"88:\" {print $1 \" \" $2; exit}'); "
+                            "if [ -n \"$existing_root\" ]; then "
+                            "  echo \"Refusing to clobber unrelated root qdisc ($existing_root) on $dev\" >&2; exit 1; "
+                            "fi; "
+                            "tc qdisc replace dev \"$dev\" root handle 88: prio; "
+                            "tc qdisc replace dev \"$dev\" parent 88:3 handle 883: netem delay " delay-ms "ms " jitter-ms "ms; "
+                            "tc filter add dev \"$dev\" protocol ip parent 88:0 prio 49153 u32 "
+                            "  match ip protocol 6 0xff match ip dport " port " 0xffff flowid 88:3; "
+                            "tc filter add dev \"$dev\" protocol ip parent 88:0 prio 49153 u32 "
+                            "  match ip protocol 6 0xff match ip sport " port " 0xffff flowid 88:3")]
+            (clear-slow-lock-peer! test touched)
+            (swap! touched conj node)
+            (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
+            (let [val {:node node :port port :delay-ms delay-ms :jitter-ms jitter-ms}]
+              (info "Applied slow-lock-peer netem delay" val)
+              (assoc op :value val)))
+
+          :stop-slow-lock-peer
+          (let [healed (clear-slow-lock-peer! test touched)]
+            (info "Cleared slow-lock-peer netem delay on nodes" healed)
+            (assoc op :value healed))))
+
+      (teardown! [_ test]
+        (clear-slow-lock-peer! test touched)))))
+
+(defn slow-lock-peer-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :slow-lock-peer)
+    {:nemesis (slow-lock-peer-nemesis)
+     :generator (->> (cycle [{:type :info :f :start-slow-lock-peer}
+                             {:type :info :f :stop-slow-lock-peer}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :stop-slow-lock-peer})
+     :perf #{{:name "slow-lock-peer"
+              :start #{:start-slow-lock-peer}
+              :stop #{:stop-slow-lock-peer}
+              :color "#CA8A04"}}}))
+
+;; ---------------------------------------------------------------------------
+;; 13. Stale-Disk Rejoin & Optional Double-Fault Wipe Nemesis (`:stale-disk-rejoin`)
+;; ---------------------------------------------------------------------------
+
+(defn- clear-stale-isolation!
+  [test node]
+  (when node
+    (c/on-nodes test [node]
+                (fn [_ _]
+                  (c/su
+                   (c/exec :bash :-c
+                           (str "iptables -D INPUT -j " stale-in-chain " 2>/dev/null || true; "
+                                "iptables -F " stale-in-chain " 2>/dev/null || true; "
+                                "iptables -X " stale-in-chain " 2>/dev/null || true; "
+                                "iptables -D OUTPUT -j " stale-out-chain " 2>/dev/null || true; "
+                                "iptables -F " stale-out-chain " 2>/dev/null || true; "
+                                "iptables -X " stale-out-chain " 2>/dev/null || true")))))
+    (when-let [d (:db test)]
+      (when (satisfies? db/Pause d)
+        (c/on-nodes test [node] (fn [t n] (db/resume! d t n)))))))
+
+(defn stale-disk-rejoin-nemesis
+  "Pauses (`SIGSTOP`) and isolates 1 node's S3/RPC port (`JEPSEN_STALE_IN` /
+  `JEPSEN_STALE_OUT`) while surviving nodes advance `pool.bin` and object
+  versions, then resumes it stale and optionally wipes a different drive for
+  double-fault rejoin recovery testing (`rustfs#9480`)."
+  []
+  (let [isolated (atom nil)]
+    (reify
+      nemesis/Reflection
+      (fs [_] #{:isolate-stale-node :rejoin-stale-node})
+
+      nemesis/Nemesis
+      (setup! [this _test] this)
+
+      (invoke! [_ test op]
+        (let [active (target-active-nodes test)
+              port (long (:s3-port test 9000))]
+          (case (:f op)
+            :isolate-stale-node
+            (if (< (count active) 2)
+              (assoc op :value {:skipped? true :reason :insufficient-nodes})
+              (let [node (or (get-in op [:value :node]) (second active))
+                    script (str "set -e; "
+                                "iptables -N " stale-in-chain " 2>/dev/null || true; "
+                                "iptables -C INPUT -j " stale-in-chain " 2>/dev/null || iptables -I INPUT 1 -j " stale-in-chain "; "
+                                "iptables -F " stale-in-chain "; "
+                                "iptables -A " stale-in-chain " -p tcp --dport " port " -j DROP; "
+                                "iptables -A " stale-in-chain " -p tcp --sport " port " -j DROP; "
+                                "iptables -N " stale-out-chain " 2>/dev/null || true; "
+                                "iptables -C OUTPUT -j " stale-out-chain " 2>/dev/null || iptables -I OUTPUT 1 -j " stale-out-chain "; "
+                                "iptables -F " stale-out-chain "; "
+                                "iptables -A " stale-out-chain " -p tcp --dport " port " -j DROP; "
+                                "iptables -A " stale-out-chain " -p tcp --sport " port " -j DROP")]
+                (when-let [prev @isolated]
+                  (clear-stale-isolation! test prev))
+                (reset! isolated node)
+                (c/on-nodes test [node]
+                            (fn [t n]
+                              (c/su (c/exec :bash :-c script))
+                              (when-let [d (:db t)]
+                                (when (satisfies? db/Pause d)
+                                  (db/pause! d t n)))))
+                (info "Isolated stale node (SIGSTOP + port drop)" node port)
+                (assoc op :value {:isolated-node node :port port :phase :isolated})))
+
+            :rejoin-stale-node
+            (if-let [node @isolated]
+              (let [wipe-other? (boolean (or (:double-fault-wipe-other? test)
+                                             (get-in op [:value :wipe-other-drive?])))
+                    other-node (when (and wipe-other? (>= (count active) 3))
+                                 (first (remove #{node (first active)} active)))
+                    sync-ms (long (:stale-rejoin-sync-ms test 2000))]
+                (clear-stale-isolation! test node)
+                (reset! isolated nil)
+                (when other-node
+                  (when (pos? sync-ms) (Thread/sleep sync-ms))
+                  (let [wipe-dir (topo/data-dir 1)]
+                    (c/on-nodes test [other-node]
+                                (fn [t n]
+                                  (when-let [d (:db t)]
+                                    (when (satisfies? db/Kill d)
+                                      (db/kill! d t n)))
+                                  (c/su
+                                   (c/exec :find wipe-dir :-mindepth 1 :-delete))
+                                  (when-let [d (:db t)]
+                                    (when (satisfies? db/Kill d)
+                                      (db/start! d t n)))))))
+                (let [val {:rejoined-node node
+                           :wiped-node other-node
+                           :double-fault? (boolean other-node)
+                           :phase :rejoined}]
+                  (info "Rejoined stale node" val)
+                  (assoc op :value val)))
+              (assoc op :value {:rejoined-node nil :phase :already-rejoined})))))
+
+      (teardown! [_ test]
+        (when-let [node @isolated]
+          (try
+            (clear-stale-isolation! test node)
+            (finally
+              (reset! isolated nil))))))))
+
+(defn stale-disk-rejoin-package
+  [{:keys [faults interval]}]
+  (when (contains? faults :stale-disk-rejoin)
+    {:nemesis (stale-disk-rejoin-nemesis)
+     :generator (->> (cycle [{:type :info :f :isolate-stale-node}
+                             {:type :info :f :rejoin-stale-node}])
+                     (gen/stagger interval))
+     :final-generator (gen/once {:type :info :f :rejoin-stale-node})
+     :perf #{{:name "stale-disk-rejoin"
+              :start #{:isolate-stale-node}
+              :stop #{:rejoin-stale-node}
+              :color "#9333EA"}}}))
+
+;; ---------------------------------------------------------------------------
 ;; Post-Heal Readiness Barrier & Package Composition
 ;; ---------------------------------------------------------------------------
 
@@ -1073,6 +1534,7 @@
         unknown (set/difference faults supported-faults)
         kill-targets (vec (or (:kill-targets opts) [:one]))
         config {:db (:db opts)
+                :nodes (:nodes opts)
                 :faults faults
                 :partition {:targets [:one :majority :majorities-ring]}
                 :kill {:targets kill-targets}
@@ -1104,4 +1566,8 @@
        (:site-wan-clog faults) (conj (site-wan-clog-package config))
        (:clock faults) (conj (nc/clock-package config))
        (:clock-jump faults) (conj (clock-jump-package config))
+       (:rolling-upgrade faults) (conj (rolling-upgrade-package config))
+       (:donor-shard-swap faults) (conj (donor-shard-swap-package config))
+       (:slow-lock-peer faults) (conj (slow-lock-peer-package config))
+       (:stale-disk-rejoin faults) (conj (stale-disk-rejoin-package config))
        (some faults [:kill :pause]) (conj (nc/db-package config))))))

@@ -1,6 +1,6 @@
 (ns rustfs.jepsen.enterprise-checker-test
   "Positive, negative, and anti-vacuous unit tests for all 19 enterprise RustFS
-  Jepsen checkers and workload registry completeness (41 total workloads)."
+  Jepsen checkers and workload registry completeness (51 total workloads)."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
             [jepsen.client :as client]
@@ -18,7 +18,7 @@
   (h/history (map-indexed (fn [i op] (merge {:index i :time (* i 1000000)} op)) ops)))
 
 (deftest workload-registry-and-admin-helpers-test
-  (is (= 41 (count workloads/workloads)))
+  (is (= 51 (count workloads/workloads)))
   (is (= 5 (count workloads/core-workloads)))
   (is (= 6 (count workloads/storage-workloads)))
   (is (= 19 (count workloads/enterprise-workloads)))
@@ -26,6 +26,8 @@
   (is (contains? workloads/scanner-full-workloads :scanner-all-responsibilities))
   (is (contains? workloads/scanner-full-workloads :scanner-foreground-sla))
   (is (= 2 (count workloads/composite-workloads)))
+  (is (= 10 (count workloads/advanced-workloads)))
+  (is (= 1 (count workloads/upgrade-workloads)))
   (is (= "/rustfs/admin/v3/set-remote-target" (:set-remote-target admin/paths)))
   (is (= "/rustfs/admin/v3/replicationmetrics" (:replication-metrics admin/paths)))
   (is (= "/rustfs/admin/v3/ilm/transition/run" (:ilm-transition-run admin/paths)))
@@ -86,13 +88,53 @@
 (deftest movement-requires-a-correlated-terminal-state-and-object-progress
   (let [state (fn [id status progress]
                 (admin/movement-state :rebalance "run-1"
-                                      {"id" id "pools" [{"status" status "progress" progress}]}))]
+                                      {"id" id "pools" [{"status" status "progress" progress}]}))
+        decomm (fn [status pool-status complete? obj-count]
+                 (admin/movement-state :decommission 0
+                                       [{"id" 0
+                                         "status" status
+                                         "poolStatus" pool-status
+                                         "decommissionInfo" {"complete" complete?
+                                                             "failed" false
+                                                             "canceled" false
+                                                             "queued" false
+                                                             "queuedBuckets" []
+                                                             "objectsDecommissioned" obj-count}}]))]
     (is (= :unknown (admin/movement-state :rebalance "run-1" (admin/response-json {:status 200 :body "{}"}))))
     (is (= :unknown (state "other-run" "Completed" {"objects" 1})))
     (is (= :active (state "run-1" "Started" {"objects" 1})))
     (is (= :unknown (state "run-1" "Completed" {"elapsed" 20})))
     (is (= :completed (state "run-1" "Completed" {"objects" 1})))
-    (is (= :failed (state "run-1" "Stopped" {"objects" 1})))))
+    (is (= :failed (state "run-1" "Stopped" {"objects" 1})))
+
+    (testing "rebalance status normalization matches PascalCase and lowercase payloads identically"
+      (is (= :active (state "run-1" "started" {"objects" 0})))
+      (is (= :active (state "run-1" "running" {"objects" 0})))
+      (is (= :active (state "run-1" "inprogress" {"objects" 0})))
+      (is (= :active (state "run-1" "in_progress" {"objects" 0})))
+      (is (= :completed (state "run-1" "completed" {"objects" 3})))
+      (is (= :completed (admin/movement-state :rebalance "run-1"
+                                              {"id" "run-1"
+                                               "pools" [{"status" "completed" "progress" {"objects" 3}}
+                                                        {"status" "none" "progress" {"objects" 0}}]})))
+      (is (= :completed (admin/movement-state :rebalance "run-1"
+                                              {"id" "run-1"
+                                               "pools" [{"status" "Completed" "progress" {"objects" 3}}
+                                                        {"status" "None" "progress" {"objects" 0}}]})))
+      (is (= :failed (state "run-1" "failed" {"objects" 1})))
+      (is (= :failed (state "run-1" "stopped" {"objects" 1}))))
+
+    (testing "decommission status normalization matches PascalCase and lowercase RustFS responses identically"
+      (is (= :completed (decomm "Complete" "Decommissioned" true 4)))
+      (is (= :completed (decomm "complete" "decommissioned" true 4)))
+      (is (= :active (decomm "Running" "Decommissioning" false 0)))
+      (is (= :active (decomm "running" "decommissioning" false 0)))
+      (is (= :active (decomm "started" "decommissioning" false 0)))
+      (is (= :active (decomm "inprogress" "decommissioning" false 0)))
+      (is (= :active (decomm "in_progress" "decommissioning" false 0)))
+      (is (= :failed (decomm "failed" "decommissioning" false 0)))
+      (is (= :failed (decomm "stopped" "decommissioning" false 0)))
+      (is (= :unknown (decomm "none" "active" false 0))))))
 
 (deftest composite-first-ambiguous-write-may-remain-absent
   (let [opts {:bucket "fixture" :s3-port 9000}

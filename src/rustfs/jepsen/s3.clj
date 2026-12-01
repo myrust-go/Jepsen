@@ -68,6 +68,7 @@
             ListObjectVersionsRequest
             ListObjectsV2Request
             ListPartsRequest
+            MetadataDirective
             NoSuchKeyException
             NoncurrentVersionExpiration
             NotificationConfiguration
@@ -472,24 +473,24 @@
      :etag (.eTag resp)}))
 
 (defn complete-multipart!
-  [^S3Client client bucket key upload-id parts]
+  [^S3Client client bucket key upload-id parts & {:keys [if-match if-none-match]}]
   (let [completed-parts (mapv (fn [{:keys [part-number etag]}]
                                 (-> (CompletedPart/builder)
                                     (.partNumber (int part-number))
                                     (.eTag etag)
                                     (.build)))
                               (sort-by :part-number parts))
-        resp (.completeMultipartUpload
-              client
-              (-> (CompleteMultipartUploadRequest/builder)
-                  (.bucket bucket)
-                  (.key key)
-                  (.uploadId upload-id)
-                  (.multipartUpload
-                   (-> (CompletedMultipartUpload/builder)
-                       (.parts completed-parts)
-                       (.build)))
-                  (.build)))]
+        b (-> (CompleteMultipartUploadRequest/builder)
+              (.bucket bucket)
+              (.key key)
+              (.uploadId upload-id)
+              (.multipartUpload
+               (-> (CompletedMultipartUpload/builder)
+                   (.parts completed-parts)
+                   (.build))))
+        _ (when if-match (.ifMatch b if-match))
+        _ (when if-none-match (.ifNoneMatch b if-none-match))
+        resp (.completeMultipartUpload client (.build b))]
     {:etag (normalize-etag (.eTag resp))
      :version-id (.versionId resp)}))
 
@@ -520,15 +521,19 @@
 
 (defn copy-object!
   "Server-side CopyObject from `src-bucket/src-key` to `dst-bucket/dst-key`."
-  [^S3Client client src-bucket src-key dst-bucket dst-key]
-  (let [resp (.copyObject
-              client
-              (-> (CopyObjectRequest/builder)
-                  (.sourceBucket src-bucket)
-                  (.sourceKey src-key)
-                  (.destinationBucket dst-bucket)
-                  (.destinationKey dst-key)
-                  (.build)))]
+  [^S3Client client src-bucket src-key dst-bucket dst-key & {:keys [metadata-directive metadata]}]
+  (let [b (-> (CopyObjectRequest/builder)
+              (.sourceBucket src-bucket)
+              (.sourceKey src-key)
+              (.destinationBucket dst-bucket)
+              (.destinationKey dst-key))
+        _ (when metadata-directive
+            (.metadataDirective b (if (= :replace metadata-directive)
+                                    MetadataDirective/REPLACE
+                                    MetadataDirective/COPY)))
+        _ (when (map? metadata)
+            (.metadata b (into {} (map (fn [[k v]] [(str k) (str v)])) metadata)))
+        resp (.copyObject client (.build b))]
     {:etag (some-> (.copyObjectResult resp) (.eTag) normalize-etag)
      :version-id (.versionId resp)}))
 

@@ -180,7 +180,8 @@
       (case (:f op)
         :ec-put
         (let [{:keys [key seed size]} (:value op)
-              payload (s3/deterministic-payload-bytes seed size)]
+              payload (s3/deterministic-payload-bytes seed size)
+              expected-sha (s3/sha256-hex payload)]
           (try
             (let [{:keys [sha256 version-id]} (s3/put-object! conn bucket key payload)]
               (swap! state assoc-in [:objects key]
@@ -188,16 +189,21 @@
               (assoc op :type :ok :value {:key key :seed seed :size size
                                           :sha256 sha256 :version-id version-id}))
             (catch Throwable e
-              (write-err op e))))
+              (let [res (write-err op e)]
+                (if (= :info (:type res))
+                  (assoc res :value {:key key :seed seed :size size :sha256 expected-sha})
+                  res)))))
 
         :ec-get
         (if-let [obj (when-let [objs (seq (vals (:objects @state)))] (rand-nth objs))]
           (try
             (let [{:keys [sha256]} (s3/get-object! conn bucket (:key obj) :version-id (:version-id obj))]
-              (assoc op :type :ok :value {:key (:key obj) :found? true :actual-sha256 sha256}))
+              (assoc op :type :ok :value (cond-> {:key (:key obj) :found? true :actual-sha256 sha256}
+                                           (:version-id obj) (assoc :version-id (:version-id obj)))))
             (catch Throwable e
               (if (= :not-found (:class (s3/classify-exception e)))
-                (assoc op :type :ok :value {:key (:key obj) :found? false})
+                (assoc op :type :ok :value (cond-> {:key (:key obj) :found? false}
+                                             (:version-id obj) (assoc :version-id (:version-id obj))))
                 (read-err op e))))
           (assoc op :type :fail :error :no-objects-yet))
 
@@ -719,18 +725,20 @@
 
       :hdd-get
       (let [k (get-in op [:value :key])
-            known-shas (get-in @state [:shas k])
+            pre-shas (or (get-in @state [:shas k]) #{})
             t0 (System/nanoTime)]
         (try
           (let [{:keys [sha256]} (s3/get-object! conn bucket k)
-                lat-ms (/ (- (System/nanoTime) t0) 1e6)]
+                lat-ms (/ (- (System/nanoTime) t0) 1e6)
+                known-shas (into pre-shas (get-in @state [:shas k]))]
             (assoc op :type :ok :value {:key k :found? true :actual-sha256 sha256
                                         :valid-shas known-shas :latency-ms lat-ms}))
           (catch Throwable e
-            (if (= :not-found (:class (s3/classify-exception e)))
-              (assoc op :type :ok :value {:key k :found? false :valid-shas known-shas
-                                          :latency-ms (/ (- (System/nanoTime) t0) 1e6)})
-              (read-err op e)))))
+            (let [known-shas (into pre-shas (get-in @state [:shas k]))]
+              (if (= :not-found (:class (s3/classify-exception e)))
+                (assoc op :type :ok :value {:key k :found? false :valid-shas known-shas
+                                            :latency-ms (/ (- (System/nanoTime) t0) 1e6)})
+                (read-err op e))))))
 
       :hdd-scanner-probe
       (try

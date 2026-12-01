@@ -11,6 +11,8 @@
     - :4x4      -> 4 nodes x 4 drives = 16 drives (EC:4, data=12, R=12, W=12)
     - :3x2      -> 3 nodes x 2 drives =  6 drives (EC:3, data=3,  R=3,  W=4)
     - :4x2      -> 4 nodes x 2 drives =  8 drives (EC:4, data=4,  R=4,  W=5)
+    - :3x1      -> 3 nodes x 1 drive  =  3 drives (EC:1, data=2,  R=2,  W=2)
+    - :4x1      -> 4 nodes x 1 drive  =  4 drives (EC:2, data=2,  R=2,  W=3)
     - :dual-3x2 -> 2 independent 3x2 sites (Site A a1..a3 x 2 + Site B b1..b3 x 2,
                    EC:3 per site, R=3, W=4) for self-contained site & bucket replication"
   (:require [clojure.string :as str]))
@@ -66,6 +68,10 @@
                        "3x2 (6 drives, EC:3, R=3, W=4): 2-node majority (4 drives) retains R/W quorum; isolated node cannot read or write.")
    :4x2 (topology-spec :4x2 4 2
                        "4x2 (8 drives, EC:4, R=4, W=5): tolerates 1 full node loss (6 drives >= W=5); 2-2 split (4 drives) rejects writes.")
+   :3x1 (topology-spec :3x1 3 1
+                       "3x1 (3 drives, EC:1, data=2, R=2, W=2): minimal 3-node single-drive erasure cluster; tolerates 1 node/drive loss.")
+   :4x1 (topology-spec :4x1 4 1
+                       "4x1 (4 drives, EC:2, data=2, R=2, W=3): 4-node single-drive cluster; tolerates 1 node loss (3 >= W=3) and halts writes on 2-2 split.")
    :dual-3x2 (assoc (topology-spec :dual-3x2 3 2
                                    "dual-3x2 (Site A a1..a3 x 2 + Site B b1..b3 x 2, EC:3 per site, R=3, W=4): self-contained dual-site cluster topology.")
                     :nodes 6
@@ -255,13 +261,17 @@
     (when-not (and (= 1 (count prefixes)) (= 1 (count suffixes)) contiguous?)
       (throw (ex-info "Nodes must form a contiguous numbered range for RustFS ellipsis expansion."
                       {:nodes pool-nodes})))
-    (format "http://%s{%d...%d}%s:%d/var/lib/rustfs/data{1...%d}"
-            (:prefix first-h)
-            (:number first-h)
-            (:number last-h)
-            (:suffix first-h)
-            port
-            (:drives-per-node spec))))
+    (let [drives (:drives-per-node spec)
+          drive-seg (if (= 1 drives)
+                      "data1"
+                      (format "data{1...%d}" drives))]
+      (format "http://%s{%d...%d}%s:%d/var/lib/rustfs/%s"
+              (:prefix first-h)
+              (:number first-h)
+              (:number last-h)
+              (:suffix first-h)
+              port
+              drive-seg))))
 
 (defn volumes-arg
   "Build single-pool or multi-pool space-separated RustFS ellipsis volume arguments, e.g.:
