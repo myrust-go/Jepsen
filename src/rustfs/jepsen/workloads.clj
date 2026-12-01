@@ -10,6 +10,7 @@
             [jepsen.checker :as checker]
             [jepsen.client :as client]
             [jepsen.generator :as gen]
+            [rustfs.jepsen.advanced-workloads :as awork]
             [rustfs.jepsen.checker :as rcheck]
             [rustfs.jepsen.composite-workloads :as cwork]
             [rustfs.jepsen.enterprise-workloads :as ework]
@@ -603,5 +604,9 @@
 
 (def composite-workloads cwork/composite-workloads)
 
+(def upgrade-workloads awork/upgrade-workloads)
+
+(def advanced-workloads awork/advanced-workloads)
+
 (def workloads
-  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads))
+  (merge core-workloads storage-workloads enterprise-workloads scanner-workloads composite-workloads advanced-workloads))

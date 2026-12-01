@@ -29,13 +29,43 @@
       (is (= 8 (:drives s)))
       (is (= 4 (:parity s)))
       (is (= 4 (:read-quorum s)))
-      (is (= 5 (:write-quorum s))))))
+      (is (= 5 (:write-quorum s)))))
+
+  (testing "3x1 topology matches RustFS 3-drive EC:1 quorums (data=2, R=2, W=2)"
+    (let [s (:3x1 topo/topologies)]
+      (is (= 3 (:nodes s)))
+      (is (= 1 (:drives-per-node s)))
+      (is (= 3 (:drives s)))
+      (is (= 1 (:parity s)))
+      (is (= 2 (:data-shards s)))
+      (is (= 2 (:read-quorum s)))
+      (is (= 2 (:write-quorum s)))
+      (is (true? (:survives-one-node-loss? s)))))
+
+  (testing "4x1 topology matches RustFS 4-drive EC:2 quorums (data=2, R=2, W=3)"
+    (let [s (:4x1 topo/topologies)]
+      (is (= 4 (:nodes s)))
+      (is (= 1 (:drives-per-node s)))
+      (is (= 4 (:drives s)))
+      (is (= 2 (:parity s)))
+      (is (= 2 (:data-shards s)))
+      (is (= 2 (:read-quorum s)))
+      (is (= 3 (:write-quorum s)))
+      (is (true? (:survives-one-node-loss? s))))))
 
 (deftest volumes-ellipsis-expansion-test
   (is (= "http://n{1...4}:9000/var/lib/rustfs/data{1...4}"
          (topo/volumes-arg ["n1" "n2" "n3" "n4"] :4x4 9000)))
   (is (= "http://n{1...3}.jepsen.local:9000/var/lib/rustfs/data{1...2}"
          (topo/volumes-arg ["n1.jepsen.local" "n2.jepsen.local" "n3.jepsen.local"] :3x2 9000)))
+  (is (= "http://n{1...3}:9000/var/lib/rustfs/data1"
+         (topo/volumes-arg ["n1" "n2" "n3"] :3x1 9000)))
+  (is (= "http://n{1...4}:9000/var/lib/rustfs/data1"
+         (topo/volumes-arg ["n1" "n2" "n3" "n4"] :4x1 9000)))
+  (is (= ["n1" "n2" "n3"]
+         (topo/resolve-nodes topo/default-jepsen-nodes :3x1 "n%d")))
+  (is (= ["n1" "n2" "n3" "n4"]
+         (topo/resolve-nodes topo/default-jepsen-nodes :4x1 "n%d")))
   (is (= ["n1" "n2" "n3"]
          (topo/resolve-nodes topo/default-jepsen-nodes :3x2 "n%d")))
   (is (thrown? clojure.lang.ExceptionInfo
@@ -58,6 +88,10 @@
   (is (> (topo/non-inline-object-bytes :3x2 true) (* 3 16 1024)))
   (is (> (topo/non-inline-object-bytes :4x2 false) (* 4 128 1024)))
   (is (> (topo/non-inline-object-bytes :4x2 true) (* 4 16 1024)))
+  (is (> (topo/non-inline-object-bytes :3x1 false) (* 2 128 1024)))
+  (is (> (topo/non-inline-object-bytes :3x1 true) (* 2 16 1024)))
+  (is (> (topo/non-inline-object-bytes :4x1 false) (* 2 128 1024)))
+  (is (> (topo/non-inline-object-bytes :4x1 true) (* 2 16 1024)))
   (is (> (topo/non-inline-object-bytes :dual-3x2 false) (* 3 128 1024)))
   (is (> (topo/non-inline-object-bytes :dual-3x2 true) (* 3 16 1024))))
 

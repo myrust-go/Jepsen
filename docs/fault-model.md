@@ -33,11 +33,17 @@ RustFS runs as the dedicated unprivileged `rustfs-jepsen` service user:
 - **`drive-ro`**: Switches one drive directory to read-only (`chmod 0555`), inducing write-asymmetry where that drive continues serving potentially stale reads while rejecting writes with `EACCES`.
 - **`slow-disk`**: Simulates a degraded/sub-healthy HDD (gray failure) on a single drive via Linux `cgroup v2 io.max` (`MAJ:MIN` bandwidth/IOPS cap configurable via `--slow-disk-mbps` / `--slow-disk-iops`), with a bounded drive-local direct-IO/fsync saturation fallback when cgroup v2 `io` delegation is unavailable.
 - **`bitrot`**: Corrupts physical `part.*` shards (1-byte bit-flip + 1-byte tail truncation) and `xl.meta` on one drive within parity tolerance, then invokes `POST /rustfs/admin/v3/heal/{bucket}` (`scanMode: 2`). Non-inline payloads exceed RustFS's `128 KiB/shard` (`16 KiB/shard` versioned) inline threshold so real `part.*` shards exist on disk.
+- **`silent-bitrot`**: Injects bounded on-disk shard and `xl.meta` corruption on Site A below parity tolerance WITHOUT calling any manual heal endpoint, validating autonomous Data Scanner deep-scan repair.
 - **`disk-full`**: Exhausts free space on a single dedicated drive mount via a bounded removable balloon file (`.jepsen-enospc-balloon`, capped by `--enospc-max-mb`), exercising `DiskError::DiskFull` and `ENOSPC` `DeleteObject` (`#9461`).
 - **`crash-all`**: Simultaneously `SIGKILL`s all active cluster nodes in parallel and restarts them to validate `fsync` durability barriers and post-reboot recovery.
 - **`asymmetric-partition`**: Injects one-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the RustFS S3/RPC port using an isolated `JEPSEN_ASYM` iptables chain (never touching SSH).
+- **`site-wan-partition` / `site-wan-clog`**: Isolates or degrades cross-site traffic between Site A and Site B on `dual-3x2` without disrupting intra-site quorum or SSH.
 - **`packet`**: Applies `tc netem` delay, loss, reorder (paired with delay), duplicate, and corruption behaviors.
-- **`clock-jump`** (independent VMs only): Jumps one cluster node's wall clock forward by `--clock-jump-days` (default `+45 days`), exceeding 30-day WORM COMPLIANCE retention and 1-day ILM expiration thresholds, then restores it cleanly.
+- **`clock-jump`** (independent VMs only): Jumps one or all cluster nodes' wall clocks forward by `--clock-jump-days` (default `+45 days`), exceeding 30-day WORM COMPLIANCE retention and 1-day ILM expiration thresholds, then restores them cleanly.
+- **`rolling-upgrade`**: Performs 1-by-1 rolling node stop, binary swap between `--upgrade-from-binary` and `--local-binary` (plus reverse rollback cycle), restart, and readiness verification.
+- **`donor-shard-swap`**: Locates a non-inline object's `part.1` on one drive and overwrites it with an equal-length intact `part.1` from a pre-seeded donor object at the same coding index, preserving an out-of-bucket backup for clean restore/teardown.
+- **`slow-lock-peer`**: Applies selective `tc netem delay <ms>ms 500ms` (configurable via `--slow-lock-delay-ms`, default `3500`) solely on one peer's S3/RPC port (default `9000`) to exceed the 3s lock RPC deadline without touching SSH, cleaning its dedicated `88:` qdisc on heal.
+- **`stale-disk-rejoin`**: Pauses (`SIGSTOP`) and port-isolates one node while surviving nodes advance `pool.bin` and object versions, then resumes it stale (with optional wipe/restart of a second node's drive for double-fault rejoin testing, `#9480`).
 
 ## Clock Skew Testing (VMs Only)
 

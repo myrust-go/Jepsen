@@ -206,6 +206,8 @@
   {:info                    "/rustfs/admin/v3/info"
    :storage-info            "/rustfs/admin/v3/storageinfo"
    :health-info             "/rustfs/admin/v3/healthinfo"
+   :health-cluster          "/minio/health/cluster"
+   :health-cluster-read     "/minio/health/cluster/read"
    :pools-list              "/rustfs/admin/v3/pools/list"
    :pools-status            "/rustfs/admin/v3/pools/status"
    :pool-decommission-start "/rustfs/admin/v3/pools/decommission"
@@ -1025,8 +1027,17 @@
 (defn- positive-counter? [n]
   (and (number? n) (pos? n)))
 
+(defn- normalize-status
+  [v]
+  (when (some? v)
+    (let [s (str/trim (str v))]
+      (when-not (str/blank? s)
+        (str/lower-case s)))))
+
 (defn movement-state
-  "Interpret a documented movement status for the requested pool or rebalance ID."
+  "Interpret a documented movement status for the requested pool or rebalance ID.
+  Normalizes status strings via `str/lower-case` so both PascalCase and
+  lowercase RustFS responses parse identically."
   [mode identity document]
   (let [pools (pool-entries document)]
     (case mode
@@ -1034,30 +1045,36 @@
       (let [matches (filter #(and (number? identity) (number? (get % "id"))
                                   (== identity (get % "id"))) pools)
             pool (when (= 1 (count matches)) (first matches))
-            details (get pool "decommissionInfo")]
+            details (get pool "decommissionInfo")
+            status-lc (normalize-status (get pool "status"))
+            pool-status-lc (normalize-status (get pool "poolStatus"))]
         (cond
-          (or (true? (get details "failed")) (true? (get details "canceled"))) :failed
-          (and (= "Complete" (get pool "status"))
-               (= "Decommissioned" (get pool "poolStatus"))
+          (or (true? (get details "failed"))
+              (true? (get details "canceled"))
+              (#{"failed" "stopped" "canceled" "cancelled"} status-lc)) :failed
+          (and (= "complete" status-lc)
+               (= "decommissioned" pool-status-lc)
                (true? (get details "complete"))
                (every? false? (map details ["failed" "canceled" "queued"]))
                (empty? (get details "queuedBuckets"))
                (positive-counter? (get details "objectsDecommissioned"))) :completed
-          (#{"Running" "Started" "InProgress"} (get pool "status")) :active
+          (#{"running" "started" "inprogress" "in_progress"} status-lc) :active
           :else :unknown))
 
       :rebalance
-      (let [statuses (mapv #(get % "status") pools)
+      (let [statuses (mapv #(normalize-status (get % "status")) pools)
             moved? (fn [pool]
                      (some #(positive-counter? (get-in pool ["progress" %]))
                            ["objects" "versions" "bytes"]))]
         (cond
           (or (not (string? identity)) (str/blank? identity)
               (not= identity (get document "id")) (empty? pools)) :unknown
-          (some #{"Failed" "Stopped"} statuses) :failed
-          (some #{"Started"} statuses) :active
-          (and (every? #{"Completed" "None"} statuses)
-               (some #(and (= "Completed" (get % "status")) (moved? %)) pools)) :completed
+          (some #{"failed" "stopped"} statuses) :failed
+          (some #{"running" "started" "inprogress" "in_progress"} statuses) :active
+          (and (every? #{"completed" "complete" "none"} statuses)
+               (some #(and (#{"completed" "complete"} (normalize-status (get % "status")))
+                           (moved? %))
+                     pools)) :completed
           :else :unknown))
 
       :unknown)))
@@ -1131,3 +1148,110 @@
           :else
           (throw (ex-info "Failed to start RustFS pool rebalance."
                           {:path path :status (:status resp) :body (:body resp)})))))))
+
+(defn health-cluster!
+  "Probe `/minio/health/cluster` (or `/minio/health/cluster/read` when `:read? true`)."
+  [{:keys [http endpoint read? timeout-ms]
+    :or {read? false timeout-ms 5000}}]
+  (admin-request! {:http http
+                   :endpoint endpoint
+                   :method "GET"
+                   :path (if read? (:health-cluster-read paths) (:health-cluster paths))
+                   :timeout-ms timeout-ms}))
+
+(defn- held-unverified-legacy-item?
+  [item]
+  (when (map? item)
+    (let [fields [(get item "state") (get item "status") (get item "reason")
+                  (get item "classification") (get item "disposition")]]
+      (boolean (some #(and (some? %)
+                           (str/includes? (str/lower-case (str %)) "held_unverified_legacy"))
+                     fields)))))
+
+(defn extract-held-unverified-legacy-count
+  "Extract the count of `held_unverified_legacy` MRF responsibilities from
+  `/rustfs/admin/v4/heal/mrf/cluster/responsibilities` or `/v4/heal/mrf/cluster`.
+  Returns `nil` when unreachable, non-2xx, or no MRF structure is present."
+  [resp-or-doc]
+  (let [doc (cond
+              (and (map? resp-or-doc) (contains? resp-or-doc :status))
+              (response-json resp-or-doc)
+              (map? resp-or-doc) resp-or-doc
+              :else nil)]
+    (when (map? doc)
+      (let [top-direct (first-opt-long doc ["held_unverified_legacy" "heldUnverifiedLegacy"])
+            nodes (get doc "nodes")
+            node-counts (when (sequential? nodes)
+                          (vec
+                           (keep (fn [n]
+                                   (when (map? n)
+                                     (let [reply (get n "reply")
+                                           summary (or (get reply "summary") (get n "summary") reply)
+                                           resps (when (map? reply) (get reply "responsibilities"))
+                                           direct (when (map? summary)
+                                                    (first-opt-long summary ["held_unverified_legacy" "heldUnverifiedLegacy"]))]
+                                       (cond
+                                         (some? direct) direct
+                                         (sequential? resps) (count (filter held-unverified-legacy-item? resps))
+                                         (map? summary) 0
+                                         :else nil))))
+                                 nodes)))
+            snap-resps (cond
+                         (sequential? (get-in doc ["snapshot" "responsibilities"]))
+                         (get-in doc ["snapshot" "responsibilities"])
+                         (sequential? (get doc "responsibilities"))
+                         (get doc "responsibilities")
+                         :else nil)
+            resp-count (when (some? snap-resps)
+                         (count (filter held-unverified-legacy-item? snap-resps)))
+            nodes-sum (when (seq node-counts) (reduce + 0 node-counts))]
+        (cond
+          (some? top-direct) top-direct
+          (and (some? nodes-sum) (some? resp-count)) (max nodes-sum resp-count)
+          (some? nodes-sum) nodes-sum
+          (some? resp-count) resp-count
+          :else nil)))))
+
+(defn s3-tables-create-namespace!
+  [{:keys [http endpoint prefix namespace access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces")
+        body (format "{\"namespace\":[\"%s\"]}" (json-escape namespace))]
+    (admin-request! {:http http :endpoint endpoint :method "POST" :path path
+                     :body body :headers {"content-type" "application/json"}
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn s3-tables-create-table!
+  [{:keys [http endpoint prefix namespace table access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables")
+        body (format "{\"name\":\"%s\",\"schema\":{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"id\",\"required\":true,\"type\":\"long\"}]}}"
+                     (json-escape table))]
+    (admin-request! {:http http :endpoint endpoint :method "POST" :path path
+                     :body body :headers {"content-type" "application/json"}
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn s3-tables-rename-table!
+  [{:keys [http endpoint prefix src-ns src-table dst-ns dst-table access-key secret-key timeout-ms]
+    :or {timeout-ms 10000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix) "/tables/rename")
+        body (format "{\"source\":{\"namespace\":[\"%s\"],\"name\":\"%s\"},\"destination\":{\"namespace\":[\"%s\"],\"name\":\"%s\"}}"
+                     (json-escape src-ns) (json-escape src-table)
+                     (json-escape dst-ns) (json-escape dst-table))]
+    (admin-request! {:http http :endpoint endpoint :method "POST" :path path
+                     :body body :headers {"content-type" "application/json"}
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn s3-tables-list-tables!
+  [{:keys [http endpoint prefix namespace access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables")]
+    (admin-request! {:http http :endpoint endpoint :method "GET" :path path
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))
+
+(defn s3-tables-load-table!
+  [{:keys [http endpoint prefix namespace table access-key secret-key timeout-ms]
+    :or {timeout-ms 5000}}]
+  (let [path (str "/iceberg/v1/" (encode-segment prefix) "/namespaces/" (encode-segment namespace) "/tables/" (encode-segment table))]
+    (admin-request! {:http http :endpoint endpoint :method "GET" :path path
+                     :access-key access-key :secret-key secret-key :timeout-ms timeout-ms})))

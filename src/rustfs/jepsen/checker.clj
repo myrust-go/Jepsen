@@ -214,7 +214,7 @@
   [vid]
   (or (nil? vid) (= "" vid) (= "null" vid)))
 
-(defn- mutation-intervals
+(defn mutation-intervals
   "Pair `:invoke` and completion events per `:process` for operations in `f-set`
   so concurrent mutations are ordered by their real-time `[start, end]` interval
   rather than completion order ([J-04]). Unmatched open `:invoke` operations are
@@ -259,7 +259,7 @@
                     :value (:value inv)})]
     (group-by :key (concat completed dangling))))
 
-(defn- paired-ok-ops
+(defn paired-ok-ops
   "Return `:ok` ops matching `f-set`, each annotated with `:start` invocation index."
   [history f-set]
   (second
@@ -273,7 +273,7 @@
            [{} []]
            history)))
 
-(defn- terminal-candidates
+(defn terminal-candidates
   "Given all `:ok` and `:info` mutation intervals for one key, return
   `{:acked acked-intervals, :candidates terminal-intervals}` where any interval
   whose `:end` is `>=` the latest `:start` of all `:ok` mutations could legally
@@ -286,13 +286,38 @@
     {:acked acked
      :candidates candidates}))
 
-(defn- candidate-sha256
+(defn candidate-sha256
   "Extract or compute exact SHA-256 from a mutation interval's `:value` (so even
-  `:info` puts with `:body` retain exact SHA-256 verification)."
+  `:info` puts with `:body` or deterministic `:seed`/`:size` retain exact SHA-256
+  verification)."
   [{:keys [value]}]
   (or (:sha256 value)
       (when-let [b (:body value)]
-        (s3/sha256-hex b))))
+        (s3/sha256-hex b))
+      (when (and (number? (:seed value)) (number? (:size value)))
+        (s3/sha256-hex (s3/deterministic-payload-bytes (:seed value) (:size value))))))
+
+(defn visible-write-shas
+  "Given all `:ok` and `:info` write intervals for one key and a read's real-time
+  interval `[read-start, read-end]`, compute the exact set of SHA-256 digests that
+  could legally be observed by that read without violating real-time ordering:
+    - Any write finishing strictly before the latest prior acknowledged write started
+      is ruled out (catching stale reads).
+    - Any write starting strictly after the read ended is ruled out.
+    - All overlapping `:ok` and `:info` concurrent writes remain legal candidates."
+  [intervals read-start read-end]
+  (let [prior-acked (filterv #(and (= :ok (:type %)) (< (:end %) read-start)) intervals)
+        cutoff (when (seq prior-acked) (apply max (map :start prior-acked)))
+        visible (filterv (fn [{:keys [start end]}]
+                           (and (<= start read-end)
+                                (or (nil? cutoff) (>= end cutoff))))
+                         intervals)
+        valid-shas (set (keep candidate-sha256 visible))
+        unknown-write? (boolean (some #(nil? (candidate-sha256 %)) visible))]
+    {:visible visible
+     :valid-shas valid-shas
+     :must-exist? (boolean (seq prior-acked))
+     :unknown-write? unknown-write?}))
 
 (defn versioned-checker
   "Verifies S3 versioning guarantees across a Jepsen history:
@@ -792,7 +817,11 @@
 (defn bitrot-heal-checker
   "Verifies non-inline EC-striped objects survive on-disk bit-flips, 1-byte tail
   truncations, and `xl.meta` corruption:
-    1. Every full `GetObject` and byte-`Range` GET returns bit-exact SHA-256 (zero silent corruption).
+    1. Every full `GetObject` and byte-`Range` GET returns a bit-exact SHA-256
+       matching either its requested `:version-id` or the real-time set of
+       overlapping `:ok`/`:info` PUT digests for that key (no false mismatches
+       on concurrent in-flight PUTs, while strictly rejecting corrupt/unwritten
+       digests, stale superseded reads, and post-quiescence divergence).
     2. Actual on-disk corruption was injected on physical `part.*` or `xl.meta` files.
     3. Deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode: 2`) succeeded and
        physically restored corrupted shards on disk (verified via on-disk checksums)."
@@ -800,13 +829,22 @@
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
-            puts (reduce (fn [acc op]
-                           (let [{:keys [key sha256 size]} (:value op)]
-                             (if (and key sha256)
-                               (assoc acc key {:sha256 sha256 :size size})
-                               acc)))
-                         {}
-                         (filter #(= :ec-put (:f %)) ok-ops))
+            by-key-intervals (mutation-intervals history #{:ec-put})
+            ok-puts (filter #(= :ec-put (:f %)) ok-ops)
+            puts-by-key (reduce (fn [acc op]
+                                  (let [{:keys [key sha256 size]} (:value op)]
+                                    (if (and key sha256)
+                                      (update acc key (fnil conj #{}) sha256)
+                                      acc)))
+                                {}
+                                ok-puts)
+            version-shas (reduce (fn [acc op]
+                                   (let [{:keys [key version-id sha256]} (:value op)]
+                                     (if (and key version-id sha256)
+                                       (assoc acc [key version-id] sha256)
+                                       acc)))
+                                 {}
+                                 ok-puts)
             range-errors
             (for [op (filter #(= :ec-range-get (:f %)) ok-ops)
                   :let [{:keys [key expected-sha256 actual-sha256 found? start end]} (:value op)]
@@ -814,32 +852,75 @@
               {:type (if found? :range-read-bitrot-corruption :range-read-lost-object)
                :key key :range [start end] :expected expected-sha256 :actual actual-sha256})
             full-errors
-            (for [op (filter #(= :ec-get (:f %)) ok-ops)
-                  :let [{:keys [key actual-sha256 found?]} (:value op)
-                        exp (get-in puts [key :sha256])]
-                  :when (and exp (or (not found?) (not= exp actual-sha256)))]
-              {:type (if found? :full-read-bitrot-corruption :full-read-lost-object)
-               :key key :expected exp :actual actual-sha256})
-            final-op (last (filter #(= :bitrot-final-verify (:f %)) ok-ops))
+            (for [op (paired-ok-ops history #{:ec-get})
+                  :let [{:keys [key version-id actual-sha256 found?]} (:value op)
+                        exact-ver-sha (when version-id (get version-shas [key version-id]))
+                        key-intervals (get by-key-intervals key)
+                        err (if exact-ver-sha
+                              (cond
+                                (not found?)
+                                {:type :full-read-lost-object :key key :version-id version-id :expected #{exact-ver-sha}}
+
+                                (not= exact-ver-sha actual-sha256)
+                                {:type :full-read-bitrot-corruption
+                                 :key key :version-id version-id :expected #{exact-ver-sha} :actual actual-sha256})
+                              (when (seq key-intervals)
+                                (let [{:keys [valid-shas must-exist? unknown-write?]}
+                                      (visible-write-shas key-intervals (:start op) (:index op))]
+                                  (cond
+                                    (and (not found?) must-exist?)
+                                    {:type :full-read-lost-object :key key :expected valid-shas}
+
+                                    (and found? (not unknown-write?) (not (contains? valid-shas actual-sha256)))
+                                    {:type :full-read-bitrot-corruption
+                                     :key key :expected valid-shas :actual actual-sha256}))))]
+                  :when err]
+              err)
+            final-ops (filter #(= :bitrot-final-verify (:f %)) ok-ops)
+            final-op (last final-ops)
             fv (:value final-op)
             final-errors
-            (when fv
-              (concat
-               (when (pos? (or (:payload-mismatches fv) 0))
-                 [{:type :post-heal-payload-corruption :mismatches (:payload-mismatches fv)}])
-               (when (pos? (or (:range-mismatches fv) 0))
-                 [{:type :post-heal-range-corruption :mismatches (:range-mismatches fv)}])
-               (when (false? (:physical-shards-healed? fv))
-                 [{:type :on-disk-shards-not-physically-healed :details (:unhealed-files fv)}])))
+            (concat
+             (when fv
+               (concat
+                (when (pos? (or (:payload-mismatches fv) 0))
+                  [{:type :post-heal-payload-corruption :mismatches (:payload-mismatches fv)}])
+                (when (pos? (or (:range-mismatches fv) 0))
+                  [{:type :post-heal-range-corruption :mismatches (:range-mismatches fv)}])
+                (when (false? (:physical-shards-healed? fv))
+                  [{:type :on-disk-shards-not-physically-healed :details (:unhealed-files fv)}])))
+             (for [op final-ops
+                   :let [objs (get-in op [:value :objects])
+                         endpoint (get-in op [:value :endpoint])]
+                   :when (map? objs)
+                   [k intervals] by-key-intervals
+                   :let [{:keys [acked candidates]} (terminal-candidates intervals)
+                         valid-shas (set (keep candidate-sha256 candidates))
+                         obs (get objs k)
+                         found? (boolean (:found? obs))]
+                   :when (and (seq acked) (some? obs))
+                   :let [e (cond
+                             (not found?)
+                             {:type :post-heal-lost-object :endpoint endpoint :key k}
+
+                             (and (seq valid-shas) (not (contains? valid-shas (:sha256 obs))))
+                             {:type :post-heal-stale-or-corrupt-object
+                              :endpoint endpoint :key k :expected valid-shas :actual (:sha256 obs)})]
+                   :when e]
+               e)
+             (let [obs-snaps (keep #(get-in % [:value :objects]) final-ops)]
+               (when (and (> (count obs-snaps) 1) (not (apply = obs-snaps)))
+                 [{:type :post-heal-cross-node-divergence
+                   :endpoints (mapv #(get-in % [:value :endpoint]) final-ops)}])))
             errors (vec (concat range-errors full-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? puts)
+                   (or (empty? puts-by-key)
                        (nil? final-op)
                        (not (:corruption-injected? fv))
                        (not (:heal-succeeded? fv))) :unknown
                    :else true)
-         :tracked-non-inline-objects (count puts)
+         :tracked-non-inline-objects (count puts-by-key)
          :corruption-injected? (boolean (:corruption-injected? fv))
          :heal-succeeded? (boolean (:heal-succeeded? fv))
          :physical-shards-healed? (:physical-shards-healed? fv)
@@ -1085,15 +1166,29 @@
     (check [_ _test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:hdd-put})
-            reads (filter #(= :hdd-get (:f %)) ok-ops)
+            reads (paired-ok-ops history #{:hdd-get})
             puts (filter #(= :hdd-put (:f %)) ok-ops)
             read-lats (keep #(get-in % [:value :latency-ms]) reads)
             put-lats (keep #(get-in % [:value :latency-ms]) puts)
             mid-read-errors
             (for [op reads
-                  :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)]
-                  :when (and found? (seq valid-shas) (not (contains? valid-shas actual-sha256)))]
-              {:type :hdd-mid-run-corrupt-read :key key :expected valid-shas :actual actual-sha256})
+                  :let [{:keys [key found? actual-sha256 valid-shas]} (:value op)
+                        key-intervals (get by-key key)
+                        err (if (seq key-intervals)
+                              (let [{:keys [valid-shas must-exist? unknown-write?]}
+                                    (visible-write-shas key-intervals (:start op) (:index op))]
+                                (cond
+                                  (and (not found?) must-exist?)
+                                  {:type :hdd-slow-disk-lost-acknowledged-write :key key :expected valid-shas}
+
+                                  (and found? (not unknown-write?) (not (contains? valid-shas actual-sha256)))
+                                  {:type :hdd-mid-run-corrupt-read
+                                   :key key :expected valid-shas :actual actual-sha256}))
+                              (when (and found? (seq valid-shas) (not (contains? valid-shas actual-sha256)))
+                                {:type :hdd-mid-run-corrupt-read
+                                 :key key :expected valid-shas :actual actual-sha256}))]
+                  :when err]
+              err)
             verifies (filter #(= :hdd-final-verify (:f %)) ok-ops)
             final-errors
             (concat

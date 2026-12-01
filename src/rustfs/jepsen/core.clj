@@ -51,12 +51,12 @@
     :expansion-rebalance-all-features})
 
 (def cli-opts
-  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, dual-3x2)."
+  [[nil "--topology TOPO" "RustFS cluster topology (4x4, 3x2, 4x2, 3x1, 4x1, dual-3x2)."
     :default :4x4
     :parse-fn keyword
     :validate [topo/topologies (str "Must be one of: " (str/join ", " (map name (keys topo/topologies))))]]
 
-   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite = 41 workloads)."
+   ["-w" "--workload NAME" "Workload to execute (5 core + 6 storage + 19 enterprise + 9 scanner + 2 composite + 10 advanced = 51 workloads)."
     :default :register
     :parse-fn keyword
     :validate [rwork/workloads (str "Must be one of: " (str/join ", " (sort (map name (keys rwork/workloads)))))]]
@@ -66,11 +66,11 @@
     :parse-fn #(Long/parseLong %)
     :validate [pos? "Must be at least 1."]]
 
-   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, all)."
+   [nil "--suite SUITE" "Workload suite for test-all (core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, all)."
     :default :core
     :parse-fn keyword
-    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :all}
-               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, all."]]
+    :validate [#{:core :storage :enterprise :scanner :scanner-full :composite :upgrade :advanced :all}
+               "Must be one of: core, storage, enterprise, scanner, scanner-full, composite, upgrade, advanced, all."]]
 
    [nil "--faults LIST" (str "Comma-separated nemesis faults ("
                              (str/join "," (sort (map name rnem/supported-faults)))
@@ -164,6 +164,14 @@
 
    [nil "--local-binary PATH" "Path to a locally built Linux rustfs binary to deploy instead of downloading a release."
     :default nil]
+
+   [nil "--upgrade-from-binary PATH" "Optional second Linux rustfs binary path for :rolling-upgrade / rollback nemesis cycles."
+    :default nil]
+
+   [nil "--slow-lock-delay-ms MS" "Target latency in milliseconds for :slow-lock-peer selective S3/RPC netem delay."
+    :default 3500
+    :parse-fn #(Long/parseLong %)
+    :validate [pos? "Must be positive."]]
 
    [nil "--host-template FMT" "Hostname template for auto-populated topology nodes."
     :default "n%d"]
@@ -301,6 +309,8 @@
                    :scanner (sort (keys rwork/scanner-workloads))
                    :scanner-full (sort (keys rwork/scanner-full-workloads))
                    :composite (sort (keys rwork/composite-workloads))
+                   :upgrade (sort (keys rwork/upgrade-workloads))
+                   :advanced (sort (keys rwork/advanced-workloads))
                    :all (sort (keys rwork/workloads)))]
     (for [w selected]
       (rustfs-test (assoc opts :workload w)))))

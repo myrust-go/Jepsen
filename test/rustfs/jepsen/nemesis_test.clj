@@ -114,10 +114,10 @@
       (is (= rdb/pid-file (get-in @launch [1 :pidfile]))))))
 
 (deftest new-storage-and-network-chaos-nemeses-test
-  (testing "supported-faults includes all 16 fault injectors"
+  (testing "supported-faults includes all 20 fault injectors"
     (is (= #{:partition :kill :pause :packet :drive :drive-ro :slow-disk :bitrot :silent-bitrot
              :disk-full :crash-all :asymmetric-partition :site-wan-partition :site-wan-clog
-             :clock :clock-jump}
+             :clock :clock-jump :rolling-upgrade :donor-shard-swap :slow-lock-peer :stale-disk-rejoin}
            rnem/supported-faults)))
 
   (testing "readonly-drive nemesis sets chmod 0555, verifies read-only, and restores original mode"
@@ -342,4 +342,91 @@
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Operation not permitted"
                               (nemesis/invoke! cj test {:f :jump-clock})))
         (is (= [] (:value (nemesis/invoke! cj test {:f :restore-clock-jump}))))
-        (is (false? @restore-called?))))))
+        (is (false? @restore-called?)))))
+
+  (testing "rolling-upgrade nemesis swaps binary 1-by-1 for upgrade and rollback and restores cleanly"
+    (let [test {:nodes ["n1" "n2" "n3"] :topology :3x1
+                :upgrade-from-binary "/tmp/rustfs-old"
+                :local-binary "/tmp/rustfs-new"}
+          events (atom [])
+          ru (rnem/rolling-upgrade-nemesis)]
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                    c/upload (fn [src dst] (swap! events conj [:upload src dst]))
+                    c/exec (fn [& args]
+                             (swap! events conj [:exec (vec args)])
+                             (if (= :sha256sum (first args)) "deadbeef /usr/local/bin/rustfs" ""))
+                    rdb/stop-node! (fn [_ n] (swap! events conj [:stop n]))
+                    rdb/start-node! (fn [_ n] (swap! events conj [:start n]))
+                    rdb/wait-ready! (fn [_ n] (swap! events conj [:ready n]))]
+        (let [u1 (nemesis/invoke! ru test {:f :upgrade-node})
+              u2 (nemesis/invoke! ru test {:f :upgrade-node})
+              rb (nemesis/invoke! ru test {:f :rollback-node})
+              rs (nemesis/invoke! ru test {:f :restore-rolling-upgrade})]
+          (is (= "n1" (get-in u1 [:value :node])))
+          (is (= :upgrade (get-in u1 [:value :direction])))
+          (is (true? (get-in u1 [:value :two-binary?])))
+          (is (= "deadbeef" (get-in u1 [:value :binary-sha256])))
+          (is (= "n2" (get-in u2 [:value :node])))
+          (is (= "n2" (get-in rb [:value :node])))
+          (is (= :rollback (get-in rb [:value :direction])))
+          (is (= ["n2"] (get-in rs [:value :restored])))))))
+
+  (testing "donor-shard-swap nemesis replaces equal-length part.1, tracks backup, and restores cleanly"
+    (let [test {:nodes ["n1"] :topology :3x1 :bucket "prov-bkt"}
+          scripts (atom [])
+          ds (rnem/donor-shard-swap-nemesis)]
+      (with-redefs [rand-int (constantly 0)
+                    c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [_ _ script]
+                             (swap! scripts conj script)
+                             (if (= 1 (count @scripts))
+                               "SWAPPED|/var/lib/rustfs/data1/prov-bkt/target-0/part.1|/var/lib/rustfs/data1/prov-bkt/donor-0/part.1|/var/lib/rustfs/.jepsen-donor-backups/n1-d1.part1|131072"
+                               ""))]
+        (let [res (nemesis/invoke! ds test {:f :swap-donor-shard})]
+          (is (true? (get-in res [:value :swapped?])))
+          (is (= 131072 (get-in res [:value :size]))))
+        (let [restored (nemesis/invoke! ds test {:f :restore-donor-shard})]
+          (is (= 1 (count (:value restored))))
+          (is (clojure.string/includes? (second @scripts) "/var/lib/rustfs/.jepsen-donor-backups/n1-d1.part1"))))))
+
+  (testing "slow-lock-peer nemesis injects selective port-9000 tc netem >= 3500ms without touching SSH and heals cleanly"
+    (let [test {:nodes ["n1" "n2" "n3"] :topology :3x1 :s3-port 9000 :slow-lock-delay-ms 3500}
+          scripts (atom [])
+          slp (rnem/slow-lock-peer-nemesis)]
+      (with-redefs [c/on-nodes (fn [t [node] f] {node (f t node)})
+                    c/exec (fn [_ _ script] (swap! scripts conj script) "")]
+        (let [res (nemesis/invoke! slp test {:f :start-slow-lock-peer :value {:node "n2"}})]
+          (is (= "n2" (get-in res [:value :node])))
+          (is (= 3500 (get-in res [:value :delay-ms])))
+          (is (clojure.string/includes? (first @scripts) "handle 88: prio"))
+          (is (clojure.string/includes? (first @scripts) "netem delay 3500ms 500ms"))
+          (is (clojure.string/includes? (first @scripts) "match ip dport 9000 0xffff"))
+          (is (clojure.string/includes? (first @scripts) "match ip sport 9000 0xffff")))
+        (reset! scripts [])
+        (is (= ["n2"] (:value (nemesis/invoke! slp test {:f :stop-slow-lock-peer}))))
+        (is (clojure.string/includes? (first @scripts) "root handle 88:")))))
+
+  (testing "stale-disk-rejoin nemesis pauses and isolates a node, rejoins stale, and supports optional double-fault wipe"
+    (let [events (atom [])
+          fake-db (reify
+                    db/Pause
+                    (pause! [_ _ n] (swap! events conj [:pause n]) :paused)
+                    (resume! [_ _ n] (swap! events conj [:resume n]) :resumed)
+                    db/Kill
+                    (kill! [_ _ n] (swap! events conj [:kill n]) :killed)
+                    (start! [_ _ n] (swap! events conj [:start n]) :started))
+          test {:nodes ["n1" "n2" "n3"] :topology :3x1 :s3-port 9000
+                :db fake-db :double-fault-wipe-other? true :stale-rejoin-sync-ms 0}
+          sdr (rnem/stale-disk-rejoin-nemesis)]
+      (with-redefs [c/on-nodes (fn [t ns f] (into {} (map (fn [n] [n (f t n)]) ns)))
+                    c/exec (fn [& args] (swap! events conj [:exec (vec args)]) "")]
+        (let [iso (nemesis/invoke! sdr test {:f :isolate-stale-node})
+              rej (nemesis/invoke! sdr test {:f :rejoin-stale-node})]
+          (is (= "n2" (get-in iso [:value :isolated-node])))
+          (is (= "n2" (get-in rej [:value :rejoined-node])))
+          (is (= "n3" (get-in rej [:value :wiped-node])))
+          (is (true? (get-in rej [:value :double-fault?])))
+          (is (some #(= [:pause "n2"] %) @events))
+          (is (some #(= [:resume "n2"] %) @events))
+          (is (some #(= [:kill "n3"] %) @events))
+          (is (some #(= [:start "n3"] %) @events)))))))
