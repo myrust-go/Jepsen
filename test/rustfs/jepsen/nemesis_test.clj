@@ -38,6 +38,25 @@
             (is (= :all-nodes-ready (:value (nemesis/invoke! (:nemesis test) test {:f :wait-cluster-ready}))))
             (is (= (:nodes test) @nodes))))))))
 
+(deftest rolling-upgrade-initializes-storage-with-old-binary
+  (let [events (atom [])
+        test {:nodes ["n1"] :workload :rolling-upgrade-rollback
+              :upgrade-from-binary "/tmp/old" :local-binary "/tmp/new"}]
+    (with-redefs [rdb/install-release! (fn [_] (swap! events conj :candidate-installed))
+                  rdb/prepare-drives! (fn [_] (swap! events conj :drives-prepared))
+                  rdb/start-node! (fn [_ _] (swap! events conj :started))
+                  rdb/wait-ready! (fn [_ _] (swap! events conj :ready))
+                  c/upload (fn [from to] (swap! events conj [:upload from to]))
+                  c/exec (fn [& args] (swap! events conj (vec args)))]
+      (db/setup! (rdb/db) test "n1")
+      (is (= [:candidate-installed
+              [:install :-m "0755" rdb/binary-path rdb/upgrade-new-binary-path]
+              [:upload "/tmp/old" rdb/upgrade-old-binary-path]
+              [:chmod :+x rdb/upgrade-old-binary-path]
+              [:install :-m "0755" rdb/upgrade-old-binary-path rdb/binary-path]
+              :drives-prepared :started :ready]
+             @events)))))
+
 (deftest in-fault-restart-does-not-wait-for-quorum
   (let [started (atom [])]
     (with-redefs [rdb/start-node! (fn [_ node] (swap! started conj node))

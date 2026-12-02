@@ -14,15 +14,31 @@
   Every checker fails closed (`:valid? false`) on any observed invariant
   violation and returns `:valid? :unknown` (never a vacuous `true`) whenever
   required transitions, probes, or post-heal verifications were not observed."
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [jepsen.checker :as checker]
-            [rustfs.jepsen.checker :as rcheck]))
+            [rustfs.jepsen.checker :as rcheck]
+            [rustfs.jepsen.topology :as topo]))
 
 (defn- ok-ops [history f]
   (filter #(and (= :ok (:type %)) (= f (:f %))) history))
 
 (defn- completed-ops [history f]
   (filter #(and (#{:ok :fail :info} (:type %)) (= f (:f %))) history))
+
+(defn- nemesis-ops [history f]
+  (filter #(and (= :nemesis (:process %))
+                (= :info (:type %))
+                (= f (:f %))
+                (not (:exception %)))
+          history))
+
+(defn- binary-transition? [{:keys [value]}]
+  (let [{:keys [swapped? restarted? previous-binary-sha256 binary-sha256]} value]
+    (and (true? swapped?) (true? restarted?)
+         (string? previous-binary-sha256) (re-matches #"[0-9a-f]{64}" previous-binary-sha256)
+         (string? binary-sha256) (re-matches #"[0-9a-f]{64}" binary-sha256)
+         (not= previous-binary-sha256 binary-sha256))))
 
 (defn- error-status-code [op]
   (let [err (:error op)]
@@ -66,19 +82,25 @@
        mid-run reads and post-heal verification on every node."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
-      (let [upgrade-ops (filter #(and (= :nemesis (:process %))
-                                      (= :upgrade-node (:f %))
-                                      (= :info (:type %))
-                                      (map? (:value %))
-                                      (not (:skipped? (:value %))))
-                                history)
-            rollback-ops (filter #(and (= :nemesis (:process %))
-                                       (= :rollback-node (:f %))
-                                       (= :info (:type %))
-                                       (map? (:value %))
-                                       (not (:skipped? (:value %))))
-                                 history)
+    (check [_ test history _opts]
+      (let [nodes (set (map topo/node-name (:nodes test)))
+            upgrade-ops (filter binary-transition? (nemesis-ops history :upgrade-node))
+            rollback-ops (filter binary-transition? (nemesis-ops history :rollback-node))
+            node-of #(topo/node-name (get-in % [:value :node]))
+            upgrades (group-by node-of upgrade-ops)
+            rollbacks (group-by node-of rollback-ops)
+            transition-nodes
+            (into #{}
+                  (for [node nodes
+                        :when (some (fn [upgrade]
+                                      (some #(and (< (:index upgrade) (:index %))
+                                                  (= (get-in upgrade [:value :binary-sha256])
+                                                     (get-in % [:value :previous-binary-sha256]))
+                                                  (= (get-in upgrade [:value :previous-binary-sha256])
+                                                     (get-in % [:value :binary-sha256])))
+                                            (get rollbacks node)))
+                                    (get upgrades node))]
+                    node))
             by-key (rcheck/mutation-intervals history #{:upgrade-put :upgrade-delete})
             ok-puts (ok-ops history :upgrade-put)
             get-503-errors
@@ -150,24 +172,31 @@
                  (when-not (apply = obs)
                    [{:type :upgrade-cross-node-divergence
                      :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}]))))
-            upgrade-observed? (or (seq upgrade-ops)
-                                  (some #(true? (get-in % [:value :upgrade-observed?])) verifies))
-            rollback-observed? (or (seq rollback-ops)
-                                   (some #(true? (get-in % [:value :rollback-observed?])) verifies))
+            post-rollback (when (seq rollback-ops)
+                            (filter #(every? (fn [rollback] (< (:index rollback) (:index %))) rollback-ops)
+                                    verifies))
+            missing-endpoints (rcheck/missing-verification-endpoints test post-rollback)
+            old-write? (some #(and (= "upg-sentinel" (get-in % [:value :key]))
+                                   (get-in % [:value :sha256])
+                                   (every? (fn [upgrade] (< (:index %) (:index upgrade))) upgrade-ops))
+                             ok-puts)
             errors (vec (concat get-503-errors mid-read-errors health-errors final-errors))]
         {:valid? (cond
                    (seq errors) false
-                   (or (not upgrade-observed?)
-                       (not rollback-observed?)
-                       (empty? ok-puts)
+                   (or (empty? nodes)
+                       (not= nodes transition-nodes)
+                       (not old-write?)
                        (empty? health-probes)
-                       (empty? verifies)) :unknown
+                       (empty? post-rollback)
+                       (seq missing-endpoints)) :unknown
                    :else true)
          :upgrade-transitions (count upgrade-ops)
          :rollback-transitions (count rollback-ops)
          :ok-puts (count ok-puts)
          :health-probes (count health-probes)
-         :verified-endpoints (count verifies)
+         :transition-nodes (vec (sort transition-nodes))
+         :missing-endpoints missing-endpoints
+         :verified-endpoints (count post-rollback)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -568,9 +597,13 @@
        double-commits occur on the same `versionToken`."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [renames (completed-ops history :table-rename)
             commits (ok-ops history :table-snapshot-commit)
+            recovery-probes (ok-ops history :table-rename-recovery-probe)
+            successful-recovery? (some #(let [status (get-in % [:value :status])]
+                                         (and (number? status) (<= 200 status 299)))
+                                       recovery-probes)
             by-base (group-by #(get-in % [:value :base-token]) commits)
             double-commits
             (for [[tok ops] by-base
@@ -582,12 +615,8 @@
             verify-errors
             (concat
              (for [op live-verifies
-                   :let [{:keys [endpoint active-rename-id-stuck? post-heal-rename-503?
-                                 table-lost? table-duplicated?]} (:value op)]
+                   :let [{:keys [endpoint table-lost? table-duplicated?]} (:value op)]
                    err (cond-> []
-                         (or (true? active-rename-id-stuck?) (true? post-heal-rename-503?))
-                         (conj {:type :permanent-503-active-rename-id-wedge :endpoint endpoint})
-
                          (true? table-lost?)
                          (conj {:type :table-lost-during-rename :endpoint endpoint})
 
@@ -599,17 +628,25 @@
                  (when-not (apply = catalogs)
                    [{:type :cross-node-table-catalog-divergence
                      :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}]))))
-            rename-observed? (or (seq renames)
-                                 (some #(true? (get-in % [:value :rename-attempts-observed?])) live-verifies))
-            errors (vec (concat double-commits verify-errors))]
+            rename-observed? (some #(= :ok (:type %)) renames)
+            missing-endpoints (rcheck/missing-verification-endpoints test live-verifies)
+            recovery-errors (for [op recovery-probes
+                                  :when (http-503? op)]
+                              {:type :permanent-503-active-rename-id-wedge :index (:index op)})
+            errors (vec (concat double-commits recovery-errors verify-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or unconfigured?
                        (empty? live-verifies)
-                       (not rename-observed?)) :unknown
+                       (seq missing-endpoints)
+                       (not successful-recovery?)
+                       (not rename-observed?)
+                       (empty? commits)) :unknown
                    :else true)
          :rename-ops (count renames)
          :snapshot-commits (count commits)
+         :successful-recovery? (boolean successful-recovery?)
+         :missing-endpoints missing-endpoints
          :verified-endpoints (count live-verifies)
          :errors errors}))))
 
@@ -617,62 +654,82 @@
 ;; 8. Versioned Site-Replication Bulk Purge Checker (#9068, #9670)
 ;; ---------------------------------------------------------------------------
 
+(defn- acknowledged-during-wan-fault? [history]
+  (let [deletes (rcheck/paired-ok-ops history #{:site-bulk-delete-objects})]
+    (some (fn [[start stop]]
+            (let [stops (nemesis-ops history stop)]
+              (some (fn [fault]
+                      (let [{:keys [site-a site-b skipped?]} (:value fault)
+                            settled (first (filter #(< (:index fault) (:index %)) stops))]
+                        (and (not skipped?) (seq site-a) (seq site-b)
+                             (some #(and (< (:index fault) (:start %))
+                                         (or (nil? settled) (< (:index %) (:index settled)))
+                                         (seq (get-in % [:value :deleted-versions])))
+                                   deletes))))
+                    (nemesis-ops history start))))
+          [[:start-site-wan-partition :stop-site-wan-partition]
+           [:start-site-wan-clog :stop-site-wan-clog]])))
+
 (defn versioned-site-repl-bulk-purge-checker
-  "Verifies versioned `dual-3x2` bulk `DeleteObjects` (up to 1,000 keys, with and
-  without `VersionId`) and force-delete under WAN partitions/clog:
-    1. Zero `ServiceUnavailable` batch delete failures.
-    2. Identical `ListObjectVersions` (versions and delete markers) on Site A & Site B.
-    3. Site B disk usage reclaims space after bulk hard-delete purge."
+  "Require observed replication and acknowledged version deletions. Compare both
+  successful final listings and the space occupied by the replicated fixture."
   []
   (reify checker/Checker
     (check [_ _test history _opts]
       (let [batches (completed-ops history :site-bulk-delete-objects)
-            batch-503-errors
+            baseline (last (ok-ops history :site-bulk-purge-baseline))
+            final-snap (last (ok-ops history :site-bulk-purge-verify))
+            norm-versions (fn [listing]
+                            (when (and (sequential? (:versions listing))
+                                       (sequential? (:delete-markers listing)))
+                              {:versions (set (map (juxt :key :version-id) (:versions listing)))
+                               :delete-markers (set (map (juxt :key :version-id) (:delete-markers listing)))}))
+            pre-a (norm-versions (get-in baseline [:value :site-a-versions]))
+            pre-b (norm-versions (get-in baseline [:value :site-b-versions]))
+            site-a (norm-versions (get-in final-snap [:value :site-a-versions]))
+            site-b (norm-versions (get-in final-snap [:value :site-b-versions]))
+            replicated (set/intersection (:versions pre-a) (:versions pre-b))
+            acked (set (for [op batches
+                             :when (and (= :ok (:type op)) baseline
+                                        (< (:index baseline) (:index op))
+                                        (get-in op [:value :with-version-id?])
+                                        (true? (get-in op [:value :all-items-accounted-for?])))
+                             {:keys [key version-id]} (get-in op [:value :deleted-versions])
+                             :when (and key version-id)]
+                         [key version-id]))
+            purged (set/intersection replicated acked)
+            wan-purge? (acknowledged-during-wan-fault? history)
+            before-bytes (get-in baseline [:value :site-b-bytes])
+            after-bytes (get-in final-snap [:value :site-b-bytes])
+            batch-errors
             (for [op batches
-                  :let [su-errs (get-in op [:value :service-unavailable-errors])]
-                  :when (or (http-503? op) (seq su-errs))]
-              {:type :bulk-delete-service-unavailable
-               :index (:index op)
-               :count (max 1 (count su-errs))
-               :details (vec (take 8 su-errs))})
-            verifies (ok-ops history :site-bulk-purge-verify)
-            unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
-            live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
-            final-snap (last live-verifies)
-            fv (:value final-snap)
-            norm-versions (fn [m]
-                            (when (map? m)
-                              {:versions (set (map (juxt :key :version-id) (or (:versions m) [])))
-                               :delete-markers (set (map (juxt :key :version-id) (or (:delete-markers m) [])))}))
-            site-a-set (norm-versions (:site-a-versions fv))
-            site-b-set (norm-versions (:site-b-versions fv))
-            verify-errors
-            (when fv
-              (cond-> []
-                (and site-a-set site-b-set (not= site-a-set site-b-set))
-                (conj {:type :site-list-object-versions-divergence
-                       :site-a-count (+ (count (:versions site-a-set)) (count (:delete-markers site-a-set)))
-                       :site-b-count (+ (count (:versions site-b-set)) (count (:delete-markers site-b-set)))})
-
-                (and (number? (:peak-site-b-bytes fv))
-                     (pos? (:peak-site-b-bytes fv))
-                     (number? (:post-purge-site-b-bytes fv))
-                     (>= (:post-purge-site-b-bytes fv) (:peak-site-b-bytes fv)))
-                (conj {:type :site-b-disk-usage-not-reclaimed
-                       :peak-bytes (:peak-site-b-bytes fv)
-                       :post-purge-bytes (:post-purge-site-b-bytes fv)})))
-            errors (vec (concat batch-503-errors verify-errors))]
+                  :let [unavailable (get-in op [:value :service-unavailable-errors])
+                        errors (or (seq (get-in op [:value :item-errors])) unavailable)]
+                  :when (or (http-503? op) (seq errors)
+                            (false? (get-in op [:value :all-items-accounted-for?])))]
+              {:type (cond
+                       (or (http-503? op) (seq unavailable)) :bulk-delete-service-unavailable
+                       (seq errors) :bulk-delete-item-errors
+                       :else :bulk-delete-unaccounted-items)
+               :index (:index op) :details (vec (take 8 errors))})
+            errors
+            (cond-> (vec batch-errors)
+              (and site-a site-b (not= site-a site-b))
+              (conj {:type :site-list-object-versions-divergence})
+              (seq (set/intersection purged (set/union (:versions site-a) (:versions site-b))))
+              (conj {:type :acknowledged-site-purge-still-visible})
+              (and (seq purged) (pos-int? before-bytes) (nat-int? after-bytes)
+                   (>= after-bytes before-bytes))
+              (conj {:type :site-b-disk-usage-not-reclaimed
+                     :before-bytes before-bytes :post-purge-bytes after-bytes}))]
         {:valid? (cond
                    (seq errors) false
-                   (or unconfigured?
-                       (empty? batches)
-                       (nil? final-snap)
-                       (nil? site-a-set)
-                       (nil? site-b-set)) :unknown
+                   (or (empty? purged) (not wan-purge?) (nil? site-a) (nil? site-b)
+                       (not (pos-int? before-bytes)) (not (nat-int? after-bytes))) :unknown
                    :else true)
          :bulk-delete-batches (count batches)
-         :site-a-entries (when site-a-set (+ (count (:versions site-a-set)) (count (:delete-markers site-a-set))))
-         :site-b-entries (when site-b-set (+ (count (:versions site-b-set)) (count (:delete-markers site-b-set))))
+         :replicated-and-acknowledged-purge-versions (count purged)
+         :acknowledged-during-wan-fault? (boolean wan-purge?)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------
@@ -763,6 +820,18 @@
       (let [verifies (ok-ops history :fresh-mrf-verify)
             final-op (last verifies)
             v (:value final-op)
+            before-final #(and final-op (< (:index %) (:index final-op)))
+            corruptions (filter before-final (ok-ops history :corrupt-usage-bkp))
+            digest-changed? (some #(let [{:keys [injected? before-sha256 after-sha256]} (:value %)]
+                                     (and injected? before-sha256 after-sha256
+                                          (not= before-sha256 after-sha256)))
+                                  corruptions)
+            slow-disk? (some #(and (before-final %)
+                                   (contains? #{"cgroup-v2" "io-stress"} (get-in % [:value :mode])))
+                             (nemesis-ops history :slow-disk))
+            packet? (some #(and (before-final %) (= :shaped (first (:value %))))
+                          (nemesis-ops history :start-packet))
+            covered? (and digest-changed? slow-disk? packet?)
             admin-unavail? (or (nil? v) (true? (:admin-unavailable? v)))
             held (:held-unverified-legacy v)
             cycles-ok? (:scanner-cycles-completed? v)
@@ -775,19 +844,23 @@
                 (and (number? held) (pos? held))
                 (conj {:type :fresh-cluster-held-unverified-legacy-nonzero :count held})
 
-                (or (false? cycles-ok?) (true? bkp-stalled?))
+                (and covered? (or (false? cycles-ok?) (true? bkp-stalled?)))
                 (conj {:type :scanner-stalled-by-unreadable-usage-bkp
                        :scanner-cycles-completed? cycles-ok?
                        :bkp-quorum-stalled? bkp-stalled?})
 
-                (true? retry-storm?)
+                (and covered? (true? retry-storm?))
                 (conj {:type :usage-bkp-retry-bucket-storm})))]
         {:valid? (cond
                    (seq errors) false
                    (or admin-unavail?
+                       (not covered?)
                        (not (number? held))
                        (not (boolean? cycles-ok?))) :unknown
                    :else true)
          :held-unverified-legacy held
          :scanner-cycles-completed? cycles-ok?
+         :backup-corruption-observed? (boolean digest-changed?)
+         :slow-disk-observed? (boolean slow-disk?)
+         :packet-fault-observed? (boolean packet?)
          :errors errors}))))

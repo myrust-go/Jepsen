@@ -16,7 +16,7 @@ The suite registers 51 workloads across core (5), storage (6), enterprise (19), 
 
 | Workload | Checker | Verified Invariants |
 |---|---|---|
-| `crash-recovery` | `crash-recovery-checker` | 100% survival of acknowledged inline and non-inline EC-striped writes across simultaneous full-cluster `SIGKILL` (`:crash-all`), cross-node bit-exact SHA-256 |
+| `crash-recovery` | `crash-recovery-checker` | Confirmed full-cluster process kill and restart after two immutable acknowledged writes, one inline and one EC-striped. Every endpoint must verify their SHA-256 and ETag and have no phantom keys. |
 | `bitrot-heal` | `bitrot-heal-checker` | Non-inline `part.*` bit-flip, 1-byte tail truncation (`#8005`), and `xl.meta` corruption (`#5837`), byte-`Range` parity reconstruction, verified physical on-disk deep heal (`POST /rustfs/admin/v3/heal/{bucket}`, `scanMode=2`) |
 | `batch-delete` | `batch-delete-checker` | S3 batch `DeleteObjects` atomicity, zero resurrection of reported-deleted keys, strict WORM COMPLIANCE+LegalHold protection inside mixed batches |
 | `dlock-cache-coherence` | `dlock-cache-coherence-checker` | `HeadObject`/`GetObject`/`Range` ETag & length coherence, cross-node overwrite cache convergence, zero orphaned distributed locks in `/rustfs/admin/v3/top/locks` |
@@ -67,16 +67,16 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 
 | # | Workload | Checker | Upstream Issues & Verified Invariants |
 |---:|---|---|---|
-| 1 | `rolling-upgrade-rollback` (`--suite upgrade`) | `rolling-upgrade-rollback-checker` | `#6747`, `#5922`, `#8003`, `#9815`: continuous GET/PUT/DELETE + `/minio/health/cluster` probes across mixed-version `old -> new -> old` rolling transitions; 0 GET 503 on surviving nodes, 100% SHA-256 preservation, health 200 while quorum holds |
+| 1 | `rolling-upgrade-rollback` (`--suite upgrade`) | `rolling-upgrade-rollback-checker` | `#6747`, `#5922`, `#8003`, `#9815`: Starts on the old binary, writes a sentinel, observes different binary SHA-256 values for an upgrade and matching rollback on every node, and verifies object hashes at each endpoint after recovery. |
 | 2 | `cross-pool-lock-and-dual-commit` | `cross-pool-lock-and-dual-commit-checker` | `#9081`, multi-pool (`--pools 2`): concurrent cross-pool PUT, `If-Match` Multipart Complete, and WORM + Rebalance under partitions/kills; 0 orphan WRITE/READ locks in `/rustfs/admin/v3/top/locks` and 0 duplicate `(key, version-id)` entries across pools |
 | 3 | `ec1-rejoin-and-double-fault` | `ec1-rejoin-and-double-fault-checker` | `#9480`, `#8953`, `#9474`, `#9815`: `3x1` degraded non-existent `DELETE` never returns 500, `/minio/health/cluster` returns 200 during 1-node loss, stale `pool.bin` rejoin + second drive replacement recovery, bit-exact post-heal readback |
 | 4 | `donor-shard-provenance` | `donor-shard-provenance-checker` | Equal-length (>=256 KiB) non-inline target/donor `part.1` swap at identical coding index; `GetObject` never returns HTTP 200 with donor bytes and deep heal (`scanMode=2`) never marks swapped shards `verified_healthy` without repairing them |
 | 5 | `quota-v2-sharded-chaos` | `quota-v2-sharded-chaos-checker` | `#9807`: sharded v2 hard quota under high-concurrency PUT + `UploadPart` + trailing-slash keys + deletes; 0 false `QuotaExceeded` when live committed bytes < 50% of limit and 0 over-quota writes admitted |
 | 6 | `slow-lock-rpc-h2-chaos` | `slow-lock-rpc-h2-chaos-checker` | `#7962`, `#9811`, `#8843`: `:slow-lock-peer` (>3s RPC latency) with 4 KiB PUTs and 16 MiB streaming GETs; 0 `ENHANCE_YOUR_CALM` GOAWAY storms, 0 `internode body stalled`, bounded lock timeouts, and quorum forward progress |
-| 7 | `s3-tables-rename-chaos` | `s3-tables-rename-chaos-checker` | `#9421`, `#8993`: concurrent cross-namespace `RenameTable` + snapshot commits under kills; clean restart recovery without permanent 503 `active_rename_id` wedge and matching cross-node catalog metadata |
-| 8 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) + force-delete under WAN faults; 0 `ServiceUnavailable` batch failures, identical `ListObjectVersions` on Site A & Site B, and Site B disk space reclamation |
+| 7 | `s3-tables-rename-chaos` | `s3-tables-rename-chaos-checker` | `#9421`, `#8993`: Cross-namespace `RenameTable` under faults, a post-heal rename and read-only catalog comparison on every endpoint. The checker requires snapshot commit evidence for a pass. The current generator does not produce snapshot commits, so a clean run is inconclusive. |
+| 8 | `versioned-site-repl-bulk-purge` | `versioned-site-repl-bulk-purge-checker` | `#9068`, `#9670`, `dual-3x2`: Bulk `DeleteObjects` (up to 1,000 keys, with/without `VersionId`) with pre-fault replication evidence, acknowledged hard-delete during a WAN fault, successful converged listings, and space reclamation on Site B for the seeded objects. |
 | 9 | `worm-adversarial-chaos` | `worm-adversarial-chaos-checker` | S3 Object Lock immutability under chaos against forged replication headers, multipart overwrites, self-`CopyObject`, batch null-version deletes, and `PutObjectRetention` downgrades; 0 unauthorized mutations/deletes and intact retention/bytes |
-| 10 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: fresh cluster under `:slow-disk` + `:packet` write stalls and `.usage-cache.bin.bkp` corruption; `held_unverified_legacy == 0` and scanner completes cycles without `RetryBucket` stall |
+| 10 | `fresh-cluster-mrf-no-legacy-storm` | `fresh-cluster-mrf-no-legacy-storm-checker` | `#9810`, `#9790`: Requires observed `:slow-disk`, `:packet`, and a changed digest on an existing `.usage-cache.bin.bkp`. Checks the reported MRF debt and scanner cycle completion after corruption. |
 
 ## Live fixtures
 
@@ -89,3 +89,5 @@ The scanner checkers evaluate observed scanner and data-plane evidence. Admin HT
 | `expansion-decommission-all-features`, `expansion-rebalance-all-features` | Provide two pools and a client thread for each node. A passing run requires active movement around successful S3 operations, matching terminal movement with positive progress and final checks from every endpoint. |
 
 Other enterprise cases can require an external replicator, notification sink, audit sink, identity provider, licensed feature or tier fixture. An available Admin route alone yields an inconclusive result when the workload lacks the feature-specific observation.
+
+The process-crash case requires `--faults crash-all`. To run the upgrade suite, provide `--faults rolling-upgrade --upgrade-from-binary OLD --local-binary NEW` and allow enough time for each node to upgrade and roll back. The purge case requires `dual-3x2` and `--faults site-wan-partition` or `--faults site-wan-clog`. With `scripts/run-suite.sh`, provide additional CLI options after the topology and suite arguments.

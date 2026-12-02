@@ -12,7 +12,8 @@
     8. :versioned-site-repl-bulk-purge    (dual-3x2, #9068, #9670)
     9. :worm-adversarial-chaos
    10. :fresh-cluster-mrf-no-legacy-storm (#9810, #9790)"
-  (:require [clojure.string :as str]
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [clojure.tools.logging :refer [info warn]]
             [jepsen.client :as client]
             [jepsen.control :as c]
@@ -199,7 +200,7 @@
         health-gen (fn [_ _] {:type :invoke :f :cluster-health-probe})]
     {:client (RollingUpgradeClient. nil nil nil (:bucket opts) state)
      :warmup-generator (gen/once {:type :invoke :f :upgrade-put
-                                  :value {:key "upg-k-0" :body "upg-warmup-seed"}})
+                                  :value {:key "upg-sentinel" :body "upg-warmup-seed"}})
      :generator (gen/mix [put-gen put-gen get-gen get-gen del-gen health-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :upgrade-final-verify}))
      :checker (acheck/rolling-upgrade-rollback-checker)}))
@@ -943,36 +944,53 @@
                                           :ns-b-status (:status rb)}))
             (catch Throwable e (read-err op e))))
 
+        :table-rename-recovery-probe
+        (if-not (:tables-configured? @state)
+          (assoc op :type :fail :error :s3-tables-unconfigured)
+          (try
+            (let [read-namespace (fn [ns]
+                                   (let [resp (admin/s3-tables-list-tables!
+                                               {:http http :endpoint endpoint :prefix warehouse :namespace ns
+                                                :access-key ak :secret-key sk})]
+                                     (when-not (<= 200 (:status resp) 299)
+                                       (throw (ex-info "Cannot read namespace during recovery"
+                                                       {:status (:status resp) :namespace ns})))
+                                     (let [ids (get (admin/response-json resp) "identifiers")]
+                                       (when-not (sequential? ids)
+                                         (throw (ex-info "Cannot decode namespace identifiers" {:namespace ns})))
+                                       (set (map #(get % "name") ids)))))
+                  src (filter #(contains? (read-namespace %) "tbl_chaos") ["ns_a" "ns_b"])]
+              (if (not= 1 (count src))
+                (assoc op :type :fail :error :namespace-state-unavailable)
+                (let [src (first src)
+                      dst (if (= "ns_a" src) "ns_b" "ns_a")
+                      resp (admin/s3-tables-rename-table!
+                            {:http http :endpoint endpoint :prefix warehouse :src-ns src :src-table "tbl_chaos"
+                             :dst-ns dst :dst-table "tbl_chaos" :access-key ak :secret-key sk})]
+                  (assoc op :type :ok :value {:status (:status resp)}))))
+            (catch Throwable e (write-err op e))))
+
         :table-rename-final-verify
         (if-not (:tables-configured? @state)
           (assoc op :type :ok :value {:unconfigured? true :reason :s3-tables-unconfigured})
           (try
-            (let [ra (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_a"
-                                                    :access-key ak :secret-key sk})
-                  rb (admin/s3-tables-list-tables! {:http http :endpoint endpoint :prefix warehouse :namespace "ns_b"
-                                                    :access-key ak :secret-key sk})
-                  ids-a (set (map #(get % "name") (get (admin/response-json ra) "identifiers")))
-                  ids-b (set (map #(get % "name") (get (admin/response-json rb) "identifiers")))
+            (let [results (for [ns ["ns_a" "ns_b"]]
+                            (let [resp (admin/s3-tables-list-tables!
+                                        {:http http :endpoint endpoint :prefix warehouse :namespace ns
+                                         :access-key ak :secret-key sk})
+                                  ids (get (admin/response-json resp) "identifiers")]
+                              (when-not (and (<= 200 (:status resp) 299) (sequential? ids))
+                                (throw (ex-info "Cannot verify namespace"
+                                                {:status (:status resp) :namespace ns})))
+                              (set (map #(get % "name") ids))))
+                  [ids-a ids-b] results
                   in-a? (contains? ids-a "tbl_chaos")
-                  in-b? (contains? ids-b "tbl_chaos")
-                  ;; Post-heal probe rename confirms warehouse is NOT stuck on active_rename_id 503
-                  [psrc pdst] (if in-a? ["ns_a" "ns_b"] ["ns_b" "ns_a"])
-                  probe (when (or in-a? in-b?)
-                          (admin/s3-tables-rename-table! {:http http :endpoint endpoint :prefix warehouse
-                                                          :src-ns psrc :src-table "tbl_chaos"
-                                                          :dst-ns pdst :dst-table "tbl_chaos"
-                                                          :access-key ak :secret-key sk}))
-                  stuck-503? (boolean (and probe
-                                           (= 503 (:status probe))
-                                           (str/includes? (str (:body probe)) "active_rename_id")))]
+                  in-b? (contains? ids-b "tbl_chaos")]
               (assoc op :type :ok
                      :value {:endpoint endpoint
                              :catalog-tables {:ns-a (vec (sort ids-a)) :ns-b (vec (sort ids-b))}
-                             :active-rename-id-stuck? stuck-503?
-                             :post-heal-rename-503? (= 503 (:status probe))
                              :table-lost? (and (not in-a?) (not in-b?))
-                             :table-duplicated? (and in-a? in-b?)
-                             :rename-attempts-observed? true}))
+                             :table-duplicated? (and in-a? in-b?)}))
             (catch Throwable e (read-err op e)))))))
 
   (teardown! [_ _test])
@@ -988,25 +1006,35 @@
         probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})]
     {:client (S3TablesRenameClient. nil nil warehouse state)
      :generator (gen/mix [rename-gen rename-gen probe-gen])
-     :final-generator (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify}))
+     :final-generator (gen/phases
+                       (gen/once {:type :invoke :f :table-rename-recovery-probe})
+                       (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify})))
      :checker (acheck/s3-tables-rename-chaos-checker)}))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. Versioned Site-Replication Bulk Purge Workload (`:versioned-site-repl-bulk-purge`)
 ;; ---------------------------------------------------------------------------
 
-(defn- measure-site-b-disk-bytes!
-  [test]
-  (let [site-b (topo/site-b-nodes test)]
+(defn- measure-site-b-disk-bytes! [test bucket]
+  (let [site-b (topo/site-b-nodes test)
+        drives (:drives-per-node (get topo/topologies (:topology test :dual-3x2)) 2)
+        paths (mapv #(str (topo/data-dir %) "/" bucket) (range 1 (inc drives)))]
     (when (seq site-b)
       (try
-        (let [drives (:drives-per-node (get topo/topologies (:topology test :dual-3x2)) 2)
-              dirs (str/join " " (map #(topo/data-dir %) (range 1 (inc drives))))
-              script (str "du -sb " dirs " 2>/dev/null | awk '{s+=$1} END {print s+0}'")
-              res (c/on-nodes test site-b (fn [_ _] (c/su (c/exec :bash :-c script))))]
-          (reduce + 0 (map #(try (Long/parseLong (str/trim (str %))) (catch Throwable _ 0))
-                           (vals res))))
+        (let [script (str "set -e; for path do bytes=0; "
+                          "for entry in \"$path\"/purge-b0-k*; do "
+                          "if [ -e \"$entry\" ]; then read -r allocated entry < <(du -s -B1 -- \"$entry\"); "
+                          "bytes=$((bytes + allocated)); fi; done; echo \"$bytes\"; done")
+              readings (c/on-nodes test site-b
+                                   (fn [_ _] (c/su (apply c/exec :bash :-c script "jepsen" paths))))
+              lines (mapv str/split-lines (vals readings))]
+          (when (and (= (set site-b) (set (keys readings)))
+                     (every? #(= drives (count %)) lines))
+            (reduce + (map #(Long/parseLong %) (mapcat identity lines)))))
         (catch Throwable _ nil)))))
+
+(defn- listed-site-versions [versions]
+  (set (map (juxt :key :version-id) (:versions versions))))
 
 (defrecord VersionedSiteReplBulkPurgeClient [conn http endpoint bucket state]
   client/Client
@@ -1068,8 +1096,6 @@
                           {:key k :version-id (:version-id res)}))
                       (range n))]
             (swap! state update :versions into created)
-            (when-let [b-bytes (measure-site-b-disk-bytes! test)]
-              (swap! state update :peak-site-b-bytes #(max (long (or % 0)) b-bytes)))
             (assoc op :type :ok :value {:batch-id batch-id :created (count created)}))
           (catch Throwable e (write-err op e))))
 
@@ -1084,6 +1110,9 @@
           (assoc op :type :fail :error :no-versions-to-purge)
           (try
             (let [res (s3/delete-objects! conn bucket targets :bypass-governance? true)
+                  item-id (if with-version? (juxt :key :version-id) :key)
+                  accounted? (= (frequencies (map item-id targets))
+                                (frequencies (map item-id (concat (:deleted res) (:errors res)))))
                   su-errs (vec (filter #(contains? #{"ServiceUnavailable" "SlowDown"} (:code %))
                                        (:errors res)))]
               (when with-version?
@@ -1093,37 +1122,51 @@
               (assoc op :type :ok
                      :value {:requested (count targets)
                              :with-version-id? with-version?
+                             :all-items-accounted-for? accounted?
                              :deleted-count (count (:deleted res))
-                             :error-count (count (:errors res))
+                             :deleted-versions (when with-version?
+                                                 (mapv #(select-keys % [:key :version-id]) (:deleted res)))
+                             :item-errors (:errors res)
                              :service-unavailable-errors su-errs}))
             (catch Throwable e (write-err op e)))))
 
-      :site-bulk-purge-verify
-      (let [{:keys [site-repl-configured? site-b-endpoint peak-site-b-bytes]} @state]
+      (:site-bulk-purge-baseline :site-bulk-purge-verify)
+      (let [{:keys [site-repl-configured? site-b-endpoint versions baseline-site-b-bytes]} @state]
         (if-not (and site-repl-configured? (seq site-b-endpoint))
           (assoc op :type :ok :value {:unconfigured? true :reason :dual-site-replication-not-configured})
           (let [c-b (s3/make-client {:endpoint site-b-endpoint
                                      :access-key (:access-key test)
                                      :secret-key (:secret-key test)
-                                     :timeout-ms (:request-timeout-ms test 15000)})]
+                                     :timeout-ms (:request-timeout-ms test 15000)})
+                baseline? (= :site-bulk-purge-baseline (:f op))
+                targets (set (map (juxt :key :version-id) versions))]
             (try
               (let [deadline (+ (System/currentTimeMillis) 20000)
-                    [va vb]
+                    [va vb bytes]
                     (loop []
                       (let [a (s3/list-versions! conn bucket :prefix "purge-")
-                            b (try (s3/list-versions! c-b bucket :prefix "purge-")
-                                   (catch Throwable _ {:versions [] :delete-markers []}))
-                            norm #(vector (set (map (juxt :key :version-id) (:versions %)))
-                                          (set (map (juxt :key :version-id) (:delete-markers %))))]
-                        (if (or (= (norm a) (norm b)) (> (System/currentTimeMillis) deadline))
-                          [a b]
-                          (do (Thread/sleep 1000) (recur)))))
-                    post-bytes (measure-site-b-disk-bytes! test)]
+                            b (s3/list-versions! c-b bucket :prefix "purge-")
+                            norm #(vector (listed-site-versions %)
+                                          (set (map (juxt :key :version-id) (:delete-markers %))))
+                            settled? (if baseline?
+                                       (and (seq targets)
+                                            (set/subset? targets (listed-site-versions a))
+                                            (set/subset? targets (listed-site-versions b)))
+                                       (= (norm a) (norm b)))
+                            deadline-reached? (> (System/currentTimeMillis) deadline)
+                            bytes (when (or settled? deadline-reached?)
+                                    (measure-site-b-disk-bytes! test bucket))
+                            reclaimed? (and (number? bytes) (number? baseline-site-b-bytes)
+                                            (< bytes baseline-site-b-bytes))]
+                        (if (or deadline-reached? (and settled? (or baseline? reclaimed?)))
+                          [a b bytes]
+                          (do (Thread/sleep 1000) (recur)))))]
+                (when baseline?
+                  (swap! state assoc :baseline-site-b-bytes bytes))
                 (assoc op :type :ok
                        :value {:site-a-versions va
                                :site-b-versions vb
-                               :peak-site-b-bytes peak-site-b-bytes
-                               :post-purge-site-b-bytes post-bytes}))
+                               :site-b-bytes bytes}))
               (catch Throwable e (read-err op e))
               (finally (s3/close-client! c-b))))))))
 
@@ -1148,8 +1191,11 @@
         del-ver-gen (fn [_ _]
                       {:type :invoke :f :site-bulk-delete-objects :value {:with-version-id? true}})]
     {:client (VersionedSiteReplBulkPurgeClient. nil nil nil (:bucket opts) state)
-     :warmup-generator (gen/once {:type :invoke :f :site-bulk-put
-                                  :value {:batch-id 0 :count-keys 200 :payload-bytes 8192}})
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :site-bulk-put
+                                   :value {:batch-id 0 :count-keys 64
+                                           :payload-bytes (topo/non-inline-object-bytes :dual-3x2 true)}})
+                        (gen/once {:type :invoke :f :site-bulk-purge-baseline}))
      :generator (gen/mix [put-gen del-dm-gen del-ver-gen del-ver-gen])
      :final-generator (gen/phases
                        (gen/once {:type :invoke :f :site-bulk-delete-objects :value {:with-version-id? true}})
@@ -1349,43 +1395,27 @@
 ;;     (`:fresh-cluster-mrf-no-legacy-storm`, #9810, #9790)
 ;; ---------------------------------------------------------------------------
 
-(defn- corrupt-usage-cache-bkp!
-  "Corrupt `.usage-cache.bin.bkp` inside `.rustfs.sys` on drive 1 of `node`
-  while leaving primary `.usage-cache.bin` intact (`#9790`)."
-  [test node]
+(defn- corrupt-usage-cache-bkp! [test node]
   (let [sys-dir (str (topo/data-dir 1) "/.rustfs.sys")
-        script (str "set -e; "
-                    "owner=$(stat -c '%u:%g' \"" sys-dir "\" 2>/dev/null || echo 'jepsen:jepsen'); "
-                    "bkp=$(find \"" sys-dir "\" -type f -name '*usage-cache.bin.bkp*' 2>/dev/null | head -n 1); "
-                    "if [ -n \"$bkp\" ]; then "
-                    "  printf '\\xde\\xad\\xbe\\xef' > \"$bkp\"; chown \"$owner\" \"$bkp\" 2>/dev/null || true; echo \"CORRUPTED|$bkp\"; "
-                    "else "
-                    "  mkdir -p \"" sys-dir "/buckets/.usage-cache.bin.bkp\"; "
-                    "  printf '\\xde\\xad\\xbe\\xef' > \"" sys-dir "/buckets/.usage-cache.bin.bkp/part.1\"; "
-                    "  chown -R \"$owner\" \"" sys-dir "/buckets/.usage-cache.bin.bkp\" 2>/dev/null || true; "
-                    "  echo \"CORRUPTED|" sys-dir "/buckets/.usage-cache.bin.bkp/part.1\"; "
-                    "fi")]
+        script (str "set -e; bkp=$(find \"$1\" -type f "
+                    "\\( -name '.usage-cache.bin.bkp' -o -path '*/.usage-cache.bin.bkp/*/xl.meta' "
+                    "-o -path '*/.usage-cache.bin.bkp/xl.meta' \\) -print -quit); "
+                    "if [ -z \"$bkp\" ]; then exit 0; fi; "
+                    "before=$(sha256sum -- \"$bkp\"); "
+                    "printf '%s' 'jepsen corrupt usage backup' > \"$bkp\"; "
+                    "after=$(sha256sum -- \"$bkp\"); "
+                    "printf '%s|%s|%s' \"$bkp\" \"${before%% *}\" \"${after%% *}\"")]
     (try
-      (let [res (c/on-nodes test [node] (fn [_ _] (c/su (c/exec :bash :-c script))))
-            raw (str/trim (str (get res node "")))
-            [tag path] (str/split raw #"\|" 2)]
-        {:injected? (= "CORRUPTED" tag) :node node :path path})
+      (let [res (c/on-nodes test [node]
+                            (fn [_ _] (c/su (c/exec :bash :-c script "jepsen" sys-dir))))
+            [path before after] (str/split (str/trim (str (get res node ""))) #"\|" 3)]
+        {:injected? (boolean (and (seq path) before after (not= before after)))
+         :node node :path path :before-sha256 before :after-sha256 after})
       (catch Throwable e
         {:injected? false :node node :error (.getMessage e)}))))
 
-(defn- extract-scanner-cycle
-  "Extract the highest observed scanner cycle counter from `/rustfs/admin/v3/scanner/status`
-  across both `metrics.current_cycle` and `metrics.usage_publication.cycle`."
-  [scan-doc]
-  (when (map? scan-doc)
-    (let [c1 (get-in scan-doc ["metrics" "current_cycle"])
-          c2 (get-in scan-doc ["metrics" "usage_publication" "cycle"])
-          c3 (get-in scan-doc ["metrics" "cycles_completed"])
-          nums (keep #(when (number? %) (long %)) [c1 c2 c3])]
-      (if (seq nums)
-        (apply max nums)
-        (when (pos? (long (or (get-in scan-doc ["freshness" "last_cycle_end_unix_secs"]) 0)))
-          1)))))
+(defn- scanner-last-cycle-end [scan-doc]
+  (get-in scan-doc ["freshness" "last_cycle_end_unix_secs"]))
 
 (defrecord FreshClusterMrfClient [conn http endpoint bucket state]
   client/Client
@@ -1398,20 +1428,11 @@
   (setup! [_ test]
     (locking state
       (when-not (:setup-done? @state)
-        (let [first-node (first (:nodes test))
-              ep (topo/endpoint-url first-node (:s3-port test 9000))
-              c (node-client test first-node)
-              h (admin/make-http-client 5000)]
+        (let [c (node-client test (first (:nodes test)))]
           (try
             (s3/ensure-bucket! c bucket :versioned? false)
-            (let [s-doc (admin/response-json (admin/scanner-status! {:http h :endpoint ep
-                                                                     :access-key (:access-key test)
-                                                                     :secret-key (:secret-key test)}))
-                  base-cycle (long (or (extract-scanner-cycle s-doc) 0))]
-              (swap! state assoc :baseline-cycle base-cycle :setup-done? true))
-            (finally
-              (s3/close-client! c)
-              (admin/close-http-client! h)))))))
+            (swap! state assoc :setup-done? true)
+            (finally (s3/close-client! c)))))))
 
   (invoke! [_ test op]
     (case (:f op)
@@ -1434,9 +1455,16 @@
 
       :corrupt-usage-bkp
       (let [target (first (:nodes test))
-            res (if target (corrupt-usage-cache-bkp! test target) {:injected? false})]
+            deadline (+ (System/currentTimeMillis) 15000)
+            res (when target
+                  (loop []
+                    (let [attempt (corrupt-usage-cache-bkp! test target)]
+                      (if (or (:injected? attempt) (:error attempt)
+                              (> (System/currentTimeMillis) deadline))
+                        attempt
+                        (do (Thread/sleep 1000) (recur))))))]
         (when (:injected? res)
-          (swap! state assoc :bkp-corrupted? true))
+          (swap! state assoc :corruption-unix-secs (quot (System/currentTimeMillis) 1000)))
         (assoc op :type :ok :value res))
 
       :fresh-mrf-verify
@@ -1450,7 +1478,7 @@
               held (or (admin/extract-held-unverified-legacy-count resp-r)
                        (admin/extract-held-unverified-legacy-count resp-c))
               deadline (+ (System/currentTimeMillis) (if (seq (:nodes test)) 20000 0))
-              base-cycle (long (:baseline-cycle @state 0))
+              baseline (:corruption-unix-secs @state)
               cluster-eps (if (seq (:nodes test))
                             (mapv #(topo/endpoint-url % (:s3-port test 9000)) (:nodes test))
                             [endpoint])
@@ -1464,26 +1492,26 @@
                                                           (catch Throwable _ nil)))
                                                       cluster-eps)]
                                        (when (seq docs)
-                                         (apply max-key #(long (or (extract-scanner-cycle %) -1)) docs))))
+                                         (apply max-key #(long (or (scanner-last-cycle-end %) -1)) docs))))
               scan-doc
               (loop []
                 (let [sd (poll-cluster-scanner)
-                      cyc (long (or (extract-scanner-cycle sd) 0))]
-                  (if (or (> cyc base-cycle) (> (System/currentTimeMillis) deadline))
+                      completed-at (long (or (scanner-last-cycle-end sd) 0))]
+                  (if (or (nil? baseline) (> completed-at baseline) (> (System/currentTimeMillis) deadline))
                     sd
                     (do (Thread/sleep 1000) (recur)))))
-              post-cycle (extract-scanner-cycle scan-doc)
+              completed-at (scanner-last-cycle-end scan-doc)
               failed-cycles (long (or (get-in scan-doc ["metrics" "failed_cycles"]) 0))
-              cycles-ok? (when (number? post-cycle)
-                           (> (long post-cycle) base-cycle))
+              cycles-ok? (when (and (number? completed-at) (number? baseline))
+                           (> completed-at baseline))
               retry-storm? (when (map? scan-doc)
                              (>= failed-cycles 10))]
           (assoc op :type :ok
                  :value {:endpoint endpoint
                          :admin-unavailable? (and (nil? held) (nil? scan-doc))
                          :held-unverified-legacy held
-                         :baseline-cycle base-cycle
-                         :post-cycle post-cycle
+                         :corruption-unix-secs baseline
+                         :last-cycle-end-unix-secs completed-at
                          :scanner-cycles-completed? cycles-ok?
                          :bkp-quorum-stalled? (if (boolean? cycles-ok?) (not cycles-ok?) nil)
                          :retry-bucket-storm? retry-storm?}))
@@ -1500,7 +1528,7 @@
   (`#9810`) and scanner cycle progression without `RetryBucket` stall (`#9790`)."
   [opts]
   (let [seq-n (atom 0)
-        state (atom {:keys #{} :baseline-cycle 0})
+        state (atom {:keys #{}})
         put-gen (fn [_ _]
                   (let [i (swap! seq-n inc)]
                     {:type :invoke :f :fresh-mrf-put
@@ -1515,7 +1543,10 @@
               :RUSTFS_HEAL_ENABLED "true"
               :RUSTFS_HEAL_AUTO_HEAL_ENABLE "true"
               :RUSTFS_HEAL_MRF_ENABLE "true"}
-     :warmup-generator (gen/once {:type :invoke :f :corrupt-usage-bkp})
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :fresh-mrf-put
+                                   :value {:key "fresh-mrf-seed" :body "jepsen"}})
+                        (gen/once {:type :invoke :f :corrupt-usage-bkp}))
      :generator (gen/mix [put-gen put-gen del-gen])
      :final-generator (gen/once {:type :invoke :f :fresh-mrf-verify})
      :checker (acheck/fresh-cluster-mrf-no-legacy-storm-checker)}))

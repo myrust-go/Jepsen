@@ -57,35 +57,41 @@
 
 (deftest rolling-upgrade-rollback-checker-test
   (let [chk (ac/rolling-upgrade-rollback-checker)
-        base [{:process 0 :type :invoke :f :upgrade-put :value {:key "upg-k-0" :body "v1"}}
-              {:process 0 :type :ok     :f :upgrade-put :value {:key "upg-k-0" :sha256 "sha-1"}}
-              {:process :nemesis :type :info :f :upgrade-node :value {:node "n1" :direction :upgrade}}
-              {:process 1 :type :invoke :f :upgrade-get :value {:key "upg-k-0"}}
-              {:process 1 :type :ok     :f :upgrade-get :value {:key "upg-k-0" :found? true :status 200 :sha256 "sha-1"}}
-              {:process 2 :type :ok     :f :cluster-health-probe :value {:endpoint "http://n2:9000" :cluster-status 200 :quorum-holds? true}}
-              {:process :nemesis :type :info :f :rollback-node :value {:node "n1" :direction :rollback}}
-              {:process 0 :type :ok     :f :upgrade-final-verify
-               :value {:endpoint "http://n1:9000" :cluster-health-status 200
-                       :objects {"upg-k-0" {:found? true :sha256 "sha-1"}}}}
-              {:process 1 :type :ok     :f :upgrade-final-verify
-               :value {:endpoint "http://n2:9000" :cluster-health-status 200
-                       :objects {"upg-k-0" {:found? true :sha256 "sha-1"}}}}]]
-    (testing "PASS on clean upgrade + rollback with 0 GET 503, health 200, and exact SHA-256"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when rollback transition or health probes are missing"
-      (let [no-rollback (remove #(= :rollback-node (:f %)) base)
-            no-health (remove #(= :cluster-health-probe (:f %)) base)]
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-rollback) {}))))
-        (is (= :unknown (:valid? (checker/check chk nil (mk-history no-health) {}))))))
-    (testing "FAIL on mixed-version GET 503, non-200 cluster health, or payload corruption"
-      (let [get-503 (conj base {:process 1 :type :fail :f :upgrade-get
-                                :value {:key "upg-k-0" :status 503 :http-503? true}
-                                :error [:indeterminate 503 "ServiceUnavailable" "503"]})
-            bad-health (assoc-in base [5 :value :cluster-status] 503)
-            corrupt (assoc-in base [7 :value :objects "upg-k-0" :sha256] "corrupt")]
-        (is (= :mixed-version-get-503 (-> (checker/check chk nil (mk-history get-503) {}) :errors first :type)))
-        (is (= :cluster-health-not-200-with-quorum (-> (checker/check chk nil (mk-history bad-health) {}) :errors first :type)))
-        (is (= :upgrade-payload-corrupted (-> (checker/check chk nil (mk-history corrupt) {}) :errors first :type)))))))
+        old (apply str (repeat 64 "a"))
+        target (apply str (repeat 64 "b"))
+        transition (fn [node direction from to]
+                     {:process :nemesis :type :info :f direction
+                      :value {:node node :swapped? true :restarted? true
+                              :previous-binary-sha256 from :binary-sha256 to}})
+        verify (fn [node] {:process 1 :type :ok :f :upgrade-final-verify
+                           :value {:endpoint (str "http://" node ":9000") :cluster-health-status 200
+                                   :objects {"upg-sentinel" {:found? true :sha256 "sha-1"}}}})
+        base [{:process 0 :type :ok :f :upgrade-put :value {:key "upg-sentinel" :sha256 "sha-1"}}
+              (transition "n1" :upgrade-node old target)
+              {:process 0 :type :ok :f :cluster-health-probe :value {:cluster-status 200 :quorum-holds? true}}
+              (transition "n2" :upgrade-node old target)
+              (transition "n2" :rollback-node target old)
+              (transition "n1" :rollback-node target old)
+              (verify "n1") (verify "n2")]
+        check #(checker/check chk {:nodes ["n1" "n2"]} (mk-history %) {})]
+    (is (true? (:valid? (check base))))
+    (testing "partial, no-op, same-binary, and unverified transitions are inconclusive"
+      (doseq [ops [(pop base)
+                   (subvec base 1)
+                   (remove #(= :rollback-node (:f %)) base)
+                   (remove #(= :cluster-health-probe (:f %)) base)
+                   (assoc-in base [1 :value :swapped?] false)
+                   (assoc-in base [1 :value :binary-sha256] old)]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "rejects GET 503, unhealthy quorum, or corrupted data"
+      (doseq [[ops error] [[(conj base {:process 1 :type :fail :f :upgrade-get
+                                        :value {:key "upg-sentinel" :status 503}})
+                            :mixed-version-get-503]
+                           [(assoc-in base [2 :value :cluster-status] 503)
+                            :cluster-health-not-200-with-quorum]
+                           [(assoc-in base [6 :value :objects "upg-sentinel" :sha256] "corrupt")
+                            :upgrade-payload-corrupted]]]
+        (is (some #{error} (map :type (:errors (check ops)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. :cross-pool-lock-and-dual-commit
@@ -255,37 +261,27 @@
 
 (deftest s3-tables-rename-chaos-checker-test
   (let [chk (ac/s3-tables-rename-chaos-checker)
+        verify (fn [node] {:process 0 :type :ok :f :table-rename-final-verify
+                           :value {:endpoint (str "http://" node ":9000")
+                                   :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}}})
         base [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b" :status 204}}
               {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
-              {:process 0 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n1:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}
-              {:process 1 :type :ok :f :table-rename-final-verify
-               :value {:endpoint "http://n2:9000"
-                       :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
-                       :active-rename-id-stuck? false
-                       :post-heal-rename-503? false
-                       :table-lost? false
-                       :table-duplicated? false
-                       :rename-attempts-observed? true}}]]
-    (testing "PASS when warehouse recovers cleanly with matching cross-node catalog metadata"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when S3 Tables is unconfigured or no rename attempts observed"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :table-rename-final-verify
-                                                                    :value {:unconfigured? true}}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (nth base 2) [:value :rename-attempts-observed?] false)]) {})))))
-    (testing "FAIL on permanent 503 active_rename_id wedge, cross-node divergence, or table lost"
-      (let [wedged (assoc-in base [2 :value :active-rename-id-stuck?] true)
-            diverged (assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
-            lost (assoc-in base [2 :value :table-lost?] true)]
-        (is (= :permanent-503-active-rename-id-wedge (-> (checker/check chk nil (mk-history wedged) {}) :errors first :type)))
-        (is (= :cross-node-table-catalog-divergence (-> (checker/check chk nil (mk-history diverged) {}) :errors first :type)))
-        (is (= :table-lost-during-rename (-> (checker/check chk nil (mk-history lost) {}) :errors first :type)))))))
+              {:process 0 :type :ok :f :table-rename-recovery-probe :value {:status 204}}
+              (verify "n1") (verify "n2")]
+        check #(checker/check chk {:nodes ["n1" "n2"]} (mk-history %) {})]
+    (is (true? (:valid? (check base))))
+    (testing "snapshot commits, renames, recovery success, and all catalogs are required"
+      (doseq [ops [(pop base) [(last base)]
+                   (remove #(= :table-snapshot-commit (:f %)) base)
+                   (assoc-in base [0 :type] :fail)
+                   (assoc-in base [2 :value :status] 404)]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "distinguishes stalled recovery, divergence, and a lost table"
+      (doseq [[ops error] [[(assoc-in base [2 :value :status] 503) :permanent-503-active-rename-id-wedge]
+                           [(assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
+                            :cross-node-table-catalog-divergence]
+                           [(assoc-in base [3 :value :table-lost?] true) :table-lost-during-rename]]]
+        (is (some #{error} (map :type (:errors (check ops)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. :versioned-site-repl-bulk-purge
@@ -293,26 +289,37 @@
 
 (deftest versioned-site-repl-bulk-purge-checker-test
   (let [chk (ac/versioned-site-repl-bulk-purge-checker)
-        base [{:process 0 :type :ok :f :site-bulk-delete-objects
-               :value {:requested 1000 :with-version-id? true :deleted-count 1000
-                       :error-count 0 :service-unavailable-errors []}}
+        target {:key "purge-b0-k0000" :version-id "v1"}
+        before {:versions [target] :delete-markers []}
+        after {:versions [] :delete-markers []}
+        base [{:process 0 :type :ok :f :site-bulk-purge-baseline
+               :value {:site-a-versions before :site-b-versions before :site-b-bytes 10485760}}
+              {:process :nemesis :type :info :f :start-site-wan-partition
+               :value {:site-a ["a1"] :site-b ["b1"]}}
+              {:process 0 :type :ok :f :site-bulk-delete-objects
+               :value {:with-version-id? true :all-items-accounted-for? true
+                       :deleted-versions [target] :item-errors []}}
               {:process 0 :type :ok :f :site-bulk-purge-verify
-               :value {:site-a-versions {:versions [] :delete-markers [{:key "k1" :version-id "dm1"}]}
-                       :site-b-versions {:versions [] :delete-markers [{:key "k1" :version-id "dm1"}]}
-                       :peak-site-b-bytes 10485760
-                       :post-purge-site-b-bytes 1048576}}]]
-    (testing "PASS with 0 ServiceUnavailable batch errors, identical Site A/B versions, and reclaimed Site B space"
-      (is (true? (:valid? (checker/check chk nil (mk-history base) {})))))
-    (testing ":unknown when dual-site unconfigured or no bulk delete batch executed"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [{:process 0 :type :ok :f :site-bulk-purge-verify :value {:unconfigured? true}}]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(second base)]) {})))))
-    (testing "FAIL on ServiceUnavailable batch failure, ListObjectVersions divergence, or unreclaimed Site B usage"
-      (let [su-err (assoc-in base [0 :value :service-unavailable-errors] [{:key "k1" :code "ServiceUnavailable"}])
-            diverge (assoc-in base [1 :value :site-b-versions :versions] [{:key "k-orphan" :version-id "v9"}])
-            no-reclaim (assoc-in base [1 :value :post-purge-site-b-bytes] 10485760)]
-        (is (= :bulk-delete-service-unavailable (-> (checker/check chk nil (mk-history su-err) {}) :errors first :type)))
-        (is (= :site-list-object-versions-divergence (-> (checker/check chk nil (mk-history diverge) {}) :errors first :type)))
-        (is (= :site-b-disk-usage-not-reclaimed (-> (checker/check chk nil (mk-history no-reclaim) {}) :errors first :type)))))))
+               :value {:site-a-versions after :site-b-versions after :site-b-bytes 0}}]
+        check #(checker/check chk nil (mk-history %) {})]
+    (is (true? (:valid? (check base))))
+    (testing "a failed purge, missing baseline, failed site read, or absent space sample yields unknown"
+      (doseq [ops [(subvec base 1)
+                   (assoc-in base [2 :type] :fail)
+                   (remove #(= :start-site-wan-partition (:f %)) base)
+                   (assoc-in base [3 :value :site-b-versions] nil)
+                   (assoc-in base [3 :value :site-b-bytes] nil)]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "surfaces S3 item failures and evidence of leaked objects or space"
+      (doseq [[ops error]
+              [[(assoc-in base [2 :value :all-items-accounted-for?] false) :bulk-delete-unaccounted-items]
+               [(assoc-in base [2 :value :item-errors] [{:key "k1" :code "AccessDenied"}]) :bulk-delete-item-errors]
+               [(assoc-in base [2 :value :service-unavailable-errors] [{:key "k1" :code "ServiceUnavailable"}])
+                :bulk-delete-service-unavailable]
+               [(assoc-in base [3 :value :site-b-versions] before) :acknowledged-site-purge-still-visible]
+               [(assoc-in base [3 :value :site-b-versions] before) :site-list-object-versions-divergence]
+               [(assoc-in base [3 :value :site-b-bytes] 10485760) :site-b-disk-usage-not-reclaimed]]]
+        (is (some #{error} (map :type (:errors (check ops)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 9. :worm-adversarial-chaos
@@ -352,25 +359,26 @@
 
 (deftest fresh-cluster-mrf-no-legacy-storm-checker-test
   (let [chk (ac/fresh-cluster-mrf-no-legacy-storm-checker)
-        good [{:process 0 :type :ok :f :fresh-mrf-verify
-               :value {:admin-unavailable? false
-                       :held-unverified-legacy 0
-                       :scanner-cycles-completed? true
-                       :bkp-quorum-stalled? false
-                       :retry-bucket-storm? false}}]]
-    (testing "PASS when held_unverified_legacy == 0 and scanner completes cycles past corrupt .bkp"
-      (is (true? (:valid? (checker/check chk nil (mk-history good) {})))))
-    (testing ":unknown when admin unavailable or required fields missing"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history []) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(assoc-in (first good) [:value :admin-unavailable?] true)]) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [(update (first good) :value dissoc :held-unverified-legacy)]) {})))))
-    (testing "FAIL when held_unverified_legacy > 0 or scanner stalls on unreadable .usage-cache.bin.bkp"
-      (let [legacy-nonzero (assoc-in good [0 :value :held-unverified-legacy] 4)
-            stalled (assoc-in good [0 :value :scanner-cycles-completed?] false)
-            retry-storm (assoc-in good [0 :value :retry-bucket-storm?] true)]
-        (is (= :fresh-cluster-held-unverified-legacy-nonzero
-               (-> (checker/check chk nil (mk-history legacy-nonzero) {}) :errors first :type)))
-        (is (= :scanner-stalled-by-unreadable-usage-bkp
-               (-> (checker/check chk nil (mk-history stalled) {}) :errors first :type)))
-        (is (= :usage-bkp-retry-bucket-storm
-               (-> (checker/check chk nil (mk-history retry-storm) {}) :errors first :type)))))))
+        good [{:process 0 :type :ok :f :corrupt-usage-bkp
+               :value {:injected? true :before-sha256 "original" :after-sha256 "changed"}}
+              {:process :nemesis :type :info :f :slow-disk :value {:mode "cgroup-v2"}}
+              {:process :nemesis :type :info :f :start-packet :value [:shaped {} :netem ["delay"]]}
+              {:process 0 :type :ok :f :fresh-mrf-verify
+               :value {:admin-unavailable? false :held-unverified-legacy 0
+                       :scanner-cycles-completed? true :bkp-quorum-stalled? false :retry-bucket-storm? false}}]
+        check #(checker/check chk nil (mk-history %) {})]
+    (is (true? (:valid? (check good))))
+    (testing "fault without matching corruption, absent admin data or failed fault evidence yields unknown"
+      (doseq [ops [[] (subvec good 1)
+                   (assoc-in good [0 :value :injected?] false)
+                   (assoc-in good [0 :value :after-sha256] "original")
+                   (assoc-in good [2 :value] [:reliable {}])
+                   (assoc-in good [3 :value :admin-unavailable?] true)
+                   (assoc-in good [3 :value :held-unverified-legacy] nil)]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "detects accumulated MRF debt, stalled scanner, and retry storm"
+      (doseq [[ops error]
+              [[(assoc-in good [3 :value :held-unverified-legacy] 4) :fresh-cluster-held-unverified-legacy-nonzero]
+               [(assoc-in good [3 :value :scanner-cycles-completed?] false) :scanner-stalled-by-unreadable-usage-bkp]
+               [(assoc-in good [3 :value :retry-bucket-storm?] true) :usage-bkp-retry-bucket-storm]]]
+        (is (some #{error} (map :type (:errors (check ops)))))))))

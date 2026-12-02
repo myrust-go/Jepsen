@@ -18,6 +18,8 @@
             [rustfs.jepsen.topology :as topo]))
 
 (def binary-path "/usr/local/bin/rustfs")
+(def upgrade-old-binary-path "/usr/local/bin/rustfs.jepsen-old")
+(def upgrade-new-binary-path "/usr/local/bin/rustfs.jepsen-new")
 (def daemon-user "rustfs-jepsen")
 (def runtime-dir "/run/rustfs-jepsen")
 (def pid-file (str runtime-dir "/rustfs.pid"))
@@ -75,6 +77,13 @@
           (finally
             (c/exec :rm :-rf tmp))))
       (info "Installed RustFS" version arch "to" binary-path))))
+
+(defn stage-upgrade-binaries!
+  "Save the installed candidate and upload the old release used for rollback."
+  [test]
+  (c/exec :install :-m "0755" binary-path upgrade-new-binary-path)
+  (c/upload (:upgrade-from-binary test) upgrade-old-binary-path)
+  (c/exec :chmod :+x upgrade-old-binary-path))
 
 (defn prepare-drives!
   [test]
@@ -336,6 +345,10 @@
     (setup! [_ test node]
       (c/su
        (install-release! test)
+       (when (and (= :rolling-upgrade-rollback (:workload test))
+                  (not (str/blank? (:upgrade-from-binary test))))
+         (stage-upgrade-binaries! test)
+         (c/exec :install :-m "0755" upgrade-old-binary-path binary-path))
        (prepare-drives! test)
        (when (node-in-active-pools? test node)
          (start-node! test node)))

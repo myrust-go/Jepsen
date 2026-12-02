@@ -29,7 +29,7 @@ Powered by `jepsen.nemesis.combined` plus 8 RustFS storage & network chaos nemes
 - `partition`: Random halves, majorities ring, and isolated single node via `iptables`.
 - `asymmetric-partition`: One-way TCP drops and non-transitive bridge partitions (`A <-> B <-> C`, `A -X- C`) on the S3/RPC port.
 - `kill`: `SIGKILL` and restart of `rustfs` processes via `start-stop-daemon` (configurable `--kill-targets`).
-- `crash-all`: Simultaneous full-cluster `SIGKILL` power-loss simulation + restart of all active nodes.
+- `crash-all`: Full-cluster process crash with `SIGKILL`, then restart of all active nodes.
 - `pause`: `SIGSTOP` / `SIGCONT` process stalls simulating long GC / kernel I/O freezes.
 - `packet`: `tc netem` latency jitter (100ms ± 40ms), 15% loss, 20% reorder (with 50ms delay), 5% duplicate, and 2% corruption.
 - `drive`: Deny new path access to one drive (`chmod 0000`) for the unprivileged RustFS process, then restore permissions.

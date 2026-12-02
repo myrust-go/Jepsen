@@ -129,6 +129,13 @@
         del-gen (fn [_ _]
                   {:type :invoke :f :durable-delete :value {:key (str "crash-k-" (rand-int key-count))}})]
     {:client (CrashRecoveryClient. nil nil (:bucket opts) state)
+     :warmup-generator (gen/phases
+                        (gen/once {:type :invoke :f :durable-put
+                                   :value {:key (:inline rcheck/crash-recovery-sentinels)
+                                           :seed -1 :size 4096}})
+                        (gen/once {:type :invoke :f :durable-put
+                                   :value {:key (:erasure-coded rcheck/crash-recovery-sentinels)
+                                           :seed -2 :size non-inline-size}}))
      :generator (gen/mix [put-gen put-gen put-gen del-gen])
      :final-generator (gen/each-node (gen/once {:type :invoke :f :crash-final-verify}))
      :checker (rcheck/crash-recovery-checker)}))

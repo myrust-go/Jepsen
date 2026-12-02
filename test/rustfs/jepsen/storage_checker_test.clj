@@ -19,27 +19,41 @@
 
 (deftest crash-recovery-checker-test
   (let [chk (rcheck/crash-recovery-checker)
-        put-ok [{:process 0 :type :invoke :f :durable-put :value {:key "crash-k-1" :seed 1 :size 4096}}
-                {:process 0 :type :ok     :f :durable-put :value {:key "crash-k-1" :sha256 "sha1"}}]
+        keys (vec (sort (vals rcheck/crash-recovery-sentinels)))
+        puts (mapv (fn [k] {:process 0 :type :ok :f :durable-put
+                             :value {:key k :sha256 (str "sha-" k) :etag (str "etag-" k)}}) keys)
+        killed {:process :nemesis :type :info :f :crash-all :value {"n1" :killed "n2" :killed}}
+        restarted {:process :nemesis :type :info :f :restart-all :value {"n1" :started "n2" :started}}
         verify-n1 {:process 0 :type :ok :f :crash-final-verify
-                   :value {:endpoint "http://n1:9000"
-                           :listed-keys ["crash-k-1"]
-                           :duplicate-in-list? false
-                           :objects {"crash-k-1" {:found? true :sha256 "sha1"}}}}
-        verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")]
-    (testing "accepts full cross-node survival after power-loss crashes"
-      (is (true? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 verify-n2])) {})))))
-    (testing "returns :unknown on empty or unverified histories"
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history put-ok) {}))))
-      (is (= :unknown (:valid? (checker/check chk nil (mk-history [verify-n1]) {})))))
-    (testing "rejects lost acknowledged write, corruption, and cross-node divergence"
-      (let [lost (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? false})
-            corrupt (assoc-in verify-n1 [:value :objects "crash-k-1"] {:found? true :sha256 "bad"})]
-        (is (= :acknowledged-write-lost-after-crash
-               (-> (checker/check chk nil (mk-history (concat put-ok [lost])) {}) :errors first :type)))
-        (is (= :payload-corrupted-after-crash
-               (-> (checker/check chk nil (mk-history (concat put-ok [corrupt])) {}) :errors first :type)))
-        (is (false? (:valid? (checker/check chk nil (mk-history (concat put-ok [verify-n1 (assoc-in verify-n2 [:value :objects "crash-k-1"] {:found? false})])) {}))))))))
+                   :value {:endpoint "http://n1:9000" :listed-keys keys
+                           :objects (into {} (map (fn [k] [k {:found? true :sha256 (str "sha-" k)
+                                                            :etag (str "etag-" k)}]) keys))}}
+        verify-n2 (assoc-in verify-n1 [:value :endpoint] "http://n2:9000")
+        check #(checker/check chk {:nodes ["n1" "n2"]} (mk-history %) {})
+        crash (into puts [killed restarted])
+        complete (into crash [verify-n1 verify-n2])
+        first-key (first keys)]
+    (testing "passes with immutable pre-crash objects, confirmed restart, and readback from each node"
+      (is (true? (:valid? (check complete)))))
+    (testing "missing crash, restart, sentinel timing, or endpoint yields unknown"
+      (doseq [ops [(into puts [verify-n1 verify-n2])
+                   (into puts [killed verify-n1 verify-n2])
+                   (into [killed restarted] (concat puts [verify-n1 verify-n2]))
+                   (conj crash verify-n1)
+                   (into (conj puts (assoc-in killed [:value "n2"] :inactive-pool-node))
+                         [restarted verify-n1 verify-n2])]]
+        (is (= :unknown (:valid? (check ops))))))
+    (testing "detects loss, corruption, ETag changes, and phantom keys"
+      (doseq [[probe error] [[(assoc-in verify-n1 [:value :objects first-key] {:found? false})
+                             :acknowledged-write-lost-after-crash]
+                            [(assoc-in verify-n1 [:value :objects first-key :sha256] "wrong")
+                             :payload-corrupted-after-crash]
+                            [(assoc-in verify-n1 [:value :objects first-key :etag] "wrong")
+                             :sentinel-etag-changed-after-crash]
+                            [(update-in verify-n1 [:value :listed-keys] conj "phantom")
+                             :phantom-key-after-crash]]]
+        (is (false? (:valid? (check (conj crash probe)))))
+        (is (some #{error} (map :type (:errors (check (conj crash probe))))))))))
 
 (deftest bitrot-heal-checker-test
   (let [chk (rcheck/bitrot-heal-checker)

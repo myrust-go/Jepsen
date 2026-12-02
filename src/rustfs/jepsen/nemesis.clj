@@ -67,8 +67,6 @@
 (def ^:private slow-disk-load-name ".jepsen-slow-disk-load")
 (def ^:private slow-disk-pid-name ".jepsen-slow-disk.pid")
 (def ^:private slow-disk-cgroup "/sys/fs/cgroup/rustfs-jepsen-slow")
-(def ^:private upgrade-old-binary-path "/usr/local/bin/rustfs.jepsen-old")
-(def ^:private upgrade-new-binary-path "/usr/local/bin/rustfs.jepsen-new")
 (def ^:private donor-backup-dir "/var/lib/rustfs/.jepsen-donor-backups")
 
 (defn- target-active-nodes
@@ -1064,48 +1062,42 @@
 ;; 10. Rolling Upgrade & Rollback Nemesis (`:rolling-upgrade`)
 ;; ---------------------------------------------------------------------------
 
+(defn- installed-binary-sha256 []
+  (-> (c/exec :sha256sum rdb/binary-path) str/trim (str/split #"\s+") first))
+
 (defn swap-node-binary!
-  "Stop `node`, swap `/usr/local/bin/rustfs` to `:new` (`--local-binary` or
-  installed release) or `:old` (`--upgrade-from-binary`), start `node`, and
-  wait for S3 readiness. When `--upgrade-from-binary` is omitted, executes a
-  clean single-node rolling restart so generic fault runs never crash."
-  [test node target-version staged-atom]
-  (let [upgrade-from (:upgrade-from-binary test)
-        local-bin (:local-binary test)
-        two-bin? (boolean (and (string? upgrade-from) (not (str/blank? upgrade-from))))]
-    (let [sha-holder (atom nil)]
-      (c/on-nodes
-       test [node]
-       (fn [t n]
-         (c/su
-          (when two-bin?
-            (when-not (contains? @staged-atom n)
-              (if (and (string? local-bin) (not (str/blank? local-bin)))
-                (do
-                  (c/upload local-bin upgrade-new-binary-path)
-                  (c/exec :chmod :+x upgrade-new-binary-path))
-                (c/exec :install :-m "0755" rdb/binary-path upgrade-new-binary-path))
-              (c/upload upgrade-from upgrade-old-binary-path)
-              (c/exec :chmod :+x upgrade-old-binary-path)
-              (swap! staged-atom conj n)))
-          (rdb/stop-node! t n)
-          (when two-bin?
-            (let [src-bin (if (= target-version :old)
-                            upgrade-old-binary-path
-                            upgrade-new-binary-path)]
-              (c/exec :install :-m "0755" src-bin rdb/binary-path)))
-          (let [raw (str/trim (str (try (c/exec :sha256sum rdb/binary-path) (catch Throwable _ ""))))
-                sha (first (str/split raw #"\s+"))]
-            (when (seq sha)
-              (reset! sha-holder sha)))
-          (rdb/start-node! t n))
-         (rdb/wait-ready! t n)))
-      {:node node
-       :target-version target-version
-       :two-binary? two-bin?
-       :swapped? two-bin?
-       :restarted? true
-       :binary-sha256 @sha-holder})))
+  "Capture the installed binary before and after a healthy rolling restart."
+  [test node target-version staged]
+  (let [two-bin? (not (str/blank? (:upgrade-from-binary test)))
+        transitions
+        (c/on-nodes
+         test [node]
+         (fn [t n]
+           (let [transition
+                 (c/su
+                  (let [before (installed-binary-sha256)]
+                    (when (and two-bin?
+                               (not= :rolling-upgrade-rollback (:workload t))
+                               (not (contains? @staged n)))
+                      (rdb/stage-upgrade-binaries! t)
+                      (swap! staged conj n))
+                    (rdb/stop-node! t n)
+                    (when two-bin?
+                      (c/exec :install :-m "0755" (if (= target-version :old)
+                                                     rdb/upgrade-old-binary-path
+                                                     rdb/upgrade-new-binary-path)
+                              rdb/binary-path))
+                    (let [after (installed-binary-sha256)]
+                      (rdb/start-node! t n)
+                      {:previous-binary-sha256 before :binary-sha256 after})))]
+             (rdb/wait-ready! t n)
+             transition)))]
+    (merge {:node node
+            :target-version target-version
+            :two-binary? two-bin?
+            :swapped? two-bin?
+            :restarted? true}
+           (get transitions node))))
 
 (defn rolling-upgrade-nemesis
   "Performs 1-by-1 rolling upgrades (`--upgrade-from-binary` -> `--local-binary`)

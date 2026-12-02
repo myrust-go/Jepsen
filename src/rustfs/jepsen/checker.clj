@@ -14,7 +14,8 @@
             [knossos.linear :as linear]
             [knossos.model :as model]
             [knossos.search :as search]
-            [rustfs.jepsen.s3 :as s3])
+            [rustfs.jepsen.s3 :as s3]
+            [rustfs.jepsen.topology :as topo])
   (:import [knossos.model Model]))
 
 ;; ---------------------------------------------------------------------------
@@ -26,6 +27,13 @@
   S3 payload sentinel emitted by strict client parsing."
   [v]
   (and (map? v) (contains? v :corrupt-body)))
+
+(defn missing-verification-endpoints
+  "Endpoints from the requested topology missing successful final observations."
+  [test verifies]
+  (let [expected (into #{} (map #(topo/endpoint-url % (:s3-port test 9000))) (:nodes test))
+        observed (into #{} (keep #(get-in % [:value :endpoint])) verifies)]
+    (vec (sort (set/difference expected observed)))))
 
 (defn- find-corrupt-ops
   [history]
@@ -348,6 +356,7 @@
                     {}
                     (filter #(= :delete-version (:f %)) ok-ops))
             del-versions (set (keys del-version-ack-idx))
+            delete-intervals (mutation-intervals history #{:delete-version})
             known-versions (reduce (fn [acc op]
                                      (let [{:keys [key version-id sha256]} (:value op)]
                                        (assoc acc [key version-id] sha256)))
@@ -392,14 +401,17 @@
                         expected-sha (get known-versions [key version-id])
                         del-idx (get del-version-ack-idx [key version-id])
                         deleted-before-read? (and del-idx (< del-idx (:start op)))
-                        deleted? (some? del-idx)]
+                        could-have-deleted? (some (fn [{:keys [start value]}]
+                                                      (and (= version-id (:version-id value))
+                                                           (< start (:index op))))
+                                                    (get delete-intervals key))]
                   :when expected-sha
                   :let [err (cond
                               (and found? deleted-before-read?)
                               {:type :resurrected-deleted-version
                                :key key :version-id version-id}
 
-                              (and (not found?) (not deleted?))
+                              (and (not found?) (not could-have-deleted?))
                               {:type :lost-acknowledged-version
                                :key key :version-id version-id}
 
@@ -747,19 +759,48 @@
 ;; 6. Crash-Recovery / Power-Loss Durability Barrier Checker
 ;; ---------------------------------------------------------------------------
 
+(def crash-recovery-sentinels
+  {:inline "crash-sentinel-inline" :erasure-coded "crash-sentinel-ec"})
+
 (defn crash-recovery-checker
-  "Verifies that 100% of acknowledged writes (inline + non-inline EC objects,
-  metadata/tags) survive simultaneous full-cluster power-loss kills with bit-exact
-  SHA-256, exact ETag, zero phantom keys, and full cross-node agreement."
+  "Verify full-cluster SIGKILL/restart with immutable acknowledged sentinel data,
+  exact payloads and ETags, no phantom keys, and readback from every endpoint."
   []
   (reify checker/Checker
-    (check [_ _test history _opts]
+    (check [_ test history _opts]
       (let [ok-ops (filter #(= :ok (:type %)) history)
             by-key (mutation-intervals history #{:durable-put :durable-delete})
-            crashes (filter #(and (= :nemesis (:process %))
-                                  (#{:crash-all :kill} (:f %)))
-                            history)
+            nodes (set (map topo/node-name (:nodes test)))
+            lifecycle (fn [f state]
+                        (filter (fn [op]
+                                  (let [v (:value op)]
+                                    (and (= :nemesis (:process op))
+                                         (= :info (:type op))
+                                         (= f (:f op))
+                                         (not (:exception op))
+                                         (seq nodes)
+                                         (map? v)
+                                         (= nodes (set (map topo/node-name (keys v))))
+                                         (every? #{state} (vals v)))))
+                                history))
+            crashes (lifecycle :crash-all :killed)
+            restarts (lifecycle :restart-all :started)
+            sentinels (into {} (for [key (vals crash-recovery-sentinels)
+                                     op (get by-key key)
+                                     :when (and (= :ok (:type op))
+                                                (= :durable-put (:f op))
+                                                (candidate-sha256 op)
+                                                (get-in op [:value :etag]))]
+                                 [key op]))
+            covered-restart (when (= (count crash-recovery-sentinels) (count sentinels))
+                              (some (fn [crash]
+                                      (when (every? #(< (:end %) (:index crash)) (vals sentinels))
+                                        (first (filter #(< (:index crash) (:index %)) restarts))))
+                                    crashes))
             verifies (filter #(= :crash-final-verify (:f %)) ok-ops)
+            post-crash-verifies (when covered-restart
+                                  (filter #(< (:index covered-restart) (:index %)) verifies))
+            missing-endpoints (missing-verification-endpoints test post-crash-verifies)
             errors
             (vec
              (concat
@@ -769,6 +810,15 @@
                     err (concat
                          (when duplicate-in-list?
                            [{:type :duplicate-key-after-crash :endpoint endpoint}])
+                         (for [k listed-set
+                               :when (not-any? #(= :durable-put (:f %)) (get by-key k))]
+                           {:type :phantom-key-after-crash :endpoint endpoint :key k})
+                         (for [[k sent] sentinels
+                               :let [expected (get-in sent [:value :etag])
+                                     actual (get-in objects [k :etag])]
+                               :when (and (get-in objects [k :found?]) (not= expected actual))]
+                           {:type :sentinel-etag-changed-after-crash
+                            :endpoint endpoint :key k :expected expected :actual actual})
                          (for [[k intervals] by-key
                                :let [{:keys [acked candidates]} (terminal-candidates intervals)
                                      put-cands (filter #(= :durable-put (:f %)) candidates)
@@ -803,11 +853,13 @@
                       :endpoints (mapv #(get-in % [:value :endpoint]) verifies)}])))))]
         {:valid? (cond
                    (seq errors) false
-                   (or (empty? by-key) (empty? verifies)) :unknown
+                   (or (not covered-restart) (empty? post-crash-verifies) (seq missing-endpoints)) :unknown
                    :else true)
          :tracked-keys (count by-key)
          :crash-events (count crashes)
-         :verified-endpoints (count verifies)
+         :sentinels (vec (sort (keys sentinels)))
+         :missing-endpoints missing-endpoints
+         :verified-endpoints (count post-crash-verifies)
          :errors errors}))))
 
 ;; ---------------------------------------------------------------------------

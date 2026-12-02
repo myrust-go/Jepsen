@@ -117,6 +117,25 @@
                    {:process 1 :type :ok     :f :txn :value [[:r 0 [1]]]}])]
         (is (false? (:valid? (checker/check chk nil hist {}))))))))
 
+(deftest versioned-delete-real-time-test
+  (let [chk (rcheck/versioned-checker)
+        put {:process 0 :type :ok :f :put-version
+             :value {:key "key" :version-id "v1" :sha256 "sha-1"}}
+        read-start {:process 1 :type :invoke :f :get-version}
+        missing {:process 1 :type :ok :f :get-version
+                 :value {:key "key" :version-id "v1" :found? false}}
+        delete-start {:process 0 :type :invoke :f :delete-version
+                      :value {:key "key" :version-id "v1"}}
+        deleted (assoc delete-start :type :ok)
+        final-list {:process 0 :type :ok :f :final-list-versions
+                    :value {:versions [] :delete-markers []}}
+        check #(checker/check chk nil (mk-history %) {})]
+    (testing "a later delete cannot explain an already completed GET 404"
+      (is (= :lost-acknowledged-version
+             (-> (check [put read-start missing delete-start deleted final-list]) :errors first :type))))
+    (testing "a concurrent delete can explain an overlapping GET 404"
+      (is (true? (:valid? (check [put read-start delete-start missing deleted final-list])))))))
+
 (deftest versioned-multipart-and-list-checkers-test
   (testing "versioned checker accepts durable versions and rejects lost version"
     (let [chk (rcheck/versioned-checker)
