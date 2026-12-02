@@ -21,6 +21,7 @@
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as acheck]
             [rustfs.jepsen.db :as rdb]
+            [rustfs.jepsen.iceberg :as iceberg]
             [rustfs.jepsen.nemesis :as rnem]
             [rustfs.jepsen.s3 :as s3]
             [rustfs.jepsen.topology :as topo])
@@ -931,6 +932,23 @@
                          :error [:rename-http-status st])))
               (catch Throwable e (write-err op e)))))
 
+        :table-snapshot-commit
+        (cond
+          (not (:tables-configured? @state))
+          (assoc op :type :fail :error :s3-tables-unconfigured)
+
+          (:snapshot-client-unavailable? @state)
+          (assoc op :type :fail :error :iceberg-sdk-unavailable)
+
+          :else
+          (let [result (iceberg/append! {:endpoint endpoint :warehouse warehouse
+                                         :namespace (:current-ns @state) :table "tbl_chaos"
+                                         :access-key ak :secret-key sk
+                                         :timeout-ms (:request-timeout-ms test 10000)})]
+            (when (= :iceberg-sdk-unavailable (:error result))
+              (swap! state assoc :snapshot-client-unavailable? true))
+            (merge op result)))
+
         :table-catalog-probe
         (if-not (:tables-configured? @state)
           (assoc op :type :fail :error :s3-tables-unconfigured)
@@ -985,10 +1003,18 @@
                               (set (map #(get % "name") ids))))
                   [ids-a ids-b] results
                   in-a? (contains? ids-a "tbl_chaos")
-                  in-b? (contains? ids-b "tbl_chaos")]
+                  in-b? (contains? ids-b "tbl_chaos")
+                  load-response (when (not= in-a? in-b?)
+                                  (admin/s3-tables-load-table!
+                                   {:http http :endpoint endpoint :prefix warehouse
+                                    :namespace (if in-a? "ns_a" "ns_b") :table "tbl_chaos"
+                                    :access-key ak :secret-key sk
+                                    :timeout-ms (:request-timeout-ms test 10000)}))]
               (assoc op :type :ok
                      :value {:endpoint endpoint
                              :catalog-tables {:ns-a (vec (sort ids-a)) :ns-b (vec (sort ids-b))}
+                             :table-metadata-status (:status load-response)
+                             :table-metadata (iceberg/table-evidence (admin/response-json load-response))
                              :table-lost? (and (not in-a?) (not in-b?))
                              :table-duplicated? (and in-a? in-b?)}))
             (catch Throwable e (read-err op e)))))))
@@ -997,15 +1023,18 @@
   (close! [_ _test] (admin/close-http-client! http)))
 
 (defn s3-tables-rename-chaos-workload
-  "Concurrent cross-namespace `RenameTable` + catalog visibility probes under
-  kills/disconnects verifying restart recovery without 503 `active_rename_id` wedge."
+  "Race cross-namespace renames and PyIceberg appends under faults, then
+  verify the surviving table and its snapshot lineage on every node."
   [opts]
   (let [warehouse (str (:bucket opts "jepsen") "-tables")
         state (atom {:tables-configured? false :current-ns "ns_a"})
         rename-gen (fn [_ _] {:type :invoke :f :table-rename})
-        probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})]
+        probe-gen (fn [_ _] {:type :invoke :f :table-catalog-probe})
+        append-gen (fn [_ _] {:type :invoke :f :table-snapshot-commit})]
     {:client (S3TablesRenameClient. nil nil warehouse state)
-     :generator (gen/mix [rename-gen rename-gen probe-gen])
+     :generator (gen/phases
+                 (gen/once {:type :invoke :f :table-snapshot-commit})
+                 (gen/mix [rename-gen rename-gen probe-gen append-gen]))
      :final-generator (gen/phases
                        (gen/once {:type :invoke :f :table-rename-recovery-probe})
                        (gen/each-node (gen/once {:type :invoke :f :table-rename-final-verify})))

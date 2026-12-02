@@ -4,11 +4,13 @@
   and new admin helpers."
   (:require [clojure.test :refer [deftest is testing]]
             [jepsen.checker :as checker]
+            [jepsen.client :as client]
             [jepsen.history :as h]
             [rustfs.jepsen.admin :as admin]
             [rustfs.jepsen.advanced-checkers :as ac]
             [rustfs.jepsen.advanced-workloads :as aw]
             [rustfs.jepsen.core :as core]
+            [rustfs.jepsen.iceberg :as iceberg]
             [rustfs.jepsen.topology :as topo]
             [rustfs.jepsen.workloads :as workloads]))
 
@@ -261,27 +263,83 @@
 
 (deftest s3-tables-rename-chaos-checker-test
   (let [chk (ac/s3-tables-rename-chaos-checker)
+        commit {:table-uuid "uuid" :base-token "s3://warehouse/m0"
+                :base-snapshot-id nil :snapshot-id 22 :operation-id "append-1"
+                :manifest-list "s3://warehouse/manifest-22.avro"
+                :metadata-location "s3://warehouse/m1"}
+        table {:table-uuid "uuid" :metadata-location "s3://warehouse/m2"
+               :current-snapshot-id 22
+               :snapshots {22 {:parent-snapshot-id nil :operation-id "append-1"
+                               :manifest-list "s3://warehouse/manifest-22.avro"}}}
         verify (fn [node] {:process 0 :type :ok :f :table-rename-final-verify
                            :value {:endpoint (str "http://" node ":9000")
-                                   :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}}})
+                                   :catalog-tables {:ns-a [] :ns-b ["tbl_chaos"]}
+                                   :table-metadata-status 200
+                                   :table-metadata table}})
         base [{:process 0 :type :ok :f :table-rename :value {:src-ns "ns_a" :dst-ns "ns_b" :status 204}}
-              {:process 1 :type :ok :f :table-snapshot-commit :value {:base-token "t0" :snapshot-id "s1"}}
+              {:process 1 :type :ok :f :table-snapshot-commit :value commit}
               {:process 0 :type :ok :f :table-rename-recovery-probe :value {:status 204}}
               (verify "n1") (verify "n2")]
         check #(checker/check chk {:nodes ["n1" "n2"]} (mk-history %) {})]
     (is (true? (:valid? (check base))))
-    (testing "snapshot commits, renames, recovery success, and all catalogs are required"
+    (testing "snapshot commits, metadata from every endpoint, and successful renames are required"
       (doseq [ops [(pop base) [(last base)]
                    (remove #(= :table-snapshot-commit (:f %)) base)
+                   (assoc-in base [1 :value] {:snapshot-id "fabricated"})
+                   (assoc-in base [3 :value :table-metadata] nil)
                    (assoc-in base [0 :type] :fail)
                    (assoc-in base [2 :value :status] 404)]]
         (is (= :unknown (:valid? (check ops))))))
-    (testing "distinguishes stalled recovery, divergence, and a lost table"
+    (testing "rejects stalls, duplicate writers, divergence, and missing or changed snapshots"
       (doseq [[ops error] [[(assoc-in base [2 :value :status] 503) :permanent-503-active-rename-id-wedge]
+                           [(conj base {:process 2 :f :table-snapshot-commit :type :ok
+                                        :value (assoc commit :snapshot-id 33 :operation-id "writer2"
+                                                      :base-token "s3://warehouse/separate-pointer")})
+                            :s3-tables-double-commit]
                            [(assoc-in base [3 :value :catalog-tables] {:ns-a ["tbl_chaos"] :ns-b []})
                             :cross-node-table-catalog-divergence]
+                           [(assoc-in base [3 :value :table-metadata :metadata-location] "other")
+                            :cross-node-table-metadata-divergence]
+                           [(assoc-in base [3 :value :table-metadata-status] 404)
+                            :renamed-table-metadata-missing]
+                           [(assoc-in base [3 :value :table-metadata :snapshots 22 :operation-id] "other")
+                            :acknowledged-snapshot-missing-or-changed]
+                           [(assoc-in base [3 :value :table-metadata :current-snapshot-id] nil)
+                            :acknowledged-snapshot-missing-or-changed]
+                           [(assoc-in base [3 :value :table-metadata :current-snapshot-id] 999)
+                            :broken-main-snapshot-lineage]
                            [(assoc-in base [3 :value :table-lost?] true) :table-lost-during-rename]]]
+        (is (false? (:valid? (check ops))))
         (is (some #{error} (map :type (:errors (check ops)))))))))
+
+(deftest tables-workload-uses-sdk-and-loads-surviving-table
+  (let [worker (aw/->S3TablesRenameClient nil "http://n2:9000" "warehouse"
+                                         (atom {:tables-configured? true :current-ns "ns_b"}))
+        test {:access-key "test-key" :secret-key "test-secret"}
+        ack {"outcome" "ok" "table_uuid" "uuid" "base_token" "old"
+             "base_snapshot_id" 22M "snapshot_id" 44M "operation_id" "append-2"
+             "manifest_list" "s3://warehouse/manifest-44.avro" "metadata_location" "new"}
+        loaded (atom nil)]
+    (testing "rejects a false 2xx acknowledgement without required SDK evidence"
+      (is (nil? (iceberg/acknowledgement (dissoc ack "manifest_list"))))
+      (is (nil? (iceberg/acknowledgement (assoc ack "snapshot_id" 22.5M))))
+      (is (= 44 (:snapshot-id (iceberg/acknowledgement ack)))))
+    (with-redefs [iceberg/append! (fn [request]
+                                   (is (= "ns_b" (:namespace request)))
+                                   (is (= "http://n2:9000" (:endpoint request)))
+                                   {:type :ok :value (iceberg/acknowledgement ack)})
+                  admin/s3-tables-list-tables! (fn [{:keys [namespace]}]
+                                                  {:status 200 :body (if (= namespace "ns_b")
+                                                                        "{\"identifiers\":[{\"name\":\"tbl_chaos\"}]}"
+                                                                        "{\"identifiers\":[]}")})
+                  admin/s3-tables-load-table! (fn [request]
+                                                (reset! loaded request)
+                                                {:status 200 :body "{\"metadata-location\":\"new\",\"metadata\":{\"table-uuid\":\"uuid\",\"current-snapshot-id\":44,\"snapshots\":[{\"snapshot-id\":44,\"parent-snapshot-id\":22,\"manifest-list\":\"s3://warehouse/manifest-44.avro\",\"summary\":{\"jepsen-operation\":\"append-2\"}}]}}"})]
+      (is (= 44 (-> (client/invoke! worker test {:type :invoke :f :table-snapshot-commit}) :value :snapshot-id)))
+      (let [verified (client/invoke! worker test {:type :invoke :f :table-rename-final-verify})]
+        (is (= "ns_b" (:namespace @loaded)))
+        (is (= "http://n2:9000" (:endpoint @loaded)))
+        (is (= "append-2" (get-in verified [:value :table-metadata :snapshots 44 :operation-id])))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 8. :versioned-site-repl-bulk-purge

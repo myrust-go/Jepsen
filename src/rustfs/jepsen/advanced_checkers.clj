@@ -587,6 +587,24 @@
 ;; 7. S3 Tables Cross-Namespace Rename Crash-Recovery Checker (#9421, #8993)
 ;; ---------------------------------------------------------------------------
 
+(defn- snapshot-ack? [{:keys [base-token base-snapshot-id table-uuid snapshot-id
+                                  operation-id metadata-location manifest-list]}]
+  (and (every? #(and (string? %) (not (str/blank? %)))
+               [base-token table-uuid operation-id metadata-location manifest-list])
+       (integer? snapshot-id)
+       (or (nil? base-snapshot-id) (integer? base-snapshot-id))
+       (not= snapshot-id base-snapshot-id)
+       (not= base-token metadata-location)))
+
+(defn- main-snapshot-lineage [{:keys [current-snapshot-id snapshots]}]
+  (loop [id current-snapshot-id
+         lineage #{}]
+    (cond
+      (nil? id) lineage
+      (contains? lineage id) nil
+      (contains? snapshots id) (recur (get-in snapshots [id :parent-snapshot-id]) (conj lineage id))
+      :else nil)))
+
 (defn s3-tables-rename-chaos-checker
   "Verifies concurrent cross-namespace `RenameTable` + snapshot commits under
   kills/disconnects (`#9421`, `#8993`):
@@ -600,18 +618,21 @@
     (check [_ test history _opts]
       (let [renames (completed-ops history :table-rename)
             commits (ok-ops history :table-snapshot-commit)
+            acknowledged (map :value (filter #(snapshot-ack? (:value %)) commits))
             recovery-probes (ok-ops history :table-rename-recovery-probe)
             successful-recovery? (some #(let [status (get-in % [:value :status])]
                                          (and (number? status) (<= 200 status 299)))
                                        recovery-probes)
-            by-base (group-by #(get-in % [:value :base-token]) commits)
+            by-base (group-by (juxt :table-uuid :base-snapshot-id) acknowledged)
             double-commits
-            (for [[tok ops] by-base
-                  :when (and (some? tok) (> (count ops) 1))]
-              {:type :s3-tables-double-commit :base-token tok :winners (count ops)})
+            (for [[[uuid base-id] ops] by-base
+                  :when (> (count ops) 1)]
+              {:type :s3-tables-double-commit :table-uuid uuid :base-snapshot-id base-id
+               :base-tokens (mapv :base-token ops) :winners (count ops)})
             verifies (ok-ops history :table-rename-final-verify)
             unconfigured? (boolean (some #(true? (get-in % [:value :unconfigured?])) verifies))
             live-verifies (remove #(get-in % [:value :unconfigured?]) verifies)
+            metadata (keep #(get-in % [:value :table-metadata]) live-verifies)
             verify-errors
             (concat
              (for [op live-verifies
@@ -628,12 +649,35 @@
                  (when-not (apply = catalogs)
                    [{:type :cross-node-table-catalog-divergence
                      :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}]))))
+            metadata-errors
+            (concat
+             (for [{:keys [value]} live-verifies
+                   :when (= 404 (:table-metadata-status value))]
+               {:type :renamed-table-metadata-missing :endpoint (:endpoint value)})
+             (when (and (next metadata) (not (apply = metadata)))
+               [{:type :cross-node-table-metadata-divergence
+                 :endpoints (mapv #(get-in % [:value :endpoint]) live-verifies)}])
+             (mapcat (fn [{:keys [endpoint table-metadata]}]
+                       (when table-metadata
+                         (let [lineage (main-snapshot-lineage table-metadata)]
+                           (if (nil? lineage)
+                             [{:type :broken-main-snapshot-lineage :endpoint endpoint}]
+                             (for [{:keys [table-uuid snapshot-id base-snapshot-id operation-id manifest-list]} acknowledged
+                                   :let [snapshot (get-in table-metadata [:snapshots snapshot-id])]
+                                   :when (not (and (= table-uuid (:table-uuid table-metadata))
+                                                   (contains? lineage snapshot-id)
+                                                   (= base-snapshot-id (:parent-snapshot-id snapshot))
+                                                   (= operation-id (:operation-id snapshot))
+                                                   (= manifest-list (:manifest-list snapshot))))]
+                               {:type :acknowledged-snapshot-missing-or-changed
+                                :endpoint endpoint :table-uuid table-uuid :snapshot-id snapshot-id})))))
+                     (map :value live-verifies)))
             rename-observed? (some #(= :ok (:type %)) renames)
             missing-endpoints (rcheck/missing-verification-endpoints test live-verifies)
             recovery-errors (for [op recovery-probes
                                   :when (http-503? op)]
                               {:type :permanent-503-active-rename-id-wedge :index (:index op)})
-            errors (vec (concat double-commits recovery-errors verify-errors))]
+            errors (vec (concat double-commits recovery-errors verify-errors metadata-errors))]
         {:valid? (cond
                    (seq errors) false
                    (or unconfigured?
@@ -641,10 +685,13 @@
                        (seq missing-endpoints)
                        (not successful-recovery?)
                        (not rename-observed?)
-                       (empty? commits)) :unknown
+                       (empty? acknowledged)
+                       (not= (count commits) (count acknowledged))
+                       (not= (count live-verifies) (count metadata))) :unknown
                    :else true)
          :rename-ops (count renames)
-         :snapshot-commits (count commits)
+         :snapshot-commits (count acknowledged)
+         :verified-metadata-endpoints (count metadata)
          :successful-recovery? (boolean successful-recovery?)
          :missing-endpoints missing-endpoints
          :verified-endpoints (count live-verifies)

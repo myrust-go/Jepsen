@@ -118,3 +118,22 @@ Jepsen stores every run under `store/rustfs-<topology>-<workload>/latest/`:
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+### S3 Tables rename and snapshot workload
+
+The `s3-tables-rename-chaos` workload uses PyIceberg on the Jepsen controller to
+append one row per operation and publish a genuine Iceberg snapshot through RustFS.
+Install the SDK into a Python 3.11+ environment and point the workload at it.
+
+```sh
+python3 -m venv "$HOME/.venvs/rustfs-jepsen-tables"
+"$HOME/.venvs/rustfs-jepsen-tables/bin/pip" install 'pyiceberg[pyarrow]==0.12.0' 'pyarrow==26.0.1' 'boto3==1.44.17'
+RUSTFS_JEPSEN_TABLES_PYTHON="$HOME/.venvs/rustfs-jepsen-tables/bin/python" \
+  lein run test --workload s3-tables-rename-chaos
+```
+
+Use a cluster with the RustFS Iceberg REST catalog available. The workload uses
+the suite's S3 credentials for the catalog and its storage objects. An unavailable
+SDK or a run with no acknowledged snapshot is inconclusive. After recovery,
+each node must report the same table and metadata pointer, with all acknowledged
+snapshot IDs, parent links and manifest-list paths preserved on the main lineage.
